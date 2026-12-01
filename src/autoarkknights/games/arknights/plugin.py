@@ -1,0 +1,751 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+from typing import Any
+
+from autoarkknights.config import AppConfig
+from autoarkknights.core.registry import ToolRegistry, ToolSpec
+from autoarkknights.core.task_manager import TaskManager, TaskRecord
+from autoarkknights.core.types import ImageAttachment, SessionContext, ToolResult
+from autoarkknights.games.arknights.maa_config import MaaConfigManager
+from autoarkknights.games.arknights.maa_logs import MaaLogReader
+from autoarkknights.games.arknights.maacore import MaaCoreEngine, MaaEvent
+from autoarkknights.games.arknights.prts import PRTSCopilotClient
+from autoarkknights.games.base import GamePlugin
+from autoarkknights.games.emulator.adb import ADBController
+from autoarkknights.games.emulator.mumu import MuMuController, is_windows_process_running
+from autoarkknights.games.emulator.ocr import run_windows_ocr
+from autoarkknights.games.emulator.system_info import get_system_time_and_schedule
+
+logger = logging.getLogger(__name__)
+
+ARKNIGHTS_SYSTEM_PROMPT = """【明日方舟（MAA + ADB + PRTS）操作指南】
+1. 抄作业标准流程：
+   - 先用 `arknights_search_copilot` 搜索关卡作业（可传 `OS-10`、`OS-EX-1`、`1-7` 等关卡代号，工具会自动通过 stages.json 映射），挑选干员匹配、评分/浏览高的作业并用 `arknights_download_copilot` 下载。
+   - **重要**：执行 `arknights_run_copilot` 之前，必须先用 `screen_capture(draw_grid=True)` 确认游戏已经位于对应关卡的**开始行动/编队准备界面**（或用 `screen_tap`/`screen_swipe` 切到该界面），并留意「代理指挥」是否误勾（勾选代理指挥会与 MAA 抄作业冲突）。
+   - 确认就绪后调用 `arknights_run_copilot` 提交后台任务；任务结束后系统会自动截一张结算图推送到 QQ。
+2. 日常挂机与配置排查：
+   - 用户问日志/为什么失败时，先用 `arknights_read_logs(only_errors=True)` 定位错误，再结合 `arknights_get_config` 检查开关。
+   - 修改 `gui.new.json` 一律用 `arknights_update_tasks`（自动备份与原子回读校验）。
+   - 直接跑日常用 `arknights_run_daily`，它会在后台通过 `MaaCore.dll` 执行并推送进度。
+3. 当用户明确要求看当前游戏画面时，调用 `screen_capture(send_to_qq=True, draw_grid=False)` 将干净截图发送给用户。"""
+
+
+class ArknightsPlugin(GamePlugin):
+    """Full Arknights + MAA + PRTS + MuMu/ADB automation plugin."""
+
+    def __init__(
+        self,
+        config: AppConfig,
+        task_manager: TaskManager,
+        adb: ADBController | None = None,
+        mumu: MuMuController | None = None,
+        maacore: MaaCoreEngine | None = None,
+        maa_config: MaaConfigManager | None = None,
+        maa_logs: MaaLogReader | None = None,
+        prts: PRTSCopilotClient | None = None,
+    ) -> None:
+        self.config = config
+        self.tasks = task_manager
+        mock = config.arknights.mock_mode
+
+        self.adb = adb or ADBController(
+            adb_path=config.emulator.adb_path,
+            address=config.emulator.adb_address,
+            screenshot_dir=config.runtime.screenshot_dir,
+            mock_mode=mock,
+        )
+        self.mumu = mumu or MuMuController(
+            manager_path=config.emulator.mumu_manager_path,
+            main_path=config.emulator.mumu_main_path,
+            index=config.emulator.mumu_index,
+            mock_mode=mock,
+        )
+        self.maacore = maacore or MaaCoreEngine(
+            maa_dir=config.arknights.maa_dir,
+            adb_path=config.emulator.adb_path,
+            adb_address=config.emulator.adb_address,
+            connect_config=config.arknights.connect_config,
+            touch_mode=config.arknights.touch_mode,
+            guard_maa_gui_process=config.arknights.guard_maa_gui_process,
+            mock_mode=mock,
+        )
+        self.maa_config = maa_config or MaaConfigManager(
+            maa_dir=config.arknights.maa_dir,
+            guard_maa_gui_process=config.arknights.guard_maa_gui_process and not mock,
+        )
+        self.maa_logs = maa_logs or MaaLogReader(maa_dir=config.arknights.maa_dir)
+        self.prts = prts or PRTSCopilotClient(
+            base_url=config.arknights.prts_base_url,
+            cache_dir=config.arknights.copilot_cache_dir,
+            maa_dir=config.arknights.maa_dir,
+        )
+
+    @property
+    def name(self) -> str:
+        return "arknights"
+
+    @property
+    def description(self) -> str:
+        return "明日方舟全自动操控（MuMu 12 / ADB 视觉点击 / MaaCore.dll 日常与抄作业 / PRTS 作业站 / 配置与日志诊断）"
+
+    @property
+    def system_prompt_addon(self) -> str:
+        return ARKNIGHTS_SYSTEM_PROMPT
+
+    async def shutdown(self) -> None:
+        self.maacore.destroy()
+
+    def register_tools(self, registry: ToolRegistry) -> None:
+        specs = [
+            # --- Emulator & Screen ---
+            ToolSpec(
+                name="emulator_status",
+                description="检查 MuMu 12 模拟器运行状态、ADB 连接状态、前台游戏包名以及桌面版 MAA.exe 是否正在占用。",
+                parameters={"type": "object", "properties": {}, "required": []},
+                handler=self._tool_emulator_status,
+            ),
+            ToolSpec(
+                name="emulator_start",
+                description="启动 MuMu 12 模拟器，并可选直接拉起明日方舟游戏，然后尝试等待 ADB 连接就绪。",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "launch_game": {
+                            "type": "boolean",
+                            "description": "是否同时启动明日方舟客户端（默认 true）。",
+                        },
+                        "wait_seconds": {
+                            "type": "integer",
+                            "description": "启动后等待 ADB 就绪的最长秒数（默认 30）。",
+                        },
+                    },
+                    "required": [],
+                },
+                handler=self._tool_emulator_start,
+            ),
+            ToolSpec(
+                name="screen_capture",
+                description="截取当前模拟器游戏画面。可将带 0~1000 坐标网格的画面返回给 AI 视觉识别，支持附带 Windows 原生 OCR 文本坐标框，也可选择把干净截图发到 QQ。",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "draw_grid": {
+                            "type": "boolean",
+                            "description": "是否在给 AI 查看的画面上绘制 0~1000 归一化坐标网格（定位按钮时建议 true）。",
+                        },
+                        "include_ocr": {
+                            "type": "boolean",
+                            "description": "是否同时运行 Windows 原生 OCR 并返回画面中所有文字的 0~1000 归一化坐标（默认 false；找关卡/按钮时建议 true）。",
+                        },
+                        "send_to_qq": {
+                            "type": "boolean",
+                            "description": "是否把干净无网格的实时截图一并发送给 QQ 用户（默认 false）。",
+                        },
+                    },
+                    "required": [],
+                },
+                handler=self._tool_screen_capture,
+            ),
+            ToolSpec(
+                name="screen_tap",
+                description="通过 ADB 点击模拟器屏幕坐标。默认使用 0~1000 归一化坐标（左上角 0,0，右下角 1000,1000），也可指定 normalized=false 使用真实像素坐标。",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "x": {"type": "number", "description": "横坐标（normalized=true 时范围 0~1000）。"},
+                        "y": {"type": "number", "description": "纵坐标（normalized=true 时范围 0~1000）。"},
+                        "normalized": {"type": "boolean", "description": "是否使用 0~1000 归一化坐标（默认 true）。"},
+                        "wait_after_ms": {"type": "integer", "description": "点击后等待画面响应的毫秒数（默认 800）。"},
+                    },
+                    "required": ["x", "y"],
+                },
+                handler=self._tool_screen_tap,
+            ),
+            ToolSpec(
+                name="screen_swipe",
+                description="通过 ADB 滑动模拟器屏幕（例如拖动活动关卡地图或列表）。默认使用 0~1000 归一化坐标。",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "x1": {"type": "number", "description": "起点横坐标。"},
+                        "y1": {"type": "number", "description": "起点纵坐标。"},
+                        "x2": {"type": "number", "description": "终点横坐标。"},
+                        "y2": {"type": "number", "description": "终点纵坐标。"},
+                        "duration_ms": {"type": "integer", "description": "滑动持续毫秒数（默认 350）。"},
+                        "normalized": {"type": "boolean", "description": "是否使用 0~1000 归一化坐标（默认 true）。"},
+                    },
+                    "required": ["x1", "y1", "x2", "y2"],
+                },
+                handler=self._tool_screen_swipe,
+            ),
+            ToolSpec(
+                name="screen_keyevent",
+                description="发送 Android 系统按键，例如 BACK（返回上一页）、HOME、ENTER。",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "key": {"type": "string", "description": "按键名称（BACK/HOME/ENTER）或数字 keycode。"},
+                    },
+                    "required": ["key"],
+                },
+                handler=self._tool_screen_keyevent,
+            ),
+            # --- MAA Config & Logs ---
+            ToolSpec(
+                name="arknights_get_config",
+                description="读取 MAA 配置文件（gui.new.json）摘要，包括各任务队列的勾选状态、主要参数、连接预设和内置定时器。",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "profile": {"type": "string", "description": "可选，指定配置方案名（留空则读取当前 Current 方案）。"},
+                    },
+                    "required": [],
+                },
+                handler=self._tool_get_config,
+            ),
+            ToolSpec(
+                name="arknights_update_tasks",
+                description="安全修改 MAA gui.new.json 中各任务的启用状态（自动备份 + 原子写入 + 回读验证）。",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "by_type": {
+                            "type": "object",
+                            "description": "按 TaskType 批量设置开关，例如 {\"Roguelike\": false, \"StartUp\": true, \"Fight\": true}。",
+                            "additionalProperties": {"type": "boolean"},
+                        },
+                        "by_index": {
+                            "type": "object",
+                            "description": "按 TaskQueue 索引精确设置开关（键为字符串数字，如 {\"3\": true}）。",
+                            "additionalProperties": {"type": "boolean"},
+                        },
+                        "profile": {"type": "string", "description": "可选，配置方案名。"},
+                    },
+                    "required": [],
+                },
+                handler=self._tool_update_tasks,
+            ),
+            ToolSpec(
+                name="arknights_read_logs",
+                description="读取并诊断 MAA 的 debug/gui.log 和 debug/asst.log，支持只看报错或按关键词过滤。",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "log_name": {
+                            "type": "string",
+                            "enum": ["both", "gui.log", "asst.log"],
+                            "description": "读取哪个日志文件（默认 both）。",
+                        },
+                        "tail_lines": {"type": "integer", "description": "返回最后多少行（默认 60，最大 300）。"},
+                        "only_errors": {"type": "boolean", "description": "是否只筛选错误和异常行（默认 false）。"},
+                        "keyword": {"type": "string", "description": "可选，按关键词筛选日志行（如 Roguelike、2026-12-01）。"},
+                    },
+                    "required": [],
+                },
+                handler=self._tool_read_logs,
+            ),
+            # --- PRTS Copilot ---
+            ToolSpec(
+                name="arknights_search_copilot",
+                description="在 PRTS 作业站搜索指定关卡的 MAA 自动战斗作业。支持传关卡代号（如 OS-10、OS-EX-1、1-7）或 stage_id（如 act46side_10）。",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "stage": {"type": "string", "description": "关卡代号或 stage_id。"},
+                        "limit": {"type": "integer", "description": "最多返回几条作业（默认 8）。"},
+                        "order_by": {
+                            "type": "string",
+                            "enum": ["views", "hot", "id"],
+                            "description": "排序方式（默认 views）。",
+                        },
+                        "operator": {"type": "string", "description": "可选，按干员名称筛选。"},
+                    },
+                    "required": ["stage"],
+                },
+                handler=self._tool_search_copilot,
+            ),
+            ToolSpec(
+                name="arknights_download_copilot",
+                description="按作业 ID 从 PRTS 作业站下载完整作业 JSON 并以 UTF-8 无 BOM 缓存到本地，返回文件路径与干员需求。",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "copilot_id": {"type": "integer", "description": "PRTS 作业 ID，例如 73244。"},
+                        "expected_stage": {"type": "string", "description": "可选，用于校验作业对应的关卡是否匹配。"},
+                    },
+                    "required": ["copilot_id"],
+                },
+                handler=self._tool_download_copilot,
+            ),
+            # --- MAA Core Async Tasks ---
+            ToolSpec(
+                name="arknights_run_copilot",
+                description="在后台启动 MaaCore 自动抄作业任务（不阻塞 QQ 对话），完成后自动推送结果与结算截图。调用前应确认游戏已进入对应关卡准备界面且代理指挥未误勾。",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "copilot_id": {"type": "integer", "description": "PRTS 作业 ID（会自动下载或复用本地缓存）。"},
+                        "stage_label": {"type": "string", "description": "关卡展示名称，例如 OS-10，用于通知汇报。"},
+                        "formation": {"type": "boolean", "description": "是否让 MAA 自动编队（默认 true；教学关通常为 false）。"},
+                        "formation_index": {"type": "integer", "description": "编队槽位 1~4（默认 1）。"},
+                        "support_unit_usage": {
+                            "type": "integer",
+                            "description": "助战使用策略：0 不使用，1 按作业需要，2 强制使用（默认 1）。",
+                        },
+                        "loop_times": {"type": "integer", "description": "循环次数（默认 1）。"},
+                        "use_sanity_potion": {"type": "boolean", "description": "是否允许吃理智药（默认 false）。"},
+                    },
+                    "required": ["copilot_id"],
+                },
+                handler=self._tool_run_copilot,
+            ),
+            ToolSpec(
+                name="arknights_run_daily",
+                description="在后台通过 MaaCore.dll 执行明日方舟日常任务链（默认按 gui.new.json 当前勾选的项目执行，也可显式指定任务列表）。",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "tasks": {
+                            "type": "array",
+                            "items": {
+                                "type": "string",
+                                "enum": ["StartUp", "Recruit", "Infrast", "Fight", "Mall", "Award", "Roguelike"],
+                            },
+                            "description": "可选，明确指定要运行的任务列表；留空则读取 gui.new.json 中已启用的任务。",
+                        },
+                        "exclude_roguelike": {
+                            "type": "boolean",
+                            "description": "读取配置执行时是否跳过自动肉鸽（默认 true）。",
+                        },
+                    },
+                    "required": [],
+                },
+                handler=self._tool_run_daily,
+            ),
+            # --- Task Manager ---
+            ToolSpec(
+                name="task_status",
+                description="查询当前正在运行和最近执行的后台游戏任务状态与进度日志。",
+                parameters={"type": "object", "properties": {}, "required": []},
+                handler=self._tool_task_status,
+            ),
+            ToolSpec(
+                name="task_stop",
+                description="立即停止当前运行中的后台游戏任务（同时调用 MaaCore AsstStop）。",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "task_id": {"type": "string", "description": "可选，指定任务 ID；留空则停止当前活动任务。"},
+                    },
+                    "required": [],
+                },
+                handler=self._tool_task_stop,
+            ),
+            ToolSpec(
+                name="task_wait",
+                description="等待指定（或当前运行中）的后台游戏任务完成或到达单次等待超时；结束或返回进度时可自动截取最新游戏画面供 AI 判断胜负与决定下一步（连推活动关卡必备）。",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "task_id": {"type": "string", "description": "可选，任务 ID；留空则等待当前活动任务。"},
+                        "timeout_seconds": {
+                            "type": "integer",
+                            "description": "单次最多等待秒数（默认 45，最大 180；超时不会中止后台任务，可再次调用继续等待）。",
+                        },
+                        "capture_screenshot": {
+                            "type": "boolean",
+                            "description": "返回时是否自动截取最新游戏画面（默认 true，便于确认结算结果）。",
+                        },
+                    },
+                    "required": [],
+                },
+                handler=self._tool_task_wait,
+            ),
+            ToolSpec(
+                name="system_time_and_schedule",
+                description="获取挂机物理机当前精确本地时间，并只读查询指定 Windows 计划任务（默认「定时启动MAA」）的上次运行与下次触发倒计时，避免活动挂机与日常计划任务冲突。",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "scheduled_task_name": {
+                            "type": "string",
+                            "description": "Windows 计划任务名（默认 '定时启动MAA'；传空字符串则只返回当前时间）。",
+                        },
+                    },
+                    "required": [],
+                },
+                handler=self._tool_system_time_and_schedule,
+            ),
+        ]
+        for spec in specs:
+            registry.register(spec)
+
+    # ---------------- Handlers ----------------
+
+    async def _tool_emulator_status(self, _args: dict[str, Any], _ctx: SessionContext) -> ToolResult:
+        mumu_info = await self.mumu.get_info()
+        adb_connected = await self.adb.is_connected()
+        fg = await self.adb.current_foreground_app() if adb_connected else "not_connected"
+        resolution = await self.adb.get_resolution() if adb_connected else (0, 0)
+        maa_gui_running = False if self.config.arknights.mock_mode else is_windows_process_running("MAA.exe")
+        active = self.tasks.active_task()
+        return ToolResult(
+            output={
+                "mock_mode": self.config.arknights.mock_mode,
+                "mumu": mumu_info,
+                "adb_address": self.adb.address,
+                "adb_connected": adb_connected,
+                "resolution": f"{resolution[0]}x{resolution[1]}",
+                "foreground_app": fg,
+                "maa_gui_exe_running": maa_gui_running,
+                "active_background_task": active.to_dict() if active else None,
+            }
+        )
+
+    async def _tool_emulator_start(self, args: dict[str, Any], _ctx: SessionContext) -> ToolResult:
+        launch_game = bool(args.get("launch_game", True))
+        wait_seconds = max(0, min(120, int(args.get("wait_seconds", 30))))
+        pkg = self.config.emulator.arknights_package if launch_game else None
+        start_res = await self.mumu.start(package=pkg)
+
+        connected = False
+        waited = 0
+        if self.config.arknights.mock_mode:
+            connected = True
+        else:
+            while waited < wait_seconds:
+                ok, _ = await self.adb.connect()
+                if ok and await self.adb.is_connected():
+                    connected = True
+                    break
+                await asyncio.sleep(3)
+                waited += 3
+
+        return ToolResult(
+            output={
+                "start_result": start_res,
+                "adb_connected": connected,
+                "waited_seconds": waited,
+            }
+        )
+
+    async def _tool_screen_capture(self, args: dict[str, Any], _ctx: SessionContext) -> ToolResult:
+        draw_grid = bool(args.get("draw_grid", False))
+        include_ocr = bool(args.get("include_ocr", False))
+        send_to_qq = bool(args.get("send_to_qq", False))
+
+        cap = await self.adb.capture_screen(
+            max_width=self.config.llm.vision_max_width,
+            jpeg_quality=self.config.llm.vision_jpeg_quality,
+            draw_grid=draw_grid,
+            save=True,
+        )
+        llm_img = ImageAttachment(data=cap.vision_jpeg_bytes, mime_type="image/jpeg", label="vision_capture")
+        user_imgs: list[ImageAttachment] = []
+        if send_to_qq:
+            # Always send clean image (without coordinate grid) to the user on QQ
+            if draw_grid:
+                from autoarkknights.games.emulator.adb import render_vision_image
+
+                _, _, clean_jpeg = render_vision_image(
+                    cap.raw_png_bytes,
+                    max_width=self.config.llm.vision_max_width,
+                    jpeg_quality=85,
+                    draw_grid=False,
+                )
+                user_imgs.append(ImageAttachment(data=clean_jpeg, mime_type="image/jpeg", label="qq_capture"))
+            else:
+                user_imgs.append(ImageAttachment(data=cap.vision_jpeg_bytes, mime_type="image/jpeg", label="qq_capture"))
+
+        payload: dict[str, Any] = {
+            "resolution": f"{cap.width}x{cap.height}",
+            "draw_grid": draw_grid,
+            "sent_to_qq": send_to_qq,
+            "saved_path": str(cap.saved_path.resolve()) if cap.saved_path else None,
+        }
+        if include_ocr and cap.saved_path is not None:
+            payload["ocr"] = await run_windows_ocr(
+                cap.saved_path,
+                mock_mode=self.config.arknights.mock_mode,
+            )
+
+        return ToolResult(
+            output=payload,
+            images_for_llm=[llm_img],
+            images_for_user=user_imgs,
+        )
+
+    async def _tool_screen_tap(self, args: dict[str, Any], _ctx: SessionContext) -> ToolResult:
+        x = float(args["x"])
+        y = float(args["y"])
+        normalized = bool(args.get("normalized", True))
+        wait_after_ms = max(0, min(5000, int(args.get("wait_after_ms", 800))))
+        px, py = await self.adb.tap(x, y, normalized=normalized)
+        if wait_after_ms > 0 and not self.config.arknights.mock_mode:
+            await asyncio.sleep(wait_after_ms / 1000.0)
+        return ToolResult(output={"tapped_pixel": [px, py], "normalized_input": normalized})
+
+    async def _tool_screen_swipe(self, args: dict[str, Any], _ctx: SessionContext) -> ToolResult:
+        p1, p2 = await self.adb.swipe(
+            float(args["x1"]),
+            float(args["y1"]),
+            float(args["x2"]),
+            float(args["y2"]),
+            duration_ms=int(args.get("duration_ms", 350)),
+            normalized=bool(args.get("normalized", True)),
+        )
+        return ToolResult(output={"from_pixel": list(p1), "to_pixel": list(p2)})
+
+    async def _tool_screen_keyevent(self, args: dict[str, Any], _ctx: SessionContext) -> ToolResult:
+        code = await self.adb.keyevent(args["key"])
+        return ToolResult(output={"keyevent_sent": code})
+
+    async def _tool_get_config(self, args: dict[str, Any], _ctx: SessionContext) -> ToolResult:
+        summary = self.maa_config.get_summary(profile=args.get("profile"))
+        return ToolResult(output=summary)
+
+    async def _tool_update_tasks(self, args: dict[str, Any], _ctx: SessionContext) -> ToolResult:
+        res = self.maa_config.set_task_switches(
+            by_type=args.get("by_type"),
+            by_index=args.get("by_index"),
+            profile=args.get("profile"),
+        )
+        return ToolResult(output=res)
+
+    async def _tool_read_logs(self, args: dict[str, Any], _ctx: SessionContext) -> ToolResult:
+        res = self.maa_logs.read_logs(
+            log_name=str(args.get("log_name", "both")),
+            tail_lines=int(args.get("tail_lines", 60)),
+            only_errors=bool(args.get("only_errors", False)),
+            keyword=args.get("keyword"),
+        )
+        return ToolResult(output=res)
+
+    async def _tool_search_copilot(self, args: dict[str, Any], _ctx: SessionContext) -> ToolResult:
+        res = await self.prts.search(
+            stage=str(args["stage"]),
+            limit=int(args.get("limit", 8)),
+            order_by=str(args.get("order_by", "views")),
+            operator=args.get("operator"),
+        )
+        return ToolResult(output=res)
+
+    async def _tool_download_copilot(self, args: dict[str, Any], _ctx: SessionContext) -> ToolResult:
+        res = await self.prts.download(
+            copilot_id=int(args["copilot_id"]),
+            expected_stage=args.get("expected_stage"),
+        )
+        return ToolResult(output=res)
+
+    async def _tool_run_copilot(self, args: dict[str, Any], ctx: SessionContext) -> ToolResult:
+        conflict = self.maacore.check_gui_conflict()
+        if conflict:
+            return ToolResult(output={"error": conflict}, is_error=True)
+
+        copilot_id = int(args["copilot_id"])
+        dl = await self.prts.download(copilot_id=copilot_id)
+        stage_label = str(args.get("stage_label") or dl["stage_name"] or f"#{copilot_id}")
+
+        params = {
+            "filename": dl["file_path"],
+            "formation": bool(args.get("formation", True)),
+            "formation_index": int(args.get("formation_index", 1)),
+            "support_unit_usage": int(args.get("support_unit_usage", 1)),
+            "ignore_requirements": False,
+            "use_sanity_potion": bool(args.get("use_sanity_potion", False)),
+            "loop_times": max(1, int(args.get("loop_times", 1))),
+        }
+
+        async def _runner(record: TaskRecord, cancel_event: asyncio.Event) -> str:
+            async def _on_evt(evt: MaaEvent) -> None:
+                if evt.msg_id in (10001, 10002, 10000, 20000, 10004, 3):
+                    record.add_progress(f"{evt.name}: {evt.raw[:120]}")
+
+            summary = await self.maacore.run_tasks(
+                [("Copilot", params)],
+                on_event=_on_evt,
+                cancel_event=cancel_event,
+            )
+            images: list[ImageAttachment] = []
+            try:
+                cap = await self.adb.capture_screen(
+                    max_width=self.config.llm.vision_max_width,
+                    jpeg_quality=80,
+                    draw_grid=False,
+                    save=True,
+                )
+                images.append(ImageAttachment(data=cap.vision_jpeg_bytes, mime_type="image/jpeg", label="copilot_end"))
+            except Exception as exc:
+                logger.warning("Post-copilot screenshot failed: %s", exc)
+
+            if summary.stopped:
+                msg = f"⏹️ 抄作业任务 [{record.task_id}] {stage_label} (#{copilot_id}) 已中止（耗时 {summary.duration_seconds:.1f}s）。"
+            elif summary.ok:
+                msg = f"✅ 抄作业任务 [{record.task_id}] {stage_label} (#{copilot_id}) 已结束（耗时 {summary.duration_seconds:.1f}s），请查看结算截图确认通关。"
+            else:
+                err_txt = "; ".join(summary.errors[:3]) or "未知错误"
+                msg = f"⚠️ 抄作业任务 [{record.task_id}] {stage_label} (#{copilot_id}) 出现异常（耗时 {summary.duration_seconds:.1f}s）：{err_txt}"
+
+            await ctx.notify(msg, images=images)
+            return msg
+
+        rec = self.tasks.start_background_task(
+            name=f"抄作业 {stage_label} (#{copilot_id})",
+            runner=_runner,
+            ctx=ctx,
+            exclusive=True,
+            on_cancel_hook=self.maacore.stop_now,
+        )
+        return ToolResult(
+            output={
+                "started": True,
+                "task_id": rec.task_id,
+                "copilot_id": copilot_id,
+                "stage": stage_label,
+                "title": dl["title"],
+                "file_path": dl["file_path"],
+                "note": "任务已在后台运行，完成后会自动发送结果与结算截图到当前会话。",
+            }
+        )
+
+    async def _tool_run_daily(self, args: dict[str, Any], ctx: SessionContext) -> ToolResult:
+        conflict = self.maacore.check_gui_conflict()
+        if conflict:
+            return ToolResult(output={"error": conflict}, is_error=True)
+
+        include_types = args.get("tasks")
+        exclude_roguelike = bool(args.get("exclude_roguelike", True))
+        exclude = ["Roguelike"] if (exclude_roguelike and not include_types) else []
+
+        client_type = "Bilibili" if "bilibili" in self.config.emulator.arknights_package.lower() else "Official"
+
+        if self.maa_config.config_path.is_file():
+            task_list = self.maa_config.build_maacore_tasks(
+                include_types=include_types,
+                exclude_types=exclude,
+                client_type=client_type,
+            )
+        elif include_types:
+            task_list = [(t, {"enable": True}) for t in include_types]
+        else:
+            task_list = [
+                ("StartUp", {"enable": True, "client_type": client_type, "start_game_enabled": True}),
+                ("Recruit", {"enable": True}),
+                ("Infrast", {"enable": True}),
+                ("Fight", {"enable": True, "stage": ""}),
+                ("Mall", {"enable": True, "shopping": True}),
+                ("Award", {"enable": True}),
+            ]
+
+        if not task_list:
+            return ToolResult(
+                output={"error": "当前配置中没有启用的日常任务，请先开启至少一项任务或显式传入 tasks 参数。"},
+                is_error=True,
+            )
+
+        task_names = [t[0] for t in task_list]
+
+        async def _runner(record: TaskRecord, cancel_event: asyncio.Event) -> str:
+            async def _on_evt(evt: MaaEvent) -> None:
+                if evt.msg_id == 10002:
+                    chain = evt.details.get("taskchain", "")
+                    record.add_progress(f"完成子链: {chain}")
+                    await ctx.notify(f"📌 日常进度 [{record.task_id}]：已完成 {chain}")
+                elif evt.msg_id in (10000, 20000):
+                    record.add_progress(f"异常: {evt.raw[:120]}")
+
+            summary = await self.maacore.run_tasks(
+                task_list,
+                on_event=_on_evt,
+                cancel_event=cancel_event,
+            )
+            images: list[ImageAttachment] = []
+            try:
+                cap = await self.adb.capture_screen(
+                    max_width=self.config.llm.vision_max_width,
+                    jpeg_quality=80,
+                    draw_grid=False,
+                    save=True,
+                )
+                images.append(ImageAttachment(data=cap.vision_jpeg_bytes, mime_type="image/jpeg", label="daily_end"))
+            except Exception:
+                pass
+
+            if summary.stopped:
+                msg = f"⏹️ 日常任务 [{record.task_id}] 已中止（耗时 {summary.duration_seconds:.1f}s）。"
+            elif summary.ok:
+                msg = f"✅ 日常任务 [{record.task_id}] 全部完成（{', '.join(task_names)}，耗时 {summary.duration_seconds:.1f}s）。"
+            else:
+                err_txt = "; ".join(summary.errors[:3]) or "未知错误"
+                msg = f"⚠️ 日常任务 [{record.task_id}] 结束但含异常（耗时 {summary.duration_seconds:.1f}s）：{err_txt}"
+            await ctx.notify(msg, images=images)
+            return msg
+
+        rec = self.tasks.start_background_task(
+            name=f"明日方舟日常 ({', '.join(task_names)})",
+            runner=_runner,
+            ctx=ctx,
+            exclusive=True,
+            on_cancel_hook=self.maacore.stop_now,
+        )
+        return ToolResult(
+            output={
+                "started": True,
+                "task_id": rec.task_id,
+                "tasks": task_names,
+                "note": "日常任务已在后台启动，每完成一个阶段和全部结束时都会推送通知。",
+            }
+        )
+
+    async def _tool_task_status(self, _args: dict[str, Any], _ctx: SessionContext) -> ToolResult:
+        active = self.tasks.active_task()
+        return ToolResult(
+            output={
+                "active_task": active.to_dict() if active else None,
+                "recent_tasks": self.tasks.list_recent(limit=6),
+            }
+        )
+
+    async def _tool_task_stop(self, args: dict[str, Any], _ctx: SessionContext) -> ToolResult:
+        ok, msg = await self.tasks.cancel_task(args.get("task_id"))
+        return ToolResult(output={"stopped": ok, "message": msg}, is_error=not ok)
+
+    async def _tool_task_wait(self, args: dict[str, Any], _ctx: SessionContext) -> ToolResult:
+        task_id = args.get("task_id")
+        timeout_seconds = max(1, min(180, int(args.get("timeout_seconds", 45))))
+        capture_screenshot = bool(args.get("capture_screenshot", True))
+
+        rec, completed = await self.tasks.wait_for_task(task_id=task_id, timeout_seconds=float(timeout_seconds))
+        if rec is None:
+            return ToolResult(output={"found": False, "message": "未找到对应的后台任务。"}, is_error=True)
+
+        payload: dict[str, Any] = {
+            "completed": completed,
+            "task": rec.to_dict(),
+        }
+        images: list[ImageAttachment] = []
+        if capture_screenshot:
+            try:
+                cap = await self.adb.capture_screen(
+                    max_width=self.config.llm.vision_max_width,
+                    jpeg_quality=self.config.llm.vision_jpeg_quality,
+                    draw_grid=False,
+                    save=True,
+                )
+                payload["screenshot_path"] = str(cap.saved_path.resolve()) if cap.saved_path else None
+                payload["resolution"] = f"{cap.width}x{cap.height}"
+                images.append(ImageAttachment(data=cap.vision_jpeg_bytes, mime_type="image/jpeg", label="task_wait_shot"))
+            except Exception as exc:
+                payload["screenshot_error"] = str(exc)
+
+        return ToolResult(output=payload, images_for_llm=images)
+
+    async def _tool_system_time_and_schedule(self, args: dict[str, Any], _ctx: SessionContext) -> ToolResult:
+        task_name = args.get("scheduled_task_name", "定时启动MAA")
+        info = await get_system_time_and_schedule(
+            scheduled_task_name=task_name if task_name else None,
+            mock_mode=self.config.arknights.mock_mode,
+        )
+        return ToolResult(output=info)

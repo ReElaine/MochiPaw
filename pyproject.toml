@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "autoarkknights"
+version = "0.1.0"
+description = "AI-powered game automation agent for Arknights (MAA + ADB + PRTS) with OneBot v11 QQ integration"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "httpx>=0.27.0",
+    "PyYAML>=6.0",
+    "Pillow>=10.0.0",
+    "websockets>=12.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.23.0",
+]
+
+[project.scripts]
+autoarkknights = "autoarkknights.main:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

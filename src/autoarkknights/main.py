@@ -1,0 +1,270 @@
+from __future__ import annotations
+
+import argparse
+import asyncio
+import logging
+import os
+import sys
+from pathlib import Path
+
+from autoarkknights.bot.onebot_v11 import IncomingQQMessage, OneBotV11Server, download_qq_images
+from autoarkknights.bot.router import MessageRouter
+from autoarkknights.config import AppConfig, load_config
+from autoarkknights.core.agent import GameAgent
+from autoarkknights.core.registry import ToolRegistry
+from autoarkknights.core.task_manager import TaskManager
+from autoarkknights.core.types import ImageAttachment, SessionContext
+from autoarkknights.games.arknights.plugin import ArknightsPlugin
+from autoarkknights.llm.openai_client import OpenAICompatClient
+from autoarkknights.mcp.server import MCPProtocolHandler, StreamableHTTPMCPServer, run_stdio_server
+
+logger = logging.getLogger(__name__)
+
+
+def build_application(config: AppConfig) -> tuple[MessageRouter, ToolRegistry, TaskManager]:
+    config.ensure_directories()
+    registry = ToolRegistry()
+    task_manager = TaskManager()
+
+    ark_plugin: ArknightsPlugin | None = None
+    if config.arknights.enabled:
+        ark_plugin = ArknightsPlugin(config=config, task_manager=task_manager)
+        registry.register_plugin(ark_plugin)
+
+    llm_client = OpenAICompatClient(config.llm)
+    agent = GameAgent(llm_config=config.llm, llm_client=llm_client, registry=registry)
+    router = MessageRouter(
+        config=config,
+        agent=agent,
+        registry=registry,
+        task_manager=task_manager,
+        arknights_plugin=ark_plugin,
+    )
+    return router, registry, task_manager
+
+
+async def run_server(config: AppConfig) -> None:
+    router, registry, task_manager = build_application(config)
+    await registry.startup_all()
+
+    server_ref: list[OneBotV11Server] = []
+
+    async def _on_qq_message(msg: IncomingQQMessage) -> None:
+        server = server_ref[0]
+        logger.info(
+            "QQ [%s] from user=%s group=%s: %s",
+            msg.message_type,
+            msg.user_id,
+            msg.group_id,
+            msg.text[:120],
+        )
+
+        async def _notify(text: str, images: list[ImageAttachment]) -> None:
+            try:
+                await server.send_reply(msg, text, images=images)
+            except Exception as exc:
+                logger.warning("Failed to push notification to %s: %s", msg.session_id, exc)
+
+        ctx = SessionContext(
+            session_id=msg.session_id,
+            user_id=msg.user_id,
+            group_id=msg.group_id,
+            notify_callback=_notify,
+        )
+        user_images = await download_qq_images(msg.image_urls) if msg.image_urls else []
+        reply = await router.process(msg.text, ctx, user_images=user_images)
+        await server.send_reply(msg, reply.text, images=reply.images)
+
+    server = OneBotV11Server(config=config.onebot, on_message=_on_qq_message)
+    server_ref.append(server)
+    await server.start()
+
+    stop_event = asyncio.Event()
+    try:
+        await stop_event.wait()
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        logger.info("Shutting down AutoArkKnights server...")
+    finally:
+        await task_manager.shutdown()
+        await server.stop()
+        await registry.shutdown_all()
+
+
+async def run_cli(config: AppConfig) -> None:
+    router, registry, task_manager = build_application(config)
+    await registry.startup_all()
+
+    async def _notify(text: str, images: list[ImageAttachment]) -> None:
+        img_note = f" [附带 {len(images)} 张截图]" if images else ""
+        print(f"\n[后台推送] {text}{img_note}\n你> ", end="", flush=True)
+
+    ctx = SessionContext(session_id="cli:local", user_id=0, notify_callback=_notify)
+    print("AutoArkKnights 本地交互调试端已启动（输入 /help 查看指令，输入 exit 退出）。")
+
+    try:
+        while True:
+            try:
+                user_text = await asyncio.to_thread(input, "你> ")
+            except EOFError:
+                break
+            if user_text.strip().lower() in ("exit", "quit"):
+                break
+            if not user_text.strip():
+                continue
+            reply = await router.process(user_text, ctx)
+            img_note = f" [附带 {len(reply.images)} 张截图]" if reply.images else ""
+            print(f"AI> {reply.text}{img_note}")
+    except KeyboardInterrupt:
+        pass
+    finally:
+        await task_manager.shutdown()
+        await registry.shutdown_all()
+
+
+def run_check(config: AppConfig) -> int:
+    print("=== AutoArkKnights 环境自检 ===")
+    print(f"LLM Base URL : {config.llm.base_url}")
+    print(f"LLM Model    : {config.llm.model}")
+    print(f"LLM API Key  : {'已配置' if config.llm.api_key else '未配置（请在 config.yaml 或 .env 设置 LLM_API_KEY）'}")
+    print(f"OneBot WS    : ws://{config.onebot.host}:{config.onebot.port}{config.onebot.ws_path}")
+    print(f"Access Token : {'已配置' if config.onebot.access_token else '未配置（建议设置强随机 Token）'}")
+    print(f"QQ 白名单    : users={config.onebot.allowed_users}, groups={config.onebot.allowed_groups}")
+    print(f"Mock 模式    : {config.arknights.mock_mode}")
+
+    checks = [
+        ("MuMuManager.exe", Path(config.emulator.mumu_manager_path)),
+        ("ADB 可执行文件", Path(config.emulator.adb_path)),
+        ("MAA 目录", Path(config.arknights.maa_dir)),
+        ("MaaCore.dll", Path(config.arknights.maa_dir) / "MaaCore.dll"),
+        ("MAA gui.new.json", Path(config.arknights.maa_dir) / "config" / "gui.new.json"),
+    ]
+    for label, path in checks:
+        exists = path.exists()
+        status = "OK" if exists else "缺失（若在非挂机机测试可加 --mock）"
+        print(f"  - {label:18s}: {status} ({path})")
+
+    _, registry, _ = build_application(config)
+    print(f"已加载插件   : {[p.name for p in registry.plugins]}")
+    print(f"已注册工具   : {len(registry.list_tool_names())} 个 -> {', '.join(registry.list_tool_names())}")
+    return 0
+
+
+async def run_mcp(
+    config: AppConfig,
+    transport: str = "stdio",
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    path: str = "/mcp",
+    token: str = "",
+) -> None:
+    _, registry, task_manager = build_application(config)
+    await registry.startup_all()
+    handler = MCPProtocolHandler(registry=registry)
+
+    try:
+        if transport == "stdio":
+            await run_stdio_server(handler)
+        elif transport == "http":
+            effective_token = token or os.environ.get("MCP_AUTH_TOKEN", "")
+            server = StreamableHTTPMCPServer(
+                handler=handler,
+                host=host,
+                port=port,
+                path=path,
+                auth_token=effective_token,
+            )
+            await server.start()
+            stop_event = asyncio.Event()
+            try:
+                await stop_event.wait()
+            except (KeyboardInterrupt, asyncio.CancelledError):
+                pass
+            finally:
+                await server.stop()
+        else:
+            raise ValueError(f"Unsupported MCP transport: {transport}")
+    finally:
+        await task_manager.shutdown()
+        await registry.shutdown_all()
+
+
+def _setup_logging(level_name: str) -> None:
+    level = getattr(logging, level_name.upper(), logging.INFO)
+    logging.basicConfig(
+        level=level,
+        stream=sys.stderr,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="autoarkknights",
+        description="AutoArkKnights — 通用游戏自动化 MCP Server & OneBot v11 QQ 助手",
+    )
+    parser.add_argument(
+        "command",
+        choices=["mcp", "serve", "cli", "check"],
+        help="mcp: 启动通用 MCP Server (推荐接入 DSH / AstrBot / Codex / Claude Code); serve: 独立 OneBot v11 QQ 服务; cli: 本地终端调试; check: 环境自检",
+    )
+    parser.add_argument(
+        "-c",
+        "--config",
+        default="config.yaml",
+        help="YAML 配置文件路径（默认 config.yaml）",
+    )
+    parser.add_argument(
+        "--mock",
+        action="store_true",
+        help="强制开启 Mock 模式（无需 MuMu/ADB/MaaCore.dll 即可调试）",
+    )
+    parser.add_argument(
+        "--transport",
+        choices=["stdio", "http"],
+        default="stdio",
+        help="仅用于 mcp 命令：stdio（默认，推荐本机 DSH/IDE）或 http（Streamable HTTP，适合跨机/容器接入）",
+    )
+    parser.add_argument("--host", default="127.0.0.1", help="仅用于 mcp --transport http：监听地址")
+    parser.add_argument("--port", type=int, default=8765, help="仅用于 mcp --transport http：监听端口")
+    parser.add_argument("--path", default="/mcp", help="仅用于 mcp --transport http：MCP HTTP 路径")
+    parser.add_argument("--token", default="", help="仅用于 mcp --transport http：Bearer 鉴权 Token（也可设 MCP_AUTH_TOKEN）")
+    args = parser.parse_args(argv)
+
+    config_path = Path(args.config)
+    if not config_path.is_file():
+        if args.mock and Path("config.example.yaml").is_file():
+            config_path = Path("config.example.yaml")
+        elif args.command == "mcp" and Path("config.example.yaml").is_file():
+            config_path = Path("config.example.yaml")
+
+    config = load_config(config_path)
+    if args.mock:
+        config.arknights.mock_mode = True
+    _setup_logging(config.runtime.log_level)
+
+    if args.command == "check":
+        return run_check(config)
+    if args.command == "mcp":
+        asyncio.run(
+            run_mcp(
+                config,
+                transport=args.transport,
+                host=args.host,
+                port=args.port,
+                path=args.path,
+                token=args.token,
+            )
+        )
+        return 0
+    if args.command == "cli":
+        asyncio.run(run_cli(config))
+        return 0
+    if args.command == "serve":
+        asyncio.run(run_server(config))
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,45 @@
+# DeepSeek Harness (DSH) MCP 挂载示例片段
+# 放到你的 DSH profile 的 cordis.patch.yml 中（例如 ~/.dsh/profiles/web/cordis.patch.yml）
+# 挂载后，全部 17 个工具会自动出现在 DSH 中，命名格式为：
+#   mcp__autoarkknights__<tool_name>
+# 例如：
+#   mcp__autoarkknights__screen_capture
+#   mcp__autoarkknights__arknights_search_copilot
+#   mcp__autoarkknights__arknights_run_copilot
+#   mcp__autoarkknights__task_wait
+
+# ==========================================================
+# 方式 A（推荐）：同机部署，使用 stdio 传输
+# 适用场景：DSH 和 MuMu 12 / MAA 运行在同一台 Windows 挂机物理机上
+# ==========================================================
+- insert:
+    - id: mcp-autoarkknights
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: autoarkknights
+        transport: stdio
+        command: 'C:\WorkSpace\AutoArkKnights\.venv\Scripts\python.exe'
+        args:
+          - '-m'
+          - 'autoarkknights'
+          - 'mcp'
+          - '-c'
+          - 'C:\WorkSpace\AutoArkKnights\config.yaml'
+        env:
+          PYTHONPATH: 'C:\WorkSpace\AutoArkKnights\src'
+
+# ==========================================================
+# 方式 B：分离/跨机/容器部署，使用 streamable-http 传输
+# 1. 先在 Windows 挂机物理机上启动 HTTP MCP Server：
+#    python -m autoarkknights mcp -c config.yaml --transport http --host 0.0.0.0 --port 8765 --token YOUR_SECRET_TOKEN
+# 2. 然后在 DSH 侧把下面这段取消注释（并删掉上面的方式 A）
+# ==========================================================
+# - insert:
+#     - id: mcp-autoarkknights
+#       name: '@deepseek-ai/dsh-mcp-client'
+#       config:
+#         serverName: autoarkknights
+#         transport: streamable-http
+#         url: 'http://127.0.0.1:8765/mcp'
+#         headers:
+#           Authorization: 'Bearer YOUR_SECRET_TOKEN'

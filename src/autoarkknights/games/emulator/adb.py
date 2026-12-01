@@ -1,0 +1,286 @@
+from __future__ import annotations
+
+import asyncio
+import io
+import logging
+import re
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Sequence
+
+from PIL import Image, ImageDraw
+
+logger = logging.getLogger(__name__)
+
+_KEYCODE_MAP: dict[str, str] = {
+    "HOME": "3",
+    "BACK": "4",
+    "ENTER": "66",
+    "MENU": "82",
+    "ESCAPE": "111",
+    "ESC": "111",
+}
+
+
+@dataclass
+class CapturedImage:
+    width: int
+    height: int
+    raw_png_bytes: bytes
+    vision_jpeg_bytes: bytes
+    saved_path: Path | None = None
+    has_grid: bool = False
+
+
+def render_vision_image(
+    png_bytes: bytes,
+    max_width: int = 1280,
+    jpeg_quality: int = 75,
+    draw_grid: bool = False,
+) -> tuple[int, int, bytes]:
+    """Decode PNG bytes, optionally overlay a 0..1000 coordinate grid, and compress to JPEG."""
+    with Image.open(io.BytesIO(png_bytes)) as img:
+        orig_w, orig_h = img.size
+        rgb = img.convert("RGB")
+        if max_width > 0 and orig_w > max_width:
+            scale = max_width / float(orig_w)
+            new_h = max(1, int(round(orig_h * scale)))
+            rgb = rgb.resize((max_width, new_h), Image.Resampling.LANCZOS)
+
+        if draw_grid:
+            rgb = _overlay_normalized_grid(rgb)
+
+        buf = io.BytesIO()
+        rgb.save(buf, format="JPEG", quality=jpeg_quality, optimize=True)
+        return orig_w, orig_h, buf.getvalue()
+
+
+def _overlay_normalized_grid(img: Image.Image) -> Image.Image:
+    """Draw a subtle 10x10 normalized (0..1000) coordinate grid to assist VLM tapping."""
+    base = img.convert("RGBA")
+    overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    w, h = base.size
+
+    line_color = (0, 255, 255, 110)
+    label_bg = (0, 0, 0, 170)
+    label_fg = (255, 255, 0, 235)
+
+    for step in range(100, 1000, 100):
+        x = int(round(w * step / 1000.0))
+        y = int(round(h * step / 1000.0))
+        draw.line([(x, 0), (x, h)], fill=line_color, width=1)
+        draw.line([(0, y), (w, y)], fill=line_color, width=1)
+
+        # Top X label
+        draw.rectangle([x + 2, 2, x + 30, 15], fill=label_bg)
+        draw.text((x + 4, 3), str(step), fill=label_fg)
+        # Left Y label
+        draw.rectangle([2, y + 2, 30, y + 15], fill=label_bg)
+        draw.text((4, y + 3), str(step), fill=label_fg)
+
+    merged = Image.alpha_composite(base, overlay).convert("RGB")
+    return merged
+
+
+def _make_mock_screenshot(width: int = 1280, height: int = 720, label: str = "MOCK SCREEN") -> bytes:
+    img = Image.new("RGB", (width, height), (28, 34, 48))
+    draw = ImageDraw.Draw(img)
+    draw.rectangle([40, 40, width - 40, height - 40], outline=(90, 160, 255), width=3)
+    draw.text((80, 80), f"AutoArkKnights {label}", fill=(240, 240, 255))
+    draw.text((80, 120), f"Resolution: {width}x{height}  Time: {time.strftime('%H:%M:%S')}", fill=(180, 210, 255))
+    draw.rectangle([920, 560, 1180, 640], fill=(40, 140, 220), outline=(255, 255, 255), width=2)
+    draw.text((990, 592), "START ACTION", fill=(255, 255, 255))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+class ADBController:
+    """Async ADB wrapper with normalized coordinate helpers and screenshot processing."""
+
+    def __init__(
+        self,
+        adb_path: str,
+        address: str,
+        screenshot_dir: Path | str = "data/screenshots",
+        mock_mode: bool = False,
+    ) -> None:
+        self.adb_path = adb_path
+        self.address = address
+        self.screenshot_dir = Path(screenshot_dir)
+        self.mock_mode = mock_mode
+        self._cached_resolution: tuple[int, int] = (1280, 720)
+        self.mock_actions: list[str] = []
+
+    async def _run(self, args: Sequence[str], timeout: float = 20.0) -> tuple[int, bytes, bytes]:
+        cmd = [self.adb_path, *args]
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            raise TimeoutError(f"ADB command timed out after {timeout}s: {' '.join(cmd)}")
+        return proc.returncode or 0, stdout, stderr
+
+    async def connect(self) -> tuple[bool, str]:
+        if self.mock_mode:
+            return True, f"[MOCK] connected to {self.address}"
+        rc, out, err = await self._run(["connect", self.address], timeout=15.0)
+        text = (out + err).decode("utf-8", errors="replace").strip()
+        ok = rc == 0 and ("connected" in text.lower() or "already connected" in text.lower())
+        return ok, text
+
+    async def is_connected(self) -> bool:
+        if self.mock_mode:
+            return True
+        rc, out, _ = await self._run(["devices"], timeout=10.0)
+        if rc != 0:
+            return False
+        text = out.decode("utf-8", errors="replace")
+        for line in text.splitlines():
+            parts = line.strip().split()
+            if len(parts) >= 2 and parts[0] == self.address and parts[1] == "device":
+                return True
+        return False
+
+    async def get_resolution(self) -> tuple[int, int]:
+        if self.mock_mode:
+            return self._cached_resolution
+        rc, out, _ = await self._run(["-s", self.address, "shell", "wm", "size"], timeout=10.0)
+        if rc == 0:
+            text = out.decode("utf-8", errors="replace")
+            matches = re.findall(r"(\d+)\s*x\s*(\d+)", text)
+            if matches:
+                w, h = int(matches[-1][0]), int(matches[-1][1])
+                self._cached_resolution = (w, h)
+                return w, h
+        return self._cached_resolution
+
+    def resolve_point(self, x: float, y: float, normalized: bool = True) -> tuple[int, int]:
+        w, h = self._cached_resolution
+        if normalized:
+            px = int(round(max(0.0, min(1000.0, x)) * w / 1000.0))
+            py = int(round(max(0.0, min(1000.0, y)) * h / 1000.0))
+        else:
+            px = int(round(max(0.0, min(float(w - 1), x))))
+            py = int(round(max(0.0, min(float(h - 1), y))))
+        return px, py
+
+    async def capture_screen(
+        self,
+        max_width: int = 1280,
+        jpeg_quality: int = 75,
+        draw_grid: bool = False,
+        save: bool = True,
+    ) -> CapturedImage:
+        if self.mock_mode:
+            png_bytes = _make_mock_screenshot(*self._cached_resolution)
+        else:
+            if not await self.is_connected():
+                await self.connect()
+            rc, out, err = await self._run(["-s", self.address, "exec-out", "screencap", "-p"], timeout=20.0)
+            if rc != 0 or not out:
+                err_txt = err.decode("utf-8", errors="replace").strip()
+                raise RuntimeError(f"ADB screencap failed (rc={rc}): {err_txt}")
+            png_bytes = out
+
+        orig_w, orig_h, jpeg_bytes = render_vision_image(
+            png_bytes,
+            max_width=max_width,
+            jpeg_quality=jpeg_quality,
+            draw_grid=draw_grid,
+        )
+        self._cached_resolution = (orig_w, orig_h)
+
+        saved_path: Path | None = None
+        if save:
+            self.screenshot_dir.mkdir(parents=True, exist_ok=True)
+            ts = time.strftime("%Y%m%d_%H%M%S")
+            saved_path = self.screenshot_dir / f"screen_{ts}_{int(time.time() * 1000) % 1000:03d}.png"
+            saved_path.write_bytes(png_bytes)
+
+        return CapturedImage(
+            width=orig_w,
+            height=orig_h,
+            raw_png_bytes=png_bytes,
+            vision_jpeg_bytes=jpeg_bytes,
+            saved_path=saved_path,
+            has_grid=draw_grid,
+        )
+
+    async def tap(self, x: float, y: float, normalized: bool = True) -> tuple[int, int]:
+        px, py = self.resolve_point(x, y, normalized=normalized)
+        if self.mock_mode:
+            self.mock_actions.append(f"tap({px},{py})")
+            return px, py
+        rc, _, err = await self._run(["-s", self.address, "shell", "input", "tap", str(px), str(py)], timeout=10.0)
+        if rc != 0:
+            raise RuntimeError(f"ADB tap failed: {err.decode('utf-8', errors='replace').strip()}")
+        return px, py
+
+    async def swipe(
+        self,
+        x1: float,
+        y1: float,
+        x2: float,
+        y2: float,
+        duration_ms: int = 350,
+        normalized: bool = True,
+    ) -> tuple[tuple[int, int], tuple[int, int]]:
+        p1 = self.resolve_point(x1, y1, normalized=normalized)
+        p2 = self.resolve_point(x2, y2, normalized=normalized)
+        dur = max(50, min(5000, int(duration_ms)))
+        if self.mock_mode:
+            self.mock_actions.append(f"swipe({p1[0]},{p1[1]}->{p2[0]},{p2[1]},{dur}ms)")
+            return p1, p2
+        rc, _, err = await self._run(
+            [
+                "-s",
+                self.address,
+                "shell",
+                "input",
+                "swipe",
+                str(p1[0]),
+                str(p1[1]),
+                str(p2[0]),
+                str(p2[1]),
+                str(dur),
+            ],
+            timeout=15.0,
+        )
+        if rc != 0:
+            raise RuntimeError(f"ADB swipe failed: {err.decode('utf-8', errors='replace').strip()}")
+        return p1, p2
+
+    async def keyevent(self, key: str | int) -> str:
+        code = _KEYCODE_MAP.get(str(key).upper(), str(key))
+        if self.mock_mode:
+            self.mock_actions.append(f"keyevent({code})")
+            return code
+        rc, _, err = await self._run(["-s", self.address, "shell", "input", "keyevent", code], timeout=10.0)
+        if rc != 0:
+            raise RuntimeError(f"ADB keyevent failed: {err.decode('utf-8', errors='replace').strip()}")
+        return code
+
+    async def current_foreground_app(self) -> str:
+        if self.mock_mode:
+            return "com.hypergryph.arknights.bilibili/com.u8.sdk.U8UnityContext"
+        rc, out, _ = await self._run(
+            ["-s", self.address, "shell", "dumpsys", "window", "windows"],
+            timeout=10.0,
+        )
+        if rc != 0:
+            return "unknown"
+        text = out.decode("utf-8", errors="replace")
+        for pattern in (r"mCurrentFocus=Window\{[^\}]+\s+([^\s\}]+)\}", r"mFocusedApp=.*?([a-zA-Z0-9_.]+/[a-zA-Z0-9_.$]+)"):
+            match = re.search(pattern, text)
+            if match:
+                return match.group(1)
+        return "unknown"
