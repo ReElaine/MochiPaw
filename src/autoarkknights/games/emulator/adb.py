@@ -112,6 +112,7 @@ class ADBController:
         self.screenshot_dir = Path(screenshot_dir)
         self.mock_mode = mock_mode
         self._cached_resolution: tuple[int, int] = (1280, 720)
+        self._resolution_verified: bool = False
         self.mock_actions: list[str] = []
 
     async def _run(self, args: Sequence[str], timeout: float = 20.0) -> tuple[int, bytes, bytes]:
@@ -150,17 +151,45 @@ class ADBController:
                 return True
         return False
 
+    @staticmethod
+    def parse_logical_resolution(dumpsys_input: str, wm_size: str = "") -> tuple[int, int] | None:
+        """Resolve the active logical display (width, height) respecting landscape/portrait orientation."""
+        # 1. Prefer logicalFrame=[0, 0, W, H] or deviceSize=[W, H] from dumpsys input
+        m_frame = re.search(r"logicalFrame=\[\d+,\s*\d+,\s*(\d+),\s*(\d+)\]", dumpsys_input)
+        if m_frame:
+            return int(m_frame.group(1)), int(m_frame.group(2))
+
+        m_vw = re.search(r"Viewport Width:\s*(\d+)", dumpsys_input)
+        m_vh = re.search(r"Viewport Height:\s*(\d+)", dumpsys_input)
+        if m_vw and m_vh:
+            return int(m_vw.group(1)), int(m_vh.group(2))
+
+        # 2. Fallback to wm size adjusted by SurfaceOrientation (1 or 3 => landscape rotation)
+        matches = re.findall(r"(\d+)\s*x\s*(\d+)", wm_size)
+        if matches:
+            w, h = int(matches[-1][0]), int(matches[-1][1])
+            m_ori = re.search(r"SurfaceOrientation:\s*(\d+)", dumpsys_input)
+            if m_ori and int(m_ori.group(1)) in (1, 3) and h > w:
+                w, h = h, w
+            return w, h
+        return None
+
     async def get_resolution(self) -> tuple[int, int]:
         if self.mock_mode:
             return self._cached_resolution
-        rc, out, _ = await self._run(["-s", self.address, "shell", "wm", "size"], timeout=10.0)
-        if rc == 0:
-            text = out.decode("utf-8", errors="replace")
-            matches = re.findall(r"(\d+)\s*x\s*(\d+)", text)
-            if matches:
-                w, h = int(matches[-1][0]), int(matches[-1][1])
-                self._cached_resolution = (w, h)
-                return w, h
+        rc_in, out_in, _ = await self._run(["-s", self.address, "shell", "dumpsys", "input"], timeout=10.0)
+        dumpsys_text = out_in.decode("utf-8", errors="replace") if rc_in == 0 else ""
+
+        wm_text = ""
+        parsed = self.parse_logical_resolution(dumpsys_text, "")
+        if parsed is None:
+            rc_wm, out_wm, _ = await self._run(["-s", self.address, "shell", "wm", "size"], timeout=10.0)
+            wm_text = out_wm.decode("utf-8", errors="replace") if rc_wm == 0 else ""
+            parsed = self.parse_logical_resolution(dumpsys_text, wm_text)
+
+        if parsed is not None:
+            self._cached_resolution = parsed
+            self._resolution_verified = True
         return self._cached_resolution
 
     def resolve_point(self, x: float, y: float, normalized: bool = True) -> tuple[int, int]:
@@ -198,6 +227,7 @@ class ADBController:
             draw_grid=draw_grid,
         )
         self._cached_resolution = (orig_w, orig_h)
+        self._resolution_verified = True
 
         saved_path: Path | None = None
         if save:
@@ -216,6 +246,8 @@ class ADBController:
         )
 
     async def tap(self, x: float, y: float, normalized: bool = True) -> tuple[int, int]:
+        if not self._resolution_verified and not self.mock_mode:
+            await self.get_resolution()
         px, py = self.resolve_point(x, y, normalized=normalized)
         if self.mock_mode:
             self.mock_actions.append(f"tap({px},{py})")
@@ -234,6 +266,8 @@ class ADBController:
         duration_ms: int = 350,
         normalized: bool = True,
     ) -> tuple[tuple[int, int], tuple[int, int]]:
+        if not self._resolution_verified and not self.mock_mode:
+            await self.get_resolution()
         p1 = self.resolve_point(x1, y1, normalized=normalized)
         p2 = self.resolve_point(x2, y2, normalized=normalized)
         dur = max(50, min(5000, int(duration_ms)))

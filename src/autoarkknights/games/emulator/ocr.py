@@ -4,9 +4,73 @@ import asyncio
 import base64
 import json
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+# Strip spaces inserted by WinRT OCR between CJK characters and common CJK punctuation
+_CJK_SPACE_RE = re.compile(
+    r"(?<=[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef])\s+(?=[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef0-9A-Za-z:/\-+])"
+    r"|(?<=[0-9A-Za-z:/\-+])\s+(?=[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef])"
+)
+
+
+def normalize_ocr_text(text: str) -> str:
+    """Clean WinRT OCR spacing artifacts while preserving normal English word spaces."""
+    s = re.sub(r"\s+", " ", text).strip()
+    return _CJK_SPACE_RE.sub("", s)
+
+
+def cluster_line_words(
+    words: list[dict[str, Any]],
+    img_w: float,
+    img_h: float,
+    gap_factor: float = 1.6,
+) -> list[dict[str, Any]]:
+    """Split a single WinRT OCR line into separate clickable button clusters when words are far apart."""
+    if not words or img_w <= 0 or img_h <= 0:
+        return []
+
+    ordered = sorted(words, key=lambda w: float(w["x"]))
+    clusters: list[list[dict[str, Any]]] = [[ordered[0]]]
+
+    for w in ordered[1:]:
+        prev = clusters[-1][-1]
+        prev_right = float(prev["x"]) + float(prev["w"])
+        gap = float(w["x"]) - prev_right
+        ref_h = max(float(prev["h"]), float(w["h"]), 8.0)
+        if gap > ref_h * gap_factor:
+            clusters.append([w])
+        else:
+            clusters[-1].append(w)
+
+    results: list[dict[str, Any]] = []
+    for group in clusters:
+        min_x = min(float(it["x"]) for it in group)
+        min_y = min(float(it["y"]) for it in group)
+        max_x = max(float(it["x"]) + float(it["w"]) for it in group)
+        max_y = max(float(it["y"]) + float(it["h"]) for it in group)
+        raw_text = " ".join(str(it["t"]) for it in group)
+        text = normalize_ocr_text(raw_text)
+        if not text:
+            continue
+        cx = int(round(((min_x + max_x) / 2.0) * 1000.0 / img_w))
+        cy = int(round(((min_y + max_y) / 2.0) * 1000.0 / img_h))
+        results.append(
+            {
+                "text": text,
+                "x": cx,
+                "y": cy,
+                "bbox_norm": [
+                    int(round(min_x * 1000.0 / img_w)),
+                    int(round(min_y * 1000.0 / img_h)),
+                    int(round(max_x * 1000.0 / img_w)),
+                    int(round(max_y * 1000.0 / img_h)),
+                ],
+            }
+        )
+    return results
 
 
 @dataclass
@@ -56,33 +120,29 @@ $stream = Await-WinRt ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) 
 try {
     $decoder = Await-WinRt ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
     $bitmap = Await-WinRt ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
-    $w = [double]$bitmap.PixelWidth
-    $h = [double]$bitmap.PixelHeight
+    $w = [int]$bitmap.PixelWidth
+    $h = [int]$bitmap.PixelHeight
     $res = Await-WinRt ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
-    $items = @()
+    $linesOut = @()
     foreach ($line in $res.Lines) {
-        $words = @($line.Words)
-        if ($words.Count -eq 0) { continue }
-        $minX = ($words | ForEach-Object { $_.BoundingRect.X } | Measure-Object -Minimum).Minimum
-        $minY = ($words | ForEach-Object { $_.BoundingRect.Y } | Measure-Object -Minimum).Minimum
-        $maxX = ($words | ForEach-Object { $_.BoundingRect.X + $_.BoundingRect.Width } | Measure-Object -Maximum).Maximum
-        $maxY = ($words | ForEach-Object { $_.BoundingRect.Y + $_.BoundingRect.Height } | Measure-Object -Maximum).Maximum
-        $cx = [int][Math]::Round((($minX + $maxX) / 2.0) * 1000.0 / $w)
-        $cy = [int][Math]::Round((($minY + $maxY) / 2.0) * 1000.0 / $h)
-        $items += [ordered]@{
-            text = ($line.Text -replace '\s+', ' ').Trim()
-            x = $cx
-            y = $cy
-            bbox_norm = @(
-                [int][Math]::Round($minX * 1000.0 / $w),
-                [int][Math]::Round($minY * 1000.0 / $h),
-                [int][Math]::Round($maxX * 1000.0 / $w),
-                [int][Math]::Round($maxY * 1000.0 / $h)
-            )
+        $words = @()
+        foreach ($wd in $line.Words) {
+            $r = $wd.BoundingRect
+            $words += [ordered]@{
+                t = [string]$wd.Text
+                x = [double]$r.X
+                y = [double]$r.Y
+                w = [double]$r.Width
+                h = [double]$r.Height
+            }
+        }
+        if ($words.Count -gt 0) {
+            $linesOut += ,$words
         }
     }
+    $payload = [ordered]@{ width = $w; height = $h; lines = $linesOut }
     [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-    ConvertTo-Json -InputObject @($items) -Depth 5 -Compress
+    ConvertTo-Json -InputObject $payload -Depth 6 -Compress
 } finally {
     $stream.Dispose()
 }
@@ -95,7 +155,7 @@ async def run_windows_ocr(
     mock_mode: bool = False,
     timeout: float = 15.0,
 ) -> dict[str, Any]:
-    """Run zero-dependency Windows WinRT OCR on a screenshot and return normalized 0..1000 coordinates."""
+    """Run zero-dependency Windows WinRT OCR with button-level horizontal clustering."""
     if mock_mode:
         mock_items = [
             OCRItem(text="AutoArkKnights MOCK SCREEN", x=220, y=125, bbox_norm=[62, 108, 380, 145]).to_dict(),
@@ -110,7 +170,6 @@ async def run_windows_ocr(
     if not resolved.is_file():
         return {"ok": False, "error": f"Image file not found: {resolved}", "items": []}
 
-    # Use PowerShell 5.1 (powershell.exe) with UTF-16LE -EncodedCommand + env vars for lossless Unicode paths.
     encoded_cmd = base64.b64encode(_WINRT_OCR_SCRIPT.encode("utf-16le")).decode("ascii")
     env = dict(os.environ)
     env["AUTOARK_OCR_IMAGE"] = str(resolved)
@@ -144,8 +203,34 @@ async def run_windows_ocr(
 
     try:
         parsed = json.loads(out_text)
-        if isinstance(parsed, dict):
-            parsed = [parsed]
-        return {"ok": True, "engine": "windows_winrt", "items": parsed}
+        img_w = float(parsed.get("width") or 0)
+        img_h = float(parsed.get("height") or 0)
+        raw_lines = parsed.get("lines") or []
+        items: list[dict[str, Any]] = []
+        for line_words in raw_lines:
+            if isinstance(line_words, dict):
+                line_words = [line_words]
+            if isinstance(line_words, list):
+                items.extend(cluster_line_words(line_words, img_w, img_h))
+        return {"ok": True, "engine": "windows_winrt", "width": int(img_w), "height": int(img_h), "items": items}
     except json.JSONDecodeError as exc:
         return {"ok": False, "error": f"Failed to parse OCR JSON: {exc}", "raw": out_text[:300], "items": []}
+
+
+def find_ocr_matches(items: list[dict[str, Any]], query: str, exact: bool = False) -> list[dict[str, Any]]:
+    """Find OCR items matching a target button text (ignoring spaces and case)."""
+    needle = re.sub(r"\s+", "", query).lower()
+    if not needle:
+        return []
+    matches: list[dict[str, Any]] = []
+    for item in items:
+        cand = re.sub(r"\s+", "", str(item.get("text") or "")).lower()
+        if not cand:
+            continue
+        if exact:
+            if cand == needle:
+                matches.append(item)
+        else:
+            if needle in cand or cand == needle:
+                matches.append(item)
+    return matches

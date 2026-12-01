@@ -15,7 +15,7 @@ from autoarkknights.games.arknights.prts import PRTSCopilotClient
 from autoarkknights.games.base import GamePlugin
 from autoarkknights.games.emulator.adb import ADBController
 from autoarkknights.games.emulator.mumu import MuMuController, is_windows_process_running
-from autoarkknights.games.emulator.ocr import run_windows_ocr
+from autoarkknights.games.emulator.ocr import find_ocr_matches, run_windows_ocr
 from autoarkknights.games.emulator.system_info import get_system_time_and_schedule
 
 logger = logging.getLogger(__name__)
@@ -24,7 +24,9 @@ ARKNIGHTS_SYSTEM_PROMPT = """【明日方舟（MAA + ADB + PRTS）操作指南�
 1. 动手前先查状态与时间：
    - 先调用 `emulator_status` 和 `system_time_and_schedule`，确认 MuMu 12 / ADB 状态、桌面版 `MAA.exe` 未占用，以及距离下一次 Windows 定时任务「定时启动MAA」的倒计时；若临近定时触发（如不足 5 分钟），先避让日常跑完再开活动作业。
 2. 视觉导航 + 原生 OCR 精准点击：
-   - 切关或找按钮时优先调用 `screen_capture(draw_grid=True, include_ocr=True)`，结合 0~1000 网格与 OCR 文字坐标框调用 `screen_tap(x, y, normalized=True)` 或 `screen_swipe`。
+   - 凡是带有明确文字的按钮（如“开始行动”、“终端”、“确认”、“OS-10”、“跳过”），**优先直接调用 `screen_tap_text(text=...)`**，它会自动截屏、OCR 定位按钮中心并点击，比手算坐标准得多；
+   - 需要点图标或文字旁边的勾选框（如“代理指挥”）时，可用 `screen_tap_text(text="代理指挥", offset_x=-40)` 或调用 `screen_capture`（默认带 0~1000 网格 + 分簇 OCR 坐标）再 `screen_tap(x, y, normalized=True)`；
+   - `screen_tap` 和 `screen_tap_text` 默认在点击后自动等待并返回最新画面和 OCR，无需再多调一轮 `screen_capture`。
 3. 抄作业全自动闭环流程：
    - 用 `arknights_search_copilot` 搜索关卡作业（支持 `OS-10`、`OS-EX-1`、`1-7` 等代号自动映射到 stage_id），挑选干员匹配、评分/浏览高的作业。
    - 执行 `arknights_run_copilot` 前，必须通过 `screen_capture` 确认已位于目标关卡准备界面且「代理指挥」未误勾（避免与 MAA 抄作业冲突）。
@@ -129,17 +131,17 @@ class ArknightsPlugin(GamePlugin):
             ),
             ToolSpec(
                 name="screen_capture",
-                description="截取当前模拟器游戏画面。可将带 0~1000 坐标网格的画面返回给 AI 视觉识别，支持附带 Windows 原生 OCR 文本坐标框，也可选择把干净截图发到 QQ。",
+                description="截取当前模拟器游戏画面。默认同时返回带 0~1000 坐标网格的画面与按按钮分簇后的 Windows 原生 OCR 文字坐标列表。",
                 parameters={
                     "type": "object",
                     "properties": {
                         "draw_grid": {
                             "type": "boolean",
-                            "description": "是否在给 AI 查看的画面上绘制 0~1000 归一化坐标网格（定位按钮时建议 true）。",
+                            "description": "是否在给 AI 查看的画面上绘制 0~1000 归一化坐标网格（默认 true）。",
                         },
                         "include_ocr": {
                             "type": "boolean",
-                            "description": "是否同时运行 Windows 原生 OCR 并返回画面中所有文字的 0~1000 归一化坐标（默认 false；找关卡/按钮时建议 true）。",
+                            "description": "是否同时运行 Windows 原生 OCR 并返回画面中所有按钮文字的 0~1000 归一化坐标（默认 true）。",
                         },
                         "send_to_qq": {
                             "type": "boolean",
@@ -152,18 +154,37 @@ class ArknightsPlugin(GamePlugin):
             ),
             ToolSpec(
                 name="screen_tap",
-                description="通过 ADB 点击模拟器屏幕坐标。默认使用 0~1000 归一化坐标（左上角 0,0，右下角 1000,1000），也可指定 normalized=false 使用真实像素坐标。",
+                description="通过 ADB 点击模拟器屏幕坐标（默认使用 0~1000 归一化坐标，已自动适配横竖屏逻辑分辨率）。默认点击后自动截一张最新画面与 OCR 返回以确认是否生效。",
                 parameters={
                     "type": "object",
                     "properties": {
                         "x": {"type": "number", "description": "横坐标（normalized=true 时范围 0~1000）。"},
                         "y": {"type": "number", "description": "纵坐标（normalized=true 时范围 0~1000）。"},
                         "normalized": {"type": "boolean", "description": "是否使用 0~1000 归一化坐标（默认 true）。"},
-                        "wait_after_ms": {"type": "integer", "description": "点击后等待画面响应的毫秒数（默认 800）。"},
+                        "wait_after_ms": {"type": "integer", "description": "点击后等待画面响应的毫秒数（默认 900）。"},
+                        "capture_after": {"type": "boolean", "description": "点击等待后是否自动回传最新截图与 OCR（默认 true）。"},
                     },
                     "required": ["x", "y"],
                 },
                 handler=self._tool_screen_tap,
+            ),
+            ToolSpec(
+                name="screen_tap_text",
+                description="通过 OCR 按按钮文字直接精准点击（推荐优先用于所有带文字按钮，如“开始行动”“终端”“OS-10”“确认”）。内部自动截屏、定位文字中心（支持偏移量）、点击并回传点击后的最新画面与 OCR。",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "text": {"type": "string", "description": "要点击的目标文字（自动忽略空格和大小写，支持子串匹配）。"},
+                        "exact": {"type": "boolean", "description": "是否严格完全匹配文字（默认 false，子串匹配）。"},
+                        "occurrence": {"type": "integer", "description": "有多个匹配项时点击第几个（从 1 开始，默认 1）。"},
+                        "offset_x": {"type": "number", "description": "在识别中心 X 上的 0~1000 归一化偏移量（默认 0；如点文字左侧复选框可设负值）。"},
+                        "offset_y": {"type": "number", "description": "在识别中心 Y 上的 0~1000 归一化偏移量（默认 0）。"},
+                        "wait_after_ms": {"type": "integer", "description": "点击后等待画面响应的毫秒数（默认 900）。"},
+                        "capture_after": {"type": "boolean", "description": "点击等待后是否自动回传最新截图与 OCR（默认 true）。"},
+                    },
+                    "required": ["text"],
+                },
+                handler=self._tool_screen_tap_text,
             ),
             ToolSpec(
                 name="screen_swipe",
@@ -433,11 +454,12 @@ class ArknightsPlugin(GamePlugin):
             }
         )
 
-    async def _tool_screen_capture(self, args: dict[str, Any], _ctx: SessionContext) -> ToolResult:
-        draw_grid = bool(args.get("draw_grid", False))
-        include_ocr = bool(args.get("include_ocr", False))
-        send_to_qq = bool(args.get("send_to_qq", False))
-
+    async def _capture_with_optional_ocr(
+        self,
+        draw_grid: bool = True,
+        include_ocr: bool = True,
+        send_to_qq: bool = False,
+    ) -> tuple[dict[str, Any], list[ImageAttachment], list[ImageAttachment]]:
         cap = await self.adb.capture_screen(
             max_width=self.config.llm.vision_max_width,
             jpeg_quality=self.config.llm.vision_jpeg_quality,
@@ -447,7 +469,6 @@ class ArknightsPlugin(GamePlugin):
         llm_img = ImageAttachment(data=cap.vision_jpeg_bytes, mime_type="image/jpeg", label="vision_capture")
         user_imgs: list[ImageAttachment] = []
         if send_to_qq:
-            # Always send clean image (without coordinate grid) to the user on QQ
             if draw_grid:
                 from autoarkknights.games.emulator.adb import render_vision_image
 
@@ -472,22 +493,96 @@ class ArknightsPlugin(GamePlugin):
                 cap.saved_path,
                 mock_mode=self.config.arknights.mock_mode,
             )
+        return payload, [llm_img], user_imgs
 
-        return ToolResult(
-            output=payload,
-            images_for_llm=[llm_img],
-            images_for_user=user_imgs,
+    async def _tool_screen_capture(self, args: dict[str, Any], _ctx: SessionContext) -> ToolResult:
+        draw_grid = bool(args.get("draw_grid", True))
+        include_ocr = bool(args.get("include_ocr", True))
+        send_to_qq = bool(args.get("send_to_qq", False))
+        payload, llm_imgs, user_imgs = await self._capture_with_optional_ocr(
+            draw_grid=draw_grid,
+            include_ocr=include_ocr,
+            send_to_qq=send_to_qq,
         )
+        return ToolResult(output=payload, images_for_llm=llm_imgs, images_for_user=user_imgs)
 
     async def _tool_screen_tap(self, args: dict[str, Any], _ctx: SessionContext) -> ToolResult:
         x = float(args["x"])
         y = float(args["y"])
         normalized = bool(args.get("normalized", True))
-        wait_after_ms = max(0, min(5000, int(args.get("wait_after_ms", 800))))
+        wait_after_ms = max(0, min(5000, int(args.get("wait_after_ms", 900))))
+        capture_after = bool(args.get("capture_after", True))
         px, py = await self.adb.tap(x, y, normalized=normalized)
         if wait_after_ms > 0 and not self.config.arknights.mock_mode:
             await asyncio.sleep(wait_after_ms / 1000.0)
-        return ToolResult(output={"tapped_pixel": [px, py], "normalized_input": normalized})
+
+        w, h = self.adb._cached_resolution
+        output: dict[str, Any] = {
+            "tapped_pixel": [px, py],
+            "resolution": f"{w}x{h}",
+            "normalized_input": normalized,
+        }
+        llm_imgs: list[ImageAttachment] = []
+        if capture_after:
+            after_payload, llm_imgs, _ = await self._capture_with_optional_ocr(draw_grid=True, include_ocr=True)
+            output["after_screen"] = after_payload
+        return ToolResult(output=output, images_for_llm=llm_imgs)
+
+    async def _tool_screen_tap_text(self, args: dict[str, Any], _ctx: SessionContext) -> ToolResult:
+        query = str(args["text"]).strip()
+        exact = bool(args.get("exact", False))
+        occurrence = max(1, int(args.get("occurrence", 1)))
+        offset_x = float(args.get("offset_x", 0.0))
+        offset_y = float(args.get("offset_y", 0.0))
+        wait_after_ms = max(0, min(5000, int(args.get("wait_after_ms", 900))))
+        capture_after = bool(args.get("capture_after", True))
+
+        before_payload, before_imgs, _ = await self._capture_with_optional_ocr(draw_grid=True, include_ocr=True)
+        ocr_data = before_payload.get("ocr") or {}
+        if not ocr_data.get("ok"):
+            return ToolResult(
+                output={"matched": False, "error": ocr_data.get("error", "OCR failed"), "before_screen": before_payload},
+                images_for_llm=before_imgs,
+                is_error=True,
+            )
+
+        items = ocr_data.get("items") or []
+        matches = find_ocr_matches(items, query, exact=exact)
+        if not matches:
+            return ToolResult(
+                output={
+                    "matched": False,
+                    "query": query,
+                    "message": f"未在当前画面 OCR 中找到文字 '{query}'，请查看返回的 ocr.items 或网格截图改用 screen_tap。",
+                    "before_screen": before_payload,
+                },
+                images_for_llm=before_imgs,
+                is_error=True,
+            )
+
+        pick_idx = min(len(matches) - 1, occurrence - 1)
+        chosen = matches[pick_idx]
+        target_x = max(0.0, min(1000.0, float(chosen["x"]) + offset_x))
+        target_y = max(0.0, min(1000.0, float(chosen["y"]) + offset_y))
+        px, py = await self.adb.tap(target_x, target_y, normalized=True)
+        if wait_after_ms > 0 and not self.config.arknights.mock_mode:
+            await asyncio.sleep(wait_after_ms / 1000.0)
+
+        w, h = self.adb._cached_resolution
+        output: dict[str, Any] = {
+            "matched": True,
+            "query": query,
+            "matched_item": chosen,
+            "match_count": len(matches),
+            "tapped_norm": [round(target_x, 1), round(target_y, 1)],
+            "tapped_pixel": [px, py],
+            "resolution": f"{w}x{h}",
+        }
+        llm_imgs: list[ImageAttachment] = []
+        if capture_after:
+            after_payload, llm_imgs, _ = await self._capture_with_optional_ocr(draw_grid=True, include_ocr=True)
+            output["after_screen"] = after_payload
+        return ToolResult(output=output, images_for_llm=llm_imgs)
 
     async def _tool_screen_swipe(self, args: dict[str, Any], _ctx: SessionContext) -> ToolResult:
         p1, p2 = await self.adb.swipe(

@@ -95,12 +95,13 @@ runtime:
                 # 4. tools/list
                 list_resp = await rpc({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
                 tool_names = {t["name"] for t in list_resp["result"]["tools"]}
-                self.assertEqual(len(tool_names), 17)
+                self.assertEqual(len(tool_names), 18)
                 self.assertIn("screen_capture", tool_names)
+                self.assertIn("screen_tap_text", tool_names)
                 self.assertIn("task_wait", tool_names)
                 self.assertIn("system_time_and_schedule", tool_names)
 
-                # 5. tools/call screen_capture with grid + OCR returns native ImageContent + OCR coordinates
+                # 5. tools/call screen_capture (defaults now enable grid + OCR) returns native ImageContent + OCR coordinates
                 shot_resp = await rpc(
                     {
                         "jsonrpc": "2.0",
@@ -108,7 +109,7 @@ runtime:
                         "method": "tools/call",
                         "params": {
                             "name": "screen_capture",
-                            "arguments": {"draw_grid": True, "include_ocr": True},
+                            "arguments": {},
                         },
                     }
                 )
@@ -123,6 +124,26 @@ runtime:
                 self.assertEqual(content[1]["type"], "image")
                 self.assertEqual(content[1]["mimeType"], "image/jpeg")
                 self.assertGreater(len(base64.b64decode(content[1]["data"])), 100)
+
+                # 5b. tools/call screen_tap_text clicks OCR button directly and returns after_screen
+                tap_resp = await rpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 41,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "screen_tap_text",
+                            "arguments": {"text": "start action"},
+                        },
+                    }
+                )
+                tap_res = tap_resp["result"]
+                self.assertFalse(tap_res["isError"])
+                tap_meta = json.loads(tap_res["content"][0]["text"])
+                self.assertTrue(tap_meta["matched"])
+                self.assertEqual(tap_meta["resolution"], "1280x720")
+                self.assertIn("after_screen", tap_meta)
+                self.assertEqual(tap_res["content"][1]["type"], "image")
 
                 # 6. tools/call arknights_run_daily + task_wait returns completed status & settlement image
                 daily_resp = await rpc(
