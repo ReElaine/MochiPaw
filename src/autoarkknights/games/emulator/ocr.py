@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 from dataclasses import dataclass
@@ -25,8 +26,10 @@ class OCRItem:
 
 
 _WINRT_OCR_SCRIPT = r"""
-param([string]$ImgPath, [string]$Lang = 'zh-Hans-CN')
 $ErrorActionPreference = 'Stop'
+$ImgPath = $env:AUTOARK_OCR_IMAGE
+$Lang = $env:AUTOARK_OCR_LANG
+if (-not $Lang) { $Lang = 'zh-Hans-CN' }
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
 $null = [Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime]
 $null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType=WindowsRuntime]
@@ -107,17 +110,20 @@ async def run_windows_ocr(
     if not resolved.is_file():
         return {"ok": False, "error": f"Image file not found: {resolved}", "items": []}
 
-    # Use PowerShell 5.1 (powershell.exe) which natively supports WinRT type syntax.
+    # Use PowerShell 5.1 (powershell.exe) with UTF-16LE -EncodedCommand + env vars for lossless Unicode paths.
+    encoded_cmd = base64.b64encode(_WINRT_OCR_SCRIPT.encode("utf-16le")).decode("ascii")
+    env = dict(os.environ)
+    env["AUTOARK_OCR_IMAGE"] = str(resolved)
+    env["AUTOARK_OCR_LANG"] = language
     proc = await asyncio.create_subprocess_exec(
         "powershell.exe",
         "-NoProfile",
         "-NonInteractive",
         "-ExecutionPolicy",
         "Bypass",
-        "-Command",
-        "& { " + _WINRT_OCR_SCRIPT + " } -ImgPath $args[0] -Lang $args[1]",
-        str(resolved),
-        language,
+        "-EncodedCommand",
+        encoded_cmd,
+        env=env,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )

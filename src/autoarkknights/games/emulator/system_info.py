@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import datetime as dt
 import json
 import os
@@ -42,9 +43,9 @@ async def get_system_time_and_schedule(
         return result
 
     ps_script = r"""
-param([string]$Name)
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$Name = $env:AUTOARK_TASK_NAME
 $t = Get-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue | Select-Object -First 1
 if ($null -eq $t) {
     ConvertTo-Json @{ task_name = $Name; exists = $false } -Compress
@@ -61,13 +62,16 @@ $out = [ordered]@{
 }
 ConvertTo-Json -InputObject $out -Compress
 """
+    encoded_cmd = base64.b64encode(ps_script.encode("utf-16le")).decode("ascii")
+    env = dict(os.environ)
+    env["AUTOARK_TASK_NAME"] = scheduled_task_name
     proc = await asyncio.create_subprocess_exec(
         "powershell.exe",
         "-NoProfile",
         "-NonInteractive",
-        "-Command",
-        "& { " + ps_script + " } -Name $args[0]",
-        scheduled_task_name,
+        "-EncodedCommand",
+        encoded_cmd,
+        env=env,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
