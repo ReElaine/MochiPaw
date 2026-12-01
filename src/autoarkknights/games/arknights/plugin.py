@@ -21,15 +21,17 @@ from autoarkknights.games.emulator.system_info import get_system_time_and_schedu
 logger = logging.getLogger(__name__)
 
 ARKNIGHTS_SYSTEM_PROMPT = """【明日方舟（MAA + ADB + PRTS）操作指南】
-1. 抄作业标准流程：
-   - 先用 `arknights_search_copilot` 搜索关卡作业（可传 `OS-10`、`OS-EX-1`、`1-7` 等关卡代号，工具会自动通过 stages.json 映射），挑选干员匹配、评分/浏览高的作业并用 `arknights_download_copilot` 下载。
-   - **重要**：执行 `arknights_run_copilot` 之前，必须先用 `screen_capture(draw_grid=True)` 确认游戏已经位于对应关卡的**开始行动/编队准备界面**（或用 `screen_tap`/`screen_swipe` 切到该界面），并留意「代理指挥」是否误勾（勾选代理指挥会与 MAA 抄作业冲突）。
-   - 确认就绪后调用 `arknights_run_copilot` 提交后台任务；任务结束后系统会自动截一张结算图推送到 QQ。
-2. 日常挂机与配置排查：
-   - 用户问日志/为什么失败时，先用 `arknights_read_logs(only_errors=True)` 定位错误，再结合 `arknights_get_config` 检查开关。
-   - 修改 `gui.new.json` 一律用 `arknights_update_tasks`（自动备份与原子回读校验）。
-   - 直接跑日常用 `arknights_run_daily`，它会在后台通过 `MaaCore.dll` 执行并推送进度。
-3. 当用户明确要求看当前游戏画面时，调用 `screen_capture(send_to_qq=True, draw_grid=False)` 将干净截图发送给用户。"""
+1. 动手前先查状态与时间：
+   - 先调用 `emulator_status` 和 `system_time_and_schedule`，确认 MuMu 12 / ADB 状态、桌面版 `MAA.exe` 未占用，以及距离下一次 Windows 定时任务「定时启动MAA」的倒计时；若临近定时触发（如不足 5 分钟），先避让日常跑完再开活动作业。
+2. 视觉导航 + 原生 OCR 精准点击：
+   - 切关或找按钮时优先调用 `screen_capture(draw_grid=True, include_ocr=True)`，结合 0~1000 网格与 OCR 文字坐标框调用 `screen_tap(x, y, normalized=True)` 或 `screen_swipe`。
+3. 抄作业全自动闭环流程：
+   - 用 `arknights_search_copilot` 搜索关卡作业（支持 `OS-10`、`OS-EX-1`、`1-7` 等代号自动映射到 stage_id），挑选干员匹配、评分/浏览高的作业。
+   - 执行 `arknights_run_copilot` 前，必须通过 `screen_capture` 确认已位于目标关卡准备界面且「代理指挥」未误勾（避免与 MAA 抄作业冲突）。
+   - 启动 `arknights_run_copilot` 后，调用 `task_wait(task_id=..., timeout_seconds=60, capture_screenshot=True)` 安静等待结束（未结束可继续调用 `task_wait`，不会中止任务）；结束后自动返回最新结算图供判断胜负（赢了切下一关，失败换更稳作业重打）。
+4. 日常挂机与配置排查：
+   - 查报错用 `arknights_read_logs(only_errors=True)`；改 `gui.new.json` 用 `arknights_update_tasks`（自动备份与原子回读校验）；跑日常用 `arknights_run_daily` + `task_wait`。
+5. 发图给用户：工具返回 JSON 中的 `saved_path` / `screenshot_path` 为干净无网格原图路径，可直接用于 QQ 渠道发送。"""
 
 
 class ArknightsPlugin(GamePlugin):

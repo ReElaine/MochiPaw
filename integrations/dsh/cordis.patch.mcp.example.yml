@@ -1,16 +1,11 @@
-# DeepSeek Harness (DSH) MCP 挂载示例片段
-# 放到你的 DSH profile 的 cordis.patch.yml 中（例如 ~/.dsh/profiles/web/cordis.patch.yml）
+# DeepSeek Harness (DSH) MCP 挂载模板（已针对 DSH 0.2.2+ 实测验证）
+# 放到你的 DSH profile 的 cordis.patch.yml 中（例如 C:\Users\kanna\.dsh\profiles\web\cordis.patch.yml）
 # 挂载后，全部 17 个工具会自动出现在 DSH 中，命名格式为：
 #   mcp__autoarkknights__<tool_name>
-# 例如：
-#   mcp__autoarkknights__screen_capture
-#   mcp__autoarkknights__arknights_search_copilot
-#   mcp__autoarkknights__arknights_run_copilot
-#   mcp__autoarkknights__task_wait
+# 并且 MCP Server 的操作说明（instructions）会自动注入系统提示词。
 
 # ==========================================================
 # 方式 A（推荐）：同机部署，使用 stdio 传输
-# 适用场景：DSH 和 MuMu 12 / MAA 运行在同一台 Windows 挂机物理机上
 # ==========================================================
 - insert:
     - id: mcp-autoarkknights
@@ -18,21 +13,20 @@
       config:
         serverName: autoarkknights
         transport: stdio
-        command: 'C:\WorkSpace\AutoArkKnights\.venv\Scripts\python.exe'
+        command: 'D:\AutoArkKnights\.venv\Scripts\python.exe'
         args:
           - '-m'
           - 'autoarkknights'
           - 'mcp'
           - '-c'
-          - 'C:\WorkSpace\AutoArkKnights\config.yaml'
-        env:
-          PYTHONPATH: 'C:\WorkSpace\AutoArkKnights\src'
+          - 'D:\AutoArkKnights\config.yaml'
+        cwd: 'D:\AutoArkKnights'
+        toolCallTimeoutMs: 210000
+        failOnStartupError: false
 
 # ==========================================================
-# 方式 B：分离/跨机/容器部署，使用 streamable-http 传输
-# 1. 先在 Windows 挂机物理机上启动 HTTP MCP Server：
-#    python -m autoarkknights mcp -c config.yaml --transport http --host 0.0.0.0 --port 8765 --token YOUR_SECRET_TOKEN
-# 2. 然后在 DSH 侧把下面这段取消注释（并删掉上面的方式 A）
+# 方式 B：分离/跨机部署，使用 streamable-http 传输
+# 先运行 scripts\start_mcp_http.bat 启动 HTTP MCP Server，再使用下方配置：
 # ==========================================================
 # - insert:
 #     - id: mcp-autoarkknights
@@ -42,4 +36,6 @@
 #         transport: streamable-http
 #         url: 'http://127.0.0.1:8765/mcp'
 #         headers:
-#           Authorization: 'Bearer YOUR_SECRET_TOKEN'
+#           Authorization: !!js '`Bearer ${process.env.MCP_AUTH_TOKEN}`'
+#         toolCallTimeoutMs: 210000
+#         failOnStartupError: false
