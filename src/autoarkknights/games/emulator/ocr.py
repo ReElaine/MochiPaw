@@ -217,8 +217,11 @@ async def run_windows_ocr(
         return {"ok": False, "error": f"Failed to parse OCR JSON: {exc}", "raw": out_text[:300], "items": []}
 
 
+_PUNCT_NORM_RE = re.compile(r"[\s\-－—–·•\.．_]+")
+
+
 def find_ocr_matches(items: list[dict[str, Any]], query: str, exact: bool = False) -> list[dict[str, Any]]:
-    """Find OCR items matching a target button text (ignoring spaces and case)."""
+    """Find OCR items matching a target button text (ignoring spaces, case, and dash/dot OCR confusions)."""
     needle = re.sub(r"\s+", "", query).lower()
     if not needle:
         return []
@@ -232,5 +235,22 @@ def find_ocr_matches(items: list[dict[str, Any]], query: str, exact: bool = Fals
                 matches.append(item)
         else:
             if needle in cand or cand == needle:
+                matches.append(item)
+    if matches:
+        return matches
+
+    # Fallback: normalize dash/dot confusions common in game fonts (e.g. 'OS-10' recognized as 'OS．10')
+    fuzzy_needle = _PUNCT_NORM_RE.sub("-", query.strip()).lower()
+    if not fuzzy_needle:
+        return []
+    for item in items:
+        fuzzy_cand = _PUNCT_NORM_RE.sub("-", str(item.get("text") or "").strip()).lower()
+        if not fuzzy_cand:
+            continue
+        if exact:
+            if fuzzy_cand == fuzzy_needle:
+                matches.append(item)
+        else:
+            if fuzzy_needle in fuzzy_cand:
                 matches.append(item)
     return matches

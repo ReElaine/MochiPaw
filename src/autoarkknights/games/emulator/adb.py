@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageStat
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +31,21 @@ class CapturedImage:
     vision_jpeg_bytes: bytes
     saved_path: Path | None = None
     has_grid: bool = False
+
+
+def is_dark_transition_frame(png_bytes: bytes) -> bool:
+    """Detect near-black screen transition frames (e.g. battle -> settlement fade-out)."""
+    if not png_bytes:
+        return True
+    try:
+        with Image.open(io.BytesIO(png_bytes)) as img:
+            gray = img.convert("L")
+            stat = ImageStat.Stat(gray)
+            mean_luma = stat.mean[0]
+            stddev_luma = stat.stddev[0]
+            return mean_luma < 8.0 and stddev_luma < 12.0
+    except Exception:
+        return len(png_bytes) < 10_000
 
 
 def render_vision_image(
@@ -244,6 +259,39 @@ class ADBController:
             saved_path=saved_path,
             has_grid=draw_grid,
         )
+
+    async def capture_settled_screen(
+        self,
+        max_width: int = 1280,
+        jpeg_quality: int = 75,
+        draw_grid: bool = False,
+        save: bool = True,
+        max_attempts: int = 8,
+        interval_s: float = 0.7,
+    ) -> CapturedImage:
+        """Capture screen, automatically retrying past black fade-out transition frames."""
+        attempts = 1 if self.mock_mode else max(1, int(max_attempts))
+        last_cap: CapturedImage | None = None
+        for idx in range(attempts):
+            cap = await self.capture_screen(
+                max_width=max_width,
+                jpeg_quality=jpeg_quality,
+                draw_grid=draw_grid,
+                save=False,
+            )
+            last_cap = cap
+            if not is_dark_transition_frame(cap.raw_png_bytes) or idx == attempts - 1:
+                if save:
+                    self.screenshot_dir.mkdir(parents=True, exist_ok=True)
+                    ts = time.strftime("%Y%m%d_%H%M%S")
+                    saved_path = self.screenshot_dir / f"screen_{ts}_{int(time.time() * 1000) % 1000:03d}.png"
+                    saved_path.write_bytes(cap.raw_png_bytes)
+                    cap.saved_path = saved_path
+                return cap
+            logger.debug("Skipped dark transition frame (attempt %d/%d, png=%d bytes)", idx + 1, attempts, len(cap.raw_png_bytes))
+            await asyncio.sleep(interval_s)
+        assert last_cap is not None
+        return last_cap
 
     async def tap(self, x: float, y: float, normalized: bool = True) -> tuple[int, int]:
         if not self._resolution_verified and not self.mock_mode:

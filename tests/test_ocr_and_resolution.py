@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import io
 import unittest
 
-from autoarkknights.games.emulator.adb import ADBController
+from PIL import Image
+
+from autoarkknights.games.emulator.adb import ADBController, is_dark_transition_frame
 from autoarkknights.games.emulator.ocr import cluster_line_words, find_ocr_matches, normalize_ocr_text
 
 
@@ -54,6 +57,23 @@ class OCRAndResolutionTests(unittest.TestCase):
         hits = find_ocr_matches(clusters, "开始行动")
         self.assertEqual(len(hits), 1)
         self.assertEqual(hits[0]["text"], "开始行动")
+
+        # Dash/dot OCR confusion fallback (e.g. OS-10 recognized as OS．10)
+        stage_items = [{"text": "OS．10", "x": 500, "y": 623, "bbox_norm": [470, 608, 529, 638]}]
+        stage_hits = find_ocr_matches(stage_items, "OS-10")
+        self.assertEqual(len(stage_hits), 1)
+        self.assertEqual(stage_hits[0]["x"], 500)
+
+    def test_dark_transition_frame_detection(self) -> None:
+        buf_black = io.BytesIO()
+        Image.new("RGB", (1280, 720), (0, 0, 0)).save(buf_black, format="PNG")
+        self.assertTrue(is_dark_transition_frame(buf_black.getvalue()))
+
+        buf_normal = io.BytesIO()
+        img = Image.new("RGB", (1280, 720), (24, 30, 42))
+        img.putpixel((100, 100), (255, 255, 255))
+        img.save(buf_normal, format="PNG")
+        self.assertFalse(is_dark_transition_frame(buf_normal.getvalue()))
 
 
 if __name__ == "__main__":

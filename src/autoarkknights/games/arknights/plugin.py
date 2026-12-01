@@ -459,12 +459,15 @@ class ArknightsPlugin(GamePlugin):
         draw_grid: bool = True,
         include_ocr: bool = True,
         send_to_qq: bool = False,
+        settle_attempts: int = 4,
     ) -> tuple[dict[str, Any], list[ImageAttachment], list[ImageAttachment]]:
-        cap = await self.adb.capture_screen(
+        cap = await self.adb.capture_settled_screen(
             max_width=self.config.llm.vision_max_width,
             jpeg_quality=self.config.llm.vision_jpeg_quality,
             draw_grid=draw_grid,
             save=True,
+            max_attempts=settle_attempts,
+            interval_s=0.6,
         )
         llm_img = ImageAttachment(data=cap.vision_jpeg_bytes, mime_type="image/jpeg", label="vision_capture")
         user_imgs: list[ImageAttachment] = []
@@ -667,11 +670,13 @@ class ArknightsPlugin(GamePlugin):
             )
             images: list[ImageAttachment] = []
             try:
-                cap = await self.adb.capture_screen(
+                cap = await self.adb.capture_settled_screen(
                     max_width=self.config.llm.vision_max_width,
                     jpeg_quality=80,
                     draw_grid=False,
                     save=True,
+                    max_attempts=10,
+                    interval_s=0.7,
                 )
                 images.append(ImageAttachment(data=cap.vision_jpeg_bytes, mime_type="image/jpeg", label="copilot_end"))
             except Exception as exc:
@@ -760,11 +765,13 @@ class ArknightsPlugin(GamePlugin):
             )
             images: list[ImageAttachment] = []
             try:
-                cap = await self.adb.capture_screen(
+                cap = await self.adb.capture_settled_screen(
                     max_width=self.config.llm.vision_max_width,
                     jpeg_quality=80,
                     draw_grid=False,
                     save=True,
+                    max_attempts=10,
+                    interval_s=0.7,
                 )
                 images.append(ImageAttachment(data=cap.vision_jpeg_bytes, mime_type="image/jpeg", label="daily_end"))
             except Exception:
@@ -825,11 +832,13 @@ class ArknightsPlugin(GamePlugin):
         images: list[ImageAttachment] = []
         if capture_screenshot:
             try:
-                cap = await self.adb.capture_screen(
+                cap = await self.adb.capture_settled_screen(
                     max_width=self.config.llm.vision_max_width,
                     jpeg_quality=self.config.llm.vision_jpeg_quality,
                     draw_grid=False,
                     save=True,
+                    max_attempts=10,
+                    interval_s=0.7,
                 )
                 payload["screenshot_path"] = str(cap.saved_path.resolve()) if cap.saved_path else None
                 payload["resolution"] = f"{cap.width}x{cap.height}"
