@@ -203,6 +203,191 @@ class PRTSClientTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(res_unknown["results"], [])
                 self.assertIn("warning", res_unknown)
 
+    async def test_prts_level_catalog_ex_s_h_hard_mode_and_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            maa_dir = root / "maa"
+            (maa_dir / "resource").mkdir(parents=True)
+            # Simulate real MAA stages.json (Penguin Stats drop table ONLY — NO EX / S / H stages!)
+            (maa_dir / "resource" / "stages.json").write_text(
+                json.dumps(
+                    {
+                        "act46side_10_rep": {"code": "OS-10", "name": "耶拉冈德在上"},
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+
+            # Simulate real /arknights/level where #f# can appear BEFORE normal stage_id, and H/Main stages have （标准）/（磨难）
+            prts_levels = [
+                {"stage_id": "act46side_ex01#f#", "cat_three": "OS-EX-1", "name": "饮净水"},
+                {"stage_id": "act46side_ex01", "cat_three": "OS-EX-1", "name": "饮净水"},
+                {"stage_id": "act46side_ex08#f#", "cat_three": "OS-EX-8", "name": "以人的名"},
+                {"stage_id": "act46side_ex08", "cat_three": "OS-EX-8", "name": "以人的名"},
+                {"stage_id": "act46side_s01#f#", "cat_three": "OS-S-1", "name": "打雪仗"},
+                {"stage_id": "act46side_s01", "cat_three": "OS-S-1", "name": "打雪仗"},
+                {"stage_id": "hard_12-04", "cat_three": "H12-4（标准）", "name": "惊霆行动-4"},
+                {"stage_id": "tough_12-04", "cat_three": "12-4（磨难）", "name": "前夜"},
+                {"stage_id": "main_12-04", "cat_three": "12-4（标准）", "name": "前夜"},
+            ]
+
+            ex1_copilot = {
+                "stage_name": "act46side_ex01",
+                "difficulty": 3,
+                "doc": {"title": "OS-EX-1 饮净水 一摆到底", "details": "普通突袭通用"},
+                "opers": [{"name": "维什戴尔"}],
+                "actions": [{"type": "Deploy", "name": "维什戴尔", "location": [4, 4], "direction": "Right"}],
+            }
+            ex8_normal_only = {
+                "stage_name": "act46side_ex08",
+                "difficulty": 1,
+                "doc": {"title": "OS-EX-8 仅普通", "details": "仅普通"},
+                "opers": [{"name": "棘刺"}],
+                "actions": [{"type": "Deploy"}],
+            }
+            ex8_both = {
+                "stage_name": "act46side_ex08",
+                "difficulty": 3,
+                "doc": {"title": "OS-EX-8 普通+突袭通用", "details": "双通"},
+                "opers": [{"name": "玛恩纳"}],
+                "actions": [{"type": "Deploy"}],
+            }
+            h12_copilot = {
+                "stage_name": "hard_12-04",
+                "doc": {"title": "H12-4 稳过", "details": "低配"},
+                "opers": [{"name": "塞雷娅"}],
+                "actions": [{"type": "Deploy"}],
+            }
+
+            level_hits = {"count": 0}
+
+            def handler(request: httpx.Request) -> httpx.Response:
+                if request.url.path == "/arknights/level":
+                    level_hits["count"] += 1
+                    return httpx.Response(200, json={"status_code": 200, "data": prts_levels})
+                if request.url.path == "/copilot/query":
+                    kw = request.url.params.get("levelKeyword")
+                    if kw == "act46side_ex01":
+                        return httpx.Response(
+                            200,
+                            json={
+                                "status_code": 200,
+                                "data": {
+                                    "total": 26,
+                                    "data": [
+                                        {
+                                            "id": 74469,
+                                            "available": True,
+                                            "views": 8000,
+                                            "rating_level": 9.5,
+                                            "content": json.dumps(ex1_copilot, ensure_ascii=False),
+                                        }
+                                    ],
+                                },
+                            },
+                        )
+                    if kw == "act46side_ex08":
+                        return httpx.Response(
+                            200,
+                            json={
+                                "status_code": 200,
+                                "data": {
+                                    "total": 68,
+                                    "data": [
+                                        {
+                                            "id": 74501,
+                                            "available": True,
+                                            "views": 9999,
+                                            "rating_level": 9.0,
+                                            "content": json.dumps(ex8_normal_only, ensure_ascii=False),
+                                        },
+                                        {
+                                            "id": 74578,
+                                            "available": True,
+                                            "views": 7000,
+                                            "rating_level": 9.8,
+                                            "content": json.dumps(ex8_both, ensure_ascii=False),
+                                        },
+                                    ],
+                                },
+                            },
+                        )
+                    if kw == "hard_12-04":
+                        return httpx.Response(
+                            200,
+                            json={
+                                "status_code": 200,
+                                "data": {
+                                    "total": 50,
+                                    "data": [
+                                        {
+                                            "id": 30365,
+                                            "available": True,
+                                            "views": 5000,
+                                            "rating_level": 9.2,
+                                            "content": json.dumps(h12_copilot, ensure_ascii=False),
+                                        }
+                                    ],
+                                },
+                            },
+                        )
+                    return httpx.Response(200, json={"status_code": 200, "data": {"total": 45186, "data": []}})
+                if request.url.path == "/copilot/get/74469":
+                    return httpx.Response(
+                        200,
+                        json={"status_code": 200, "data": {"id": 74469, "content": json.dumps(ex1_copilot, ensure_ascii=False)}},
+                    )
+                if request.url.path == "/copilot/get/74578":
+                    return httpx.Response(
+                        200,
+                        json={"status_code": 200, "data": {"id": 74578, "content": json.dumps(ex8_both, ensure_ascii=False)}},
+                    )
+                return httpx.Response(404)
+
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+                cache_dir = root / "copilots"
+                client = PRTSCopilotClient(cache_dir=cache_dir, maa_dir=maa_dir, http_client=http_client)
+
+                # 1. OS-EX-1 (missing from stages.json) resolves via /arknights/level to base act46side_ex01 (not #f#)
+                res_ex1 = await client.search("OS-EX-1")
+                self.assertTrue(res_ex1["filter_applied"])
+                self.assertEqual(res_ex1["resolved_stage_id"], "act46side_ex01")
+                self.assertEqual(res_ex1["total"], 26)
+                self.assertEqual(res_ex1["results"][0]["difficulty"], "普通+突袭")
+                self.assertTrue((cache_dir / "prts_levels.json").is_file())
+
+                # 2. Download EX copilot with expected_stage="OS-EX-1" or "OS-EX-1 突袭"
+                dl_ex1 = await client.download(74469, expected_stage="OS-EX-1")
+                self.assertEqual(dl_ex1["stage_name"], "act46side_ex01")
+                self.assertEqual(dl_ex1["difficulty"], "普通+突袭")
+
+                # 3. Querying "OS-EX-8 突袭" ranks 普通+突袭 (#74578) ahead of 仅普通 (#74501)
+                res_ex8_hard = await client.search("OS-EX-8 突袭")
+                self.assertTrue(res_ex8_hard["filter_applied"])
+                self.assertEqual(res_ex8_hard["resolved_stage_id"], "act46side_ex08")
+                self.assertEqual(res_ex8_hard["results"][0]["id"], 74578)
+                self.assertEqual(res_ex8_hard["results"][0]["difficulty"], "普通+突袭")
+                dl_ex8 = await client.download(74578, expected_stage="OS-EX-8 突袭")
+                self.assertEqual(dl_ex8["stage_name"], "act46side_ex08")
+
+                # 4. H12-4 matches H12-4（标准） -> hard_12-04; 12-4 vs 12-4 磨难 distinguish properly
+                res_h12 = await client.search("H12-4")
+                self.assertTrue(res_h12["filter_applied"])
+                self.assertEqual(res_h12["resolved_stage_id"], "hard_12-04")
+                self.assertEqual(client.resolve_stage_keyword("12-4"), "main_12-04")
+                self.assertEqual(client.resolve_stage_keyword("12-4 磨难"), "tough_12-04")
+                self.assertEqual(client.resolve_stage_keyword("OS-S-1"), "act46side_s01")
+                # Chinese stage name fallback
+                self.assertEqual(client.resolve_stage_keyword("以人的名"), "act46side_ex08")
+
+                # 5. A fresh client instance reuses fresh disk cache without calling /arknights/level again
+                self.assertEqual(level_hits["count"], 1)
+                client2 = PRTSCopilotClient(cache_dir=cache_dir, maa_dir=maa_dir, http_client=http_client)
+                res_cached = await client2.search("OS-EX-1")
+                self.assertTrue(res_cached["filter_applied"])
+                self.assertEqual(level_hits["count"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

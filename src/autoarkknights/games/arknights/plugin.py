@@ -272,11 +272,11 @@ class ArknightsPlugin(GamePlugin):
             # --- PRTS Copilot ---
             ToolSpec(
                 name="arknights_search_copilot",
-                description="在 PRTS 作业站搜索指定关卡的 MAA 自动战斗作业。支持传关卡代号（如 OS-10、OS-EX-1、1-7）或 stage_id（如 act46side_10）。",
+                description="在 PRTS 作业站搜索指定关卡的 MAA 自动战斗作业。自动同步 PRTS 全量关卡库，支持全量关卡代号（含 EX/S/H/MO/主线/复刻/突袭，如 OS-10、OS-EX-1、OS-EX-8 突袭、H12-4、1-7）、中文关名或 stage_id（如 act46side_ex01），并标注 difficulty（普通/突袭）。",
                 parameters={
                     "type": "object",
                     "properties": {
-                        "stage": {"type": "string", "description": "关卡代号或 stage_id。"},
+                        "stage": {"type": "string", "description": "关卡代号（如 OS-EX-1、OS-EX-8 突袭、H12-4）、中文关名或 stage_id。"},
                         "limit": {"type": "integer", "description": "最多返回几条作业（默认 8）。"},
                         "order_by": {
                             "type": "string",
