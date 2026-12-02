@@ -161,9 +161,12 @@ class AgyQQBridgeService:
     async def _handle_model_command(self, openid: str, arg: str) -> str:
         arg_clean = arg.strip()
         if arg_clean.lower() in ("default", "reset", "auto", "默认"):
-            await self.agy.set_model(openid, "")
+            persona_changed = await self.agy.set_model(openid, "")
             default_slug, default_disp = await self.agy.get_default_model()
             shown = f"{default_slug} ({default_disp})" if default_slug else "AGY 默认模型"
+            persona_lbl = self.agy.active_persona_label(openid)
+            if persona_changed and persona_lbl:
+                return f"✅ 已恢复为默认模型：{shown}\n🎭 已同步切换人设：{persona_lbl}（独立对话上下文，不串戏）。"
             return f"✅ 已恢复为默认模型：{shown}（保留当前对话上下文，下一条消息生效）。"
 
         try:
@@ -187,9 +190,10 @@ class AgyQQBridgeService:
                 active_label = f"{active_slug} — {disp}"
 
             cur_effort = self.agy.effective_effort(openid) or "默认"
+            persona_lbl = self.agy.active_persona_label(openid)
             lines = [
                 f"🤖 当前模型：{active_label}",
-                f"🧠 推理深度：{cur_effort}",
+                f"🧠 推理深度：{cur_effort}" + (f" | 🎭 当前人设：{persona_lbl}" if persona_lbl else ""),
                 "",
                 "可用模型（发 /model 序号 或 /model 关键词 即可切换）：",
             ]
@@ -229,7 +233,13 @@ class AgyQQBridgeService:
 
         assert chosen is not None
         slug, display = chosen
-        await self.agy.set_model(openid, slug)
+        persona_changed = await self.agy.set_model(openid, slug)
+        persona_lbl = self.agy.active_persona_label(openid)
+        if persona_changed and persona_lbl:
+            return (
+                f"✅ 已切换模型为：{display} [{slug}]\n"
+                f"🎭 已同步切换人设：{persona_lbl}（独立对话上下文，切回原模型也会保留各自记忆）"
+            )
         return f"✅ 已切换模型为：{display} [{slug}]\n（已保留当前对话上下文，下一条消息立即生效）"
 
     async def _handle_effort_command(self, openid: str, arg: str) -> str:
@@ -340,11 +350,16 @@ class AgyQQBridgeService:
             cur_model = self.agy.effective_model(msg.user_openid) or "AGY 默认"
             cur_effort = self.agy.effective_effort(msg.user_openid) or "默认"
             stream_lbl = "开启" if self.qq.effective_streaming_enabled else "关闭"
+            persona_lbl = self.agy.active_persona_label(msg.user_openid)
             lines = [
                 f"🧠 AGY 会话: {warm} | ID={conv_id[:12]}",
                 f"🤖 当前模型: {cur_model} | 推理深度: {cur_effort} | 流式: {stream_lbl} | Markdown: {self.qq.effective_markdown_mode}",
-                f"🔄 自动回调计数: {self._auto_callback_counts.get(msg.user_openid, 0)}/{self.config.agy_bridge.max_auto_callbacks}",
             ]
+            if persona_lbl:
+                lines.append(f"🎭 当前人设: {persona_lbl}")
+            lines.append(
+                f"🔄 自动回调计数: {self._auto_callback_counts.get(msg.user_openid, 0)}/{self.config.agy_bridge.max_auto_callbacks}"
+            )
             if active:
                 lines.append(f"⚙️ 运行中任务: [{active.task_id}] {active.name} ({active.status.value})")
             else:

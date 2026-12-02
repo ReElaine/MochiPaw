@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import shutil
 import time
 from dataclasses import dataclass, field
@@ -184,6 +185,7 @@ class _LiveAcpProcess:
     def __init__(self, proc: asyncio.subprocess.Process) -> None:
         self.proc = proc
         self.conversation_id: str = ""
+        self.persona_key: str = ""
         self.available_models: list[tuple[str, str]] = []
         self.stderr_tail: list[str] = []
         self.idle_timer: asyncio.Task[None] | None = None
@@ -633,14 +635,98 @@ class AgyRunner:
         live = self._processes.get(session_key)
         return isinstance(live, _LiveAcpProcess) and live.active_turn is not None
 
+    @staticmethod
+    def _extract_persona_name(text: str, fallback: str) -> str:
+        m_title = re.search(r"^\s*#\s*(?:全局)?角色设定[：:]\s*(.+?)\s*$", text, flags=re.MULTILINE)
+        if m_title:
+            return m_title.group(1).strip()
+        m_id = re.search(r"【身份】[^\n]*?「([^」]+)」", text)
+        if m_id:
+            return m_id.group(1).strip()
+        return fallback
+
+    def resolve_persona(
+        self,
+        session_key: str | None = None,
+        model_slug: str | None = None,
+    ) -> tuple[str, str, str]:
+        """Resolve active (persona_key, display_name, system_prompt_text) for session_key's active model."""
+        personas = self.config.personas or {}
+        if not personas:
+            return "", "", ""
+
+        slug = (model_slug if model_slug is not None else self.effective_model(session_key)).strip().lower()
+        matched_key = ""
+        if slug:
+            if slug in personas:
+                matched_key = slug
+            else:
+                # Longest prefix or substring match across configured persona family keys
+                candidates = [k for k in personas.keys() if k != "default" and (slug.startswith(k) or k in slug)]
+                if candidates:
+                    matched_key = max(candidates, key=len)
+                elif "default" in personas:
+                    matched_key = "default"
+        else:
+            if "default" in personas:
+                matched_key = "default"
+            elif "gemini" in personas:
+                matched_key = "gemini"
+
+        if not matched_key:
+            return "", "", ""
+
+        raw_path = str(personas.get(matched_key) or "").strip()
+        if not raw_path:
+            return "", "", ""
+
+        p = Path(raw_path)
+        if not p.is_absolute():
+            workdir_base = Path(self.config.workdir).resolve() if self.config.workdir else Path.cwd().resolve()
+            cand = workdir_base / p
+            p = cand if cand.is_file() else p
+        if not p.is_file():
+            logger.warning("Configured persona file for '%s' not found: %s", matched_key, p)
+            return matched_key, matched_key, ""
+
+        try:
+            body = p.read_text(encoding="utf-8-sig").strip()
+        except Exception as exc:
+            logger.warning("Failed to read persona file %s: %s", p, exc)
+            return matched_key, matched_key, ""
+
+        if not body:
+            return matched_key, matched_key, ""
+
+        display = self._extract_persona_name(body, matched_key)
+        prompt_text = (
+            "【当前激活角色设定（最高优先级，请严格以此角色身份与语言风格回复，不要混用其他角色设定或口癖）】\n"
+            f"{body}"
+        )
+        return matched_key, display, prompt_text
+
+    def active_persona_label(self, session_key: str) -> str:
+        pkey, disp, _ = self.resolve_persona(session_key)
+        if not pkey:
+            return ""
+        return f"{disp} ({pkey})" if disp and disp != pkey else pkey
+
+    def _conv_storage_key(self, session_key: str, persona_key: str = "") -> str:
+        # Preserve backward-compatible key for default / gemini conversations; isolate other personas cleanly
+        if not persona_key or persona_key in ("default", "gemini"):
+            return session_key
+        return f"{session_key}::persona:{persona_key}"
+
     def get_conversation_id(self, session_key: str) -> str | None:
-        return self._conversations.get(session_key)
+        pkey, _, _ = self.resolve_persona(session_key)
+        return self._conversations.get(self._conv_storage_key(session_key, pkey))
 
     def known_session_keys(self) -> list[str]:
         keys: list[str] = []
-        for k in list(self._conversations.keys()) + list(self._models.keys()):
-            if k and k not in keys:
-                keys.append(k)
+        for raw_k in list(self._conversations.keys()) + list(self._models.keys()):
+            base_k = raw_k.split("::persona:", 1)[0]
+            if base_k and base_k not in keys:
+                keys.append(base_k)
         return keys
 
     def get_model_override(self, session_key: str) -> str:
@@ -782,12 +868,19 @@ class AgyRunner:
             if "error" in init_resp:
                 raise RuntimeError(f"ACP initialize failed: {init_resp['error']}")
 
-            saved_cid = self._conversations.get(session_key)
+            persona_key, persona_disp, persona_prompt = self.resolve_persona(session_key)
+            conv_key = self._conv_storage_key(session_key, persona_key)
+            meta_arg = {"antigravity": {"systemPrompt": {"append": persona_prompt}}} if persona_prompt else None
+
+            saved_cid = self._conversations.get(conv_key)
             sess_resp: dict[str, Any] | None = None
             if saved_cid:
+                resume_params: dict[str, Any] = {"sessionId": saved_cid, "cwd": cwd, "mcpServers": []}
+                if meta_arg is not None:
+                    resume_params["_meta"] = meta_arg
                 res_try = await live.rpc(
                     "session/resume",
-                    {"sessionId": saved_cid, "cwd": cwd, "mcpServers": []},
+                    resume_params,
                     timeout=45.0,
                 )
                 if "error" not in res_try and isinstance(res_try.get("result"), dict):
@@ -795,16 +888,19 @@ class AgyRunner:
                 else:
                     logger.warning(
                         "ACP session/resume failed for %s (%s); creating a fresh session.",
-                        session_key,
+                        conv_key,
                         res_try.get("error"),
                     )
-                    self._conversations.pop(session_key, None)
+                    self._conversations.pop(conv_key, None)
                     self._save_sessions()
 
             if sess_resp is None:
+                new_params: dict[str, Any] = {"cwd": cwd, "mcpServers": []}
+                if meta_arg is not None:
+                    new_params["_meta"] = meta_arg
                 sess_resp = await live.rpc(
                     "session/new",
-                    {"cwd": cwd, "mcpServers": []},
+                    new_params,
                     timeout=45.0,
                 )
                 if "error" in sess_resp:
@@ -815,8 +911,11 @@ class AgyRunner:
             if not sid:
                 raise RuntimeError(f"ACP session response missing sessionId: {res_body}")
             live.conversation_id = sid
-            if self._conversations.get(session_key) != sid:
-                self._conversations[session_key] = sid
+            live.persona_key = persona_key
+            if persona_key:
+                logger.info("Initialized ACP session %s with persona=%s (%s).", sid[:12], persona_disp, persona_key)
+            if self._conversations.get(conv_key) != sid:
+                self._conversations[conv_key] = sid
                 self._save_sessions()
 
             # Harvest available models list directly from ACP session metadata
@@ -867,14 +966,25 @@ class AgyRunner:
             raise
 
     async def _ensure_acp_session(self, session_key: str) -> _LiveAcpProcess:
+        expected_persona, _, _ = self.resolve_persona(session_key)
         existing = self._processes.get(session_key)
-        if isinstance(existing, _LiveAcpProcess) and existing.alive and existing.conversation_id:
+        if (
+            isinstance(existing, _LiveAcpProcess)
+            and existing.alive
+            and existing.conversation_id
+            and existing.persona_key == expected_persona
+        ):
             return existing
 
         lock = self._lock_for(session_key)
         async with lock:
             existing = self._processes.get(session_key)
-            if isinstance(existing, _LiveAcpProcess) and existing.alive and existing.conversation_id:
+            if (
+                isinstance(existing, _LiveAcpProcess)
+                and existing.alive
+                and existing.conversation_id
+                and existing.persona_key == expected_persona
+            ):
                 return existing
             if existing is not None:
                 self._processes.pop(session_key, None)
@@ -886,8 +996,14 @@ class AgyRunner:
     async def prewarm(self, session_key: str) -> bool:
         """Eagerly spawn a warm `agy` subprocess for session_key so the first user message avoids cold-start."""
         if self.use_acp:
+            expected_persona, _, _ = self.resolve_persona(session_key)
             existing = self._processes.get(session_key)
-            if isinstance(existing, _LiveAcpProcess) and existing.alive and existing.conversation_id:
+            if (
+                isinstance(existing, _LiveAcpProcess)
+                and existing.alive
+                and existing.conversation_id
+                and existing.persona_key == expected_persona
+            ):
                 return False
             await self._ensure_acp_session(session_key)
             logger.info("Pre-warmed agy ACP session for session=%s.", session_key)
@@ -904,16 +1020,24 @@ class AgyRunner:
             logger.info("Pre-warmed agy subprocess for session=%s (resume=%s).", session_key, bool(saved_cid))
             return True
 
-    async def set_model(self, session_key: str, model_slug: str) -> None:
-        """Update model override for session_key (hot-switched in ACP mode without restarting when warm)."""
+    async def set_model(self, session_key: str, model_slug: str) -> bool:
+        """Update model override for session_key.
+
+        Hot-switches in-place in ACP mode when the resolved persona stays the same;
+        cycles to the target persona's isolated ACP session when switching across personas (e.g. Gemini <-> Claude).
+        Returns True if the active persona changed.
+        """
+        old_persona, _, _ = self.resolve_persona(session_key)
         slug = model_slug.strip()
         if slug:
             self._models[session_key] = slug
         else:
             self._models.pop(session_key, None)
         self._save_sessions()
+        new_persona, _, _ = self.resolve_persona(session_key)
+        persona_changed = old_persona != new_persona
 
-        if self.use_acp:
+        if self.use_acp and not persona_changed:
             live = self._processes.get(session_key)
             if isinstance(live, _LiveAcpProcess) and live.alive and live.conversation_id and slug:
                 try:
@@ -924,7 +1048,7 @@ class AgyRunner:
                     )
                     if "error" not in resp:
                         logger.info("Hot-switched ACP model for %s -> %s", session_key, slug)
-                        return
+                        return False
                 except Exception as exc:
                     logger.warning("ACP hot set_model failed (%s); recycling process.", exc)
 
@@ -935,6 +1059,7 @@ class AgyRunner:
                 await live.close_gracefully(wait_timeout=3.0)
         if self.config.prewarm_on_startup and int(self.config.idle_timeout_seconds) < 0:
             asyncio.create_task(self._safe_prewarm(session_key), name=f"agy:prewarm:{session_key[:8]}")
+        return persona_changed
 
     async def set_effort(self, session_key: str, effort: str) -> None:
         """Update reasoning effort override for session_key (hot-switched in ACP mode when warm)."""
@@ -1321,8 +1446,10 @@ class AgyRunner:
 
     async def reset(self, session_key: str) -> None:
         await self.abort(session_key, force_kill=True)
-        if session_key in self._conversations:
-            self._conversations.pop(session_key, None)
+        pkey, _, _ = self.resolve_persona(session_key)
+        conv_key = self._conv_storage_key(session_key, pkey)
+        if conv_key in self._conversations:
+            self._conversations.pop(conv_key, None)
             self._save_sessions()
         if self.config.prewarm_on_startup and int(self.config.idle_timeout_seconds) < 0:
             asyncio.create_task(self._safe_prewarm(session_key), name=f"agy:prewarm:{session_key[:8]}")

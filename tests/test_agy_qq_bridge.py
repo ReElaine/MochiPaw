@@ -1033,6 +1033,127 @@ for raw in sys.stdin:
             finally:
                 await platform.stop()
 
+    async def test_acp_per_model_persona_switching_and_session_isolation(self) -> None:
+        mock_persona_acp = r'''
+import json, sys
+if hasattr(sys.stdin, "reconfigure"):
+    sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+def emit(o):
+    print(json.dumps(o, ensure_ascii=False), flush=True)
+
+session_id = ""
+sys_prompt = ""
+cur_model = "gemini-4-neon-high"
+
+for raw in sys.stdin:
+    s = raw.strip()
+    if not s:
+        continue
+    obj = json.loads(s)
+    method = obj.get("method")
+    rid = obj.get("id")
+    params = obj.get("params") or {}
+    if method == "initialize":
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {"_meta": {"antigravity": {"systemPrompt": {"append": True}}}}}})
+    elif method in ("session/new", "session/resume"):
+        meta = ((params.get("_meta") or {}).get("antigravity") or {}).get("systemPrompt") or {}
+        sys_prompt = str(meta.get("append") or "")
+        if params.get("sessionId"):
+            session_id = str(params["sessionId"])
+        else:
+            session_id = "conv-claude-001" if "克劳德" in sys_prompt else "conv-gemini-001"
+        emit({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "sessionId": session_id,
+                "models": {
+                    "availableModels": [
+                        {"modelId": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)"},
+                        {"modelId": "claude-sonnet-5-5-low", "name": "Claude Sonnet 5.5 (Low)"},
+                        {"modelId": "claude-opus-5-5-high", "name": "Claude Opus 5.5 (High)"},
+                    ]
+                },
+            },
+        })
+    elif method == "session/set_model":
+        cur_model = str(params.get("modelId") or cur_model)
+        emit({"jsonrpc": "2.0", "id": rid, "result": {}})
+    elif method in ("session/set_mode", "session/set_config_option"):
+        emit({"jsonrpc": "2.0", "id": rid, "result": {}})
+    elif method == "session/prompt":
+        who = "克劳德" if "克劳德" in sys_prompt else ("哈基米猫娘" if "哈基米猫娘" in sys_prompt else "NONE")
+        txt = f"who={who}|sid={session_id}|model={cur_model}"
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"sessionId": session_id, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": txt}}},
+        })
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+'''
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            script = root / "mock_persona_acp.py"
+            script.write_text(mock_persona_acp, encoding="utf-8")
+            (root / "personas").mkdir()
+            (root / "personas" / "gemini.md").write_text("# 角色设定：哈基米猫娘\n【身份】你是「哈基米猫娘」。", encoding="utf-8")
+            (root / "personas" / "claude.md").write_text("# 角色设定：克劳德\n【身份】你是「克劳德」，圣女大小姐。", encoding="utf-8")
+
+            cfg = AgyBridgeConfig(
+                protocol="acp",
+                workdir=str(root),
+                idle_timeout_seconds=-1,
+                prewarm_on_startup=False,
+                sessions_file=str(root / "agy_sessions.json"),
+                personas={
+                    "gemini": "personas/gemini.md",
+                    "claude": "personas/claude.md",
+                },
+            )
+            runner = AgyRunner(cfg, command_override=[sys.executable, str(script)])
+            try:
+                # 1. Default (Gemini) -> 哈基米猫娘 on conv-gemini-001
+                r1 = await runner.ask("u1", "你好")
+                self.assertTrue(r1.ok)
+                self.assertIn("who=哈基米猫娘", r1.response)
+                self.assertIn("sid=conv-gemini-001", r1.response)
+                self.assertIn("哈基米猫娘", runner.active_persona_label("u1"))
+
+                # 2. Switch to Claude -> persona changes to 克劳德, isolated conv-claude-001
+                changed = await runner.set_model("u1", "claude-sonnet-5-5-low")
+                self.assertTrue(changed)
+                r2 = await runner.ask("u1", "你好")
+                self.assertTrue(r2.ok)
+                self.assertIn("who=克劳德", r2.response)
+                self.assertIn("sid=conv-claude-001", r2.response)
+                self.assertIn("model=claude-sonnet-5-5-low", r2.response)
+                live_claude = runner._processes["u1"]
+
+                # 3. Same-family switch (Claude Sonnet -> Claude Opus) -> hot switch without restarting!
+                changed2 = await runner.set_model("u1", "claude-opus-5-5-high")
+                self.assertFalse(changed2)
+                self.assertIs(runner._processes["u1"], live_claude)
+                r3 = await runner.ask("u1", "继续")
+                self.assertIn("who=克劳德", r3.response)
+                self.assertIn("model=claude-opus-5-5-high", r3.response)
+
+                # 4. Reset (/new) while on Claude clears ONLY Claude, preserving Gemini's conv-gemini-001
+                await runner.reset("u1")
+                self.assertIsNone(runner.get_conversation_id("u1"))
+
+                # 5. Switch back to Gemini -> resumes conv-gemini-001 with 哈基米猫娘!
+                changed3 = await runner.set_model("u1", "gemini-4-neon-high")
+                self.assertTrue(changed3)
+                self.assertEqual(runner.get_conversation_id("u1"), "conv-gemini-001")
+                r4 = await runner.ask("u1", "回来了")
+                self.assertIn("who=哈基米猫娘", r4.response)
+                self.assertIn("sid=conv-gemini-001", r4.response)
+            finally:
+                await runner.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

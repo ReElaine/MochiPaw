@@ -137,6 +137,7 @@ class AgyBridgeConfig:
     reverse_wakeup_enabled: bool = True
     max_auto_callbacks: int = 8
     sessions_file: str = r"data\agy_sessions.json"
+    personas: dict[str, str] = field(default_factory=dict)  # e.g. {"gemini": "personas/gemini.md", "claude": "personas/claude.md"}
 
 
 @dataclass
@@ -204,11 +205,22 @@ def load_config(
     if "client_secret" in qq_raw and qq_raw["client_secret"] is not None:
         qq_raw["client_secret"] = str(qq_raw["client_secret"]).strip()
 
+    agy_raw = dict(expanded.get("agy_bridge") or {})
+    if "personas" in agy_raw:
+        if isinstance(agy_raw["personas"], dict):
+            agy_raw["personas"] = {
+                str(k).strip().lower(): str(v).strip()
+                for k, v in agy_raw["personas"].items()
+                if str(k).strip() and str(v).strip()
+            }
+        else:
+            agy_raw.pop("personas", None)
+
     cfg = AppConfig(
         llm=_construct(LLMConfig, expanded.get("llm")),
         onebot=_construct(OneBotConfig, onebot_raw),
         qq_official=_construct(QQOfficialConfig, qq_raw),
-        agy_bridge=_construct(AgyBridgeConfig, expanded.get("agy_bridge")),
+        agy_bridge=_construct(AgyBridgeConfig, agy_raw),
         emulator=_construct(EmulatorConfig, expanded.get("emulator")),
         arknights=_construct(ArknightsConfig, expanded.get("arknights")),
         runtime=_construct(RuntimeConfig, expanded.get("runtime")),

@@ -137,3 +137,7 @@ agy_bridge:
   max_auto_callbacks: 8
   # 会话持久化文件（记录 openid -> agy conversation_id）
   sessions_file: "data\\agy_sessions.json"
+  # 按模型家族动态切换人设提示词（ACP 模式下自动注入 _meta.antigravity.systemPrompt.append，跨人设自动隔离会话不串戏）
+  personas:
+    gemini: "personas\\gemini.md"
+    claude: "personas\\claude.md"
