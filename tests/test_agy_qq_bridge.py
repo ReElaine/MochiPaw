@@ -351,6 +351,8 @@ class AgyQQBridgeTests(unittest.IsolatedAsyncioTestCase):
                     agy_bridge=AgyBridgeConfig(
                         workdir=str(root),
                         idle_timeout_seconds=60,
+                        prewarm_on_startup=False,
+                        progress_hint_seconds=0,
                         mcp_host="127.0.0.1",
                         mcp_port=0,
                         mcp_path="/mcp",
@@ -504,6 +506,58 @@ class AgyQQBridgeTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("model=claude-sonnet-5-5-high", switched_reply)
                     self.assertIn("effort=high", switched_reply)
                     self.assertIn("conv=conv-new-001", switched_reply)
+                finally:
+                    await service.stop()
+            finally:
+                await platform.stop()
+
+    async def test_always_warm_prewarm_on_startup(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mock_script = root / "mock_agy.py"
+            mock_script.write_text(MOCK_AGY_SCRIPT, encoding="utf-8")
+
+            platform = _MockQQPlatform()
+            await platform.start()
+            try:
+                cfg = AppConfig(
+                    arknights=ArknightsConfig(enabled=True, mock_mode=True, copilot_cache_dir=str(root / "copilots")),
+                    runtime=RuntimeConfig(data_dir=str(root / "data"), screenshot_dir=str(root / "shots")),
+                    qq_official=QQOfficialConfig(
+                        app_id="1020001",
+                        client_secret="secret_abc",
+                        allowed_openids=["OPENID_WARM_1"],
+                        inbound_media_dir=str(root / "inbound"),
+                        api_base_url=f"http://127.0.0.1:{platform.http_port}",
+                        token_url=f"http://127.0.0.1:{platform.http_port}/app/getAppAccessToken",
+                    ),
+                    agy_bridge=AgyBridgeConfig(
+                        workdir=str(root),
+                        idle_timeout_seconds=-1,
+                        prewarm_on_startup=True,
+                        progress_hint_seconds=0,
+                        mcp_host="127.0.0.1",
+                        mcp_port=0,
+                        mcp_path="/mcp",
+                        sessions_file=str(root / "data" / "agy_sessions.json"),
+                    ),
+                )
+                service = AgyQQBridgeService(cfg, agy_command_override=[sys.executable, str(mock_script)])
+                await service.start()
+                try:
+                    # Process should be prewarmed right after startup before any user message!
+                    for _ in range(40):
+                        if service.agy.is_process_warm("OPENID_WARM_1"):
+                            break
+                        await asyncio.sleep(0.05)
+                    self.assertTrue(service.agy.is_process_warm("OPENID_WARM_1"))
+
+                    # First turn reuses the prewarmed process and stays warm afterward
+                    r = await service.agy.ask("OPENID_WARM_1", "热启动测试")
+                    self.assertTrue(r.ok)
+                    self.assertIn("热启动测试", r.response)
+                    await asyncio.sleep(0.15)
+                    self.assertTrue(service.agy.is_process_warm("OPENID_WARM_1"))
                 finally:
                     await service.stop()
             finally:

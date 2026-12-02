@@ -351,6 +351,13 @@ class AgyRunner:
     def get_conversation_id(self, session_key: str) -> str | None:
         return self._conversations.get(session_key)
 
+    def known_session_keys(self) -> list[str]:
+        keys: list[str] = []
+        for k in list(self._conversations.keys()) + list(self._models.keys()):
+            if k and k not in keys:
+                keys.append(k)
+        return keys
+
     def get_model_override(self, session_key: str) -> str:
         return self._models.get(session_key, "")
 
@@ -449,6 +456,19 @@ class AgyRunner:
                 return parsed[0]
         return "", ""
 
+    async def prewarm(self, session_key: str) -> bool:
+        """Eagerly spawn a warm `agy` subprocess for session_key so the first user message avoids cold-start."""
+        lock = self._lock_for(session_key)
+        async with lock:
+            existing = self._processes.get(session_key)
+            if existing is not None and existing.alive:
+                return False
+            saved_cid = self._conversations.get(session_key)
+            live = await self._spawn_process(session_key=session_key, resume_conversation_id=saved_cid)
+            self._processes[session_key] = live
+            logger.info("Pre-warmed agy subprocess for session=%s (resume=%s).", session_key, bool(saved_cid))
+            return True
+
     async def set_model(self, session_key: str, model_slug: str) -> None:
         """Update model override for session_key and recycle warm subprocess while preserving conversation_id."""
         lock = self._lock_for(session_key)
@@ -462,6 +482,8 @@ class AgyRunner:
             live = self._processes.pop(session_key, None)
             if live is not None:
                 await live.close_gracefully(wait_timeout=3.0)
+        if self.config.prewarm_on_startup and int(self.config.idle_timeout_seconds) < 0:
+            asyncio.create_task(self._safe_prewarm(session_key), name=f"agy:prewarm:{session_key[:8]}")
 
     async def set_effort(self, session_key: str, effort: str) -> None:
         """Update reasoning effort override for session_key and recycle warm subprocess while preserving conversation_id."""
@@ -476,6 +498,14 @@ class AgyRunner:
             live = self._processes.pop(session_key, None)
             if live is not None:
                 await live.close_gracefully(wait_timeout=3.0)
+        if self.config.prewarm_on_startup and int(self.config.idle_timeout_seconds) < 0:
+            asyncio.create_task(self._safe_prewarm(session_key), name=f"agy:prewarm:{session_key[:8]}")
+
+    async def _safe_prewarm(self, session_key: str) -> None:
+        try:
+            await self.prewarm(session_key)
+        except Exception as exc:
+            logger.warning("Background agy prewarm failed for %s: %s", session_key, exc)
 
     async def _spawn_process(
         self,
@@ -506,7 +536,10 @@ class AgyRunner:
     def _schedule_idle_close(self, session_key: str, live: _LiveAgyProcess) -> None:
         live.cancel_idle_timer()
         timeout = int(self.config.idle_timeout_seconds)
-        if timeout <= 0:
+        if timeout < 0:
+            # Always keep warm: never close on idle
+            return
+        if timeout == 0:
             # Pure one-shot mode: close immediately after turn completes
             async def _immediate_close() -> None:
                 if not self.is_busy(session_key) and self._processes.get(session_key) is live:

@@ -122,7 +122,9 @@ class AgyBridgeConfig:
     effort: str = ""
     mode: str = "auto"
     dangerously_skip_permissions: bool = False
-    idle_timeout_seconds: int = 600
+    idle_timeout_seconds: int = -1  # <0: always keep warm; 0: close after each turn; >0: idle sleep seconds
+    prewarm_on_startup: bool = True
+    progress_hint_seconds: int = 10
     turn_timeout_seconds: int = 600
     mcp_host: str = "127.0.0.1"
     mcp_port: int = 8765

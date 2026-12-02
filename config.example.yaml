@@ -106,8 +106,12 @@ agy_bridge:
   mode: "auto"
   # 是否跳过所有权限检查（不推荐，默认 false；建议仅用 permissions.allow 白名单）
   dangerously_skip_permissions: false
-  # agy 热会话空闲超时（秒）：有消息时按需启动、无消息超过此时间自动退出释放资源，下次自动 --conversation 续聊
-  idle_timeout_seconds: 600
+  # agy 热进程保活策略（秒）：-1（默认，一直保持热启动挂着，零冷启动）；0（单轮用完即关）；>0（空闲 N 秒后休眠）
+  idle_timeout_seconds: -1
+  # 启动 QQ 桥接服务时是否立即预热拉起 agy 热进程（默认 true）
+  prewarm_on_startup: true
+  # 单轮思考/调工具超过多少秒未完成时自动给 QQ 发一条轻量进度提示（默认 10，设 0 关闭）
+  progress_hint_seconds: 10
   # 单轮 agy 回复最大等待时间（秒）
   turn_timeout_seconds: 600
   # 常驻本地 Streamable HTTP MCP 监听配置（供 agy 零冷启动连接并持久化后台 MAA 任务）

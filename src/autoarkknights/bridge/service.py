@@ -132,12 +132,21 @@ class AgyQQBridgeService:
         await self.registry.startup_all()
         await self.mcp_server.start()
         self.qq.start_background()
+        if self.config.agy_bridge.prewarm_on_startup:
+            targets: list[str] = []
+            for oid in list(self.config.qq_official.allowed_openids) + self.agy.known_session_keys():
+                if oid and oid not in targets:
+                    targets.append(oid)
+            for oid in targets[:3]:
+                asyncio.create_task(self.agy._safe_prewarm(oid), name=f"agy:startup_prewarm:{oid[:8]}")
         logger.info(
-            "AgyQQBridgeService started (MCP=http://%s:%d%s, reverse_wakeup=%s).",
+            "AgyQQBridgeService started (MCP=http://%s:%d%s, reverse_wakeup=%s, prewarm=%s, idle_timeout=%ds).",
             self.config.agy_bridge.mcp_host,
             self.mcp_server.bound_port,
             self.config.agy_bridge.mcp_path,
             self.config.agy_bridge.reverse_wakeup_enabled,
+            self.config.agy_bridge.prewarm_on_startup,
+            self.config.agy_bridge.idle_timeout_seconds,
         )
 
     async def stop(self) -> None:
@@ -288,7 +297,8 @@ class AgyQQBridgeService:
             active = self.task_manager.active_task()
             recent = self.task_manager.list_recent(limit=2)
             conv_id = self.agy.get_conversation_id(msg.user_openid) or "（尚未创建）"
-            warm = "活跃" if self.agy.is_process_warm(msg.user_openid) else "休眠（按需唤起）"
+            keep_mode = "常驻热启动" if int(self.config.agy_bridge.idle_timeout_seconds) < 0 else f"空闲 {self.config.agy_bridge.idle_timeout_seconds}s 休眠"
+            warm = f"热进程在线（{keep_mode}）" if self.agy.is_process_warm(msg.user_openid) else f"待命（{keep_mode}）"
             cur_model = self.agy.effective_model(msg.user_openid) or "AGY 默认"
             cur_effort = self.agy.effective_effort(msg.user_openid) or "默认"
             lines = [
@@ -469,8 +479,34 @@ class AgyQQBridgeService:
         self._active_turn_openid = user_openid
         self._turn_user_images = []
         self._turn_explicit_image_sent = False
+        seen_tools: list[str] = []
+        hint_task: asyncio.Task[None] | None = None
+
+        async def _on_step(su: dict[str, Any]) -> None:
+            tname = su.get("tool_name")
+            if isinstance(tname, str) and tname and tname not in seen_tools:
+                seen_tools.append(tname)
+
+        hint_delay = int(self.config.agy_bridge.progress_hint_seconds)
+        if not is_callback and hint_delay > 0:
+            async def _send_progress_hint() -> None:
+                try:
+                    await asyncio.sleep(hint_delay)
+                    if seen_tools:
+                        tools_str = "、".join(seen_tools[-3:])
+                        txt = f"⏳ 正在处理中（已调用：{tools_str}）..."
+                    else:
+                        txt = "⏳ 正在思考并调用工具处理中，稍等片刻..."
+                    await self.qq.send_c2c_text(user_openid, txt, reply_msg_id=reply_msg_id)
+                except asyncio.CancelledError:
+                    pass
+                except Exception as exc:
+                    logger.debug("Progress hint send skipped: %s", exc)
+
+            hint_task = asyncio.create_task(_send_progress_hint(), name=f"qq:hint:{user_openid[:8]}")
+
         try:
-            result = await self.agy.ask(user_openid, prompt)
+            result = await self.agy.ask(user_openid, prompt, on_step=_on_step)
         except Exception as exc:
             logger.exception("AGY turn execution failed for openid=%s", user_openid)
             await self.qq.send_c2c_text(
@@ -480,6 +516,12 @@ class AgyQQBridgeService:
             )
             return
         finally:
+            if hint_task is not None and not hint_task.done():
+                hint_task.cancel()
+                try:
+                    await hint_task
+                except (asyncio.CancelledError, Exception):
+                    pass
             queued_images = list(self._turn_user_images)
             explicit_sent = self._turn_explicit_image_sent
             self._turn_user_images = []

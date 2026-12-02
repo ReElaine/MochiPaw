@@ -26,9 +26,9 @@ Follow this general, activity-agnostic procedure whenever the user asks to clear
    - For challenge mode (突袭), pick a copilot whose `difficulty` is `普通+突袭` or `仅突袭` and verify the game UI is switched to challenge mode before starting.
 3. Confirm via screenshot that the game is on the target stage's preparation screen (with `开始行动` visible and proxy battle unchecked).
 4. Call `arknights_run_copilot(copilot_id=..., stage_label=...)`.
-5. Choose how to follow up:
-   - For a quick single check or immediate chaining, you may call `task_wait(timeout_seconds=180)` (and repeat if still running), OR
-   - Inform the user briefly that the background battle has started and finish your turn — the bridge service will automatically reverse-wake this conversation with the settlement screenshot path as soon as the battle finishes.
+5. Follow-up after launching background battle:
+   - **When interacting via QQ (`qq_send_image` is available)**: do **NOT** block in `task_wait` for long battles — immediately reply to the user that the battle has started (with copilot ID & stage), and end the turn. The resident bridge will automatically reverse-wake this conversation with the settlement screenshot path as soon as MAA finishes.
+   - Only use `task_wait` if the user explicitly asks you to wait synchronously in an interactive terminal session without reverse-wakeup.
 
 ## 4. Handling `[系统后台任务完成回调]`
 1. Use `read_file` on the provided `结算截图路径` to visually verify the outcome (3-star clear, 2-star/failure, connection dialog, or unexpected screen).
