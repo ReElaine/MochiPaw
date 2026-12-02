@@ -174,6 +174,115 @@ class MaaUpdaterTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((maa_dir / "config" / "gui.new.json").read_text(encoding="utf-8"), '{"secret": "preserve"}')
                     self.assertEqual((maa_dir / "adb" / "adb.exe").read_bytes(), b"EXISTING_ADB")
 
+    async def test_binary_alias_reuses_staged_zip_without_redownload(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            maa_dir = root / "MAA"
+            (maa_dir / "resource").mkdir(parents=True)
+            (maa_dir / "config").mkdir(parents=True)
+            (maa_dir / "MaaCore.dll").write_bytes(b"OLD_DLL")
+            (maa_dir / "config" / "gui.new.json").write_text('{"keep": true}', encoding="utf-8")
+            v624_res_ver = json.dumps({"last_updated": "2026-12-02 10:00:00", "activity": {"name": "星星不愿入睡"}})
+            (maa_dir / "resource" / "version.json").write_text(v624_res_ver, encoding="utf-8")
+
+            full_zip = _make_zip_bytes({
+                "MAA.exe": b"NEW_EXE_624",
+                "MaaCore.dll": b"NEW_DLL_624",
+                "resource/version.json": v624_res_ver.encode("utf-8"),
+            })
+            dl_calls = 0
+
+            def handler(request: httpx.Request) -> httpx.Response:
+                nonlocal dl_calls
+                if request.url.path.endswith("/releases/latest"):
+                    return httpx.Response(200, json={
+                        "tag_name": "v6.24.0",
+                        "assets": [{"name": "MAA-v6.24.0-win-x64.zip", "browser_download_url": "https://example.test/MAA-v6.24.0-win-x64.zip"}],
+                    })
+                if request.url.path.endswith("/version.json"):
+                    return httpx.Response(200, text=v624_res_ver)
+                if request.url.path.endswith("MAA-v6.24.0-win-x64.zip"):
+                    dl_calls += 1
+                    return httpx.Response(200, content=full_zip)
+                return httpx.Response(404)
+
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+                updater = MaaUpdater(
+                    maa_dir=maa_dir,
+                    update_cache_dir=root / "updates",
+                    releases_api_url="https://example.test/releases",
+                    resource_version_url="https://example.test/resource/version.json",
+                    resource_zip_url="https://example.test/main.zip",
+                    http_client=http_client,
+                    mock_mode=False,
+                )
+                with mock.patch("autoarkknights.games.arknights.maa_updater.is_windows_process_running", return_value=False), \
+                     mock.patch("autoarkknights.games.arknights.maa_updater.is_file_locked", return_value=True):
+                    res1 = await updater.update(target="binary")
+                    self.assertTrue(res1["binary_staged_for_restart"])
+                    self.assertEqual(dl_calls, 1)
+
+                # Once worker exits and DLL unlocks, calling target="binary" applies staged zip directly with 0 redownload!
+                with mock.patch("autoarkknights.games.arknights.maa_updater.is_windows_process_running", return_value=False), \
+                     mock.patch("autoarkknights.games.arknights.maa_updater.is_file_locked", return_value=False):
+                    res2 = await updater.update(target="binary")
+                    self.assertTrue(res2["updated"])
+                    self.assertEqual(res2["mode"], "full_from_staged")
+                    self.assertEqual(res2["downloaded_bytes"], 0)
+                    self.assertEqual(dl_calls, 1)
+                    self.assertEqual((maa_dir / "MaaCore.dll").read_bytes(), b"NEW_DLL_624")
+                    self.assertEqual((maa_dir / "config" / "gui.new.json").read_text(encoding="utf-8"), '{"keep": true}')
+
+    async def test_maacore_isolated_worker_subprocess_events_and_cancel(self) -> None:
+        import asyncio
+        from autoarkknights.games.arknights.maacore import MaaCoreEngine
+
+        with tempfile.TemporaryDirectory() as td:
+            engine = MaaCoreEngine(
+                maa_dir=td,
+                adb_path="adb.exe",
+                adb_address="127.0.0.1:16384",
+                guard_maa_gui_process=False,
+                mock_mode=False,
+                isolate_process=True,
+            )
+            seen_events: list[int] = []
+
+            async def _on_evt(evt) -> None:
+                seen_events.append(evt.msg_id)
+
+            # 1. End-to-end subprocess worker run streaming events and cleaning up worker process
+            summary = await engine._run_in_worker(
+                [("StartUp", {}), ("Fight", {"stage": "DS-8"})],
+                on_event=_on_evt,
+                worker_mock_mode=True,
+            )
+            self.assertTrue(summary.ok)
+            self.assertFalse(summary.stopped)
+            self.assertEqual(summary.completed_chains, ["StartUp", "Fight"])
+            self.assertIn(3, seen_events)
+            self.assertIsNone(engine._active_worker)
+
+            # 2. Mid-run cancel sends stop over stdin and cleanly terminates worker
+            cancel_ev = asyncio.Event()
+
+            async def _trigger_cancel() -> None:
+                await asyncio.sleep(0.1)
+                cancel_ev.set()
+
+            t_cancel = asyncio.create_task(_trigger_cancel())
+            try:
+                summary2 = await engine._run_in_worker(
+                    [("StartUp", {}), ("Recruit", {}), ("Infrast", {}), ("Fight", {})],
+                    cancel_event=cancel_ev,
+                    worker_mock_mode=True,
+                )
+            finally:
+                await t_cancel
+            self.assertTrue(summary2.stopped)
+            self.assertFalse(summary2.ok)
+            self.assertIsNone(engine._active_worker)
+
 
 if __name__ == "__main__":
     unittest.main()

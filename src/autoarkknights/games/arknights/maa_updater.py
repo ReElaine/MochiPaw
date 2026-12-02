@@ -545,13 +545,37 @@ class MaaUpdater:
         before = self.get_local_status()
         started = time.monotonic()
         self.update_cache_dir.mkdir(parents=True, exist_ok=True)
+
+        # Reuse an already-downloaded staged full zip for this exact version if MaaCore.dll is now unlocked!
+        dll_locked = False if self.mock_mode else is_file_locked(self.maa_dir / "MaaCore.dll")
+        if (
+            not dll_locked
+            and self._pending_zip_path.is_file()
+            and self._pending_meta_path.is_file()
+            and before.pending_full_update
+            and (not version_tag or before.pending_full_update == version_tag)
+        ):
+            applied = await asyncio.to_thread(self.apply_pending_full_update)
+            if applied and applied.get("applied"):
+                after = self.get_local_status()
+                return {
+                    "updated": True,
+                    "mode": "full_from_staged",
+                    "before_version": before.binary_version or "unknown",
+                    "after_version": after.binary_version or version_tag,
+                    "downloaded_bytes": 0,
+                    "duration_seconds": round(time.monotonic() - started, 2),
+                    "after": after.to_dict(),
+                    **{k: v for k, v in applied.items() if k not in ("applied", "version")},
+                }
+
         tmp_zip = self.update_cache_dir / f"maa_full_{version_tag or int(time.time())}.zip"
 
         dl_bytes = await self._download_to_file(dl_url, tmp_zip)
 
         dll_locked = False if self.mock_mode else is_file_locked(self.maa_dir / "MaaCore.dll")
         if dll_locked:
-            # Extract resource/ immediately so the new event works right away, and stage binary zip for next restart!
+            # Extract resource/ immediately so the new event works right away, and stage binary zip for next apply!
             res_stats = await asyncio.to_thread(self._apply_resource_zip_sync, tmp_zip)
             shutil.move(str(tmp_zip), str(self._pending_zip_path))
             self._pending_meta_path.write_text(
@@ -567,9 +591,9 @@ class MaaUpdater:
                 "duration_seconds": round(time.monotonic() - started, 2),
                 "binary_staged_for_restart": True,
                 "note": (
-                    f"由于当前进程已加载 MaaCore.dll（Windows 文件占用保护），已立即热更新 resource/ 资源"
+                    f"检测到 MaaCore.dll 当前正被占用，已立即热更新 resource/ 资源"
                     f"（活动更新至 {after.resource_activity}），并将 {version_tag} 本体包暂存；"
-                    "下次重启 MCP Server / start_agy_qq.bat 时会在加载 DLL 前自动完成本体替换！"
+                    "等占用进程释放后再次调用 arknights_update_maa(target='full') 即可直接秒应用暂存包（无需重复下载，也无需重启 agy-qq）！"
                 ),
                 "after": after.to_dict(),
                 **res_stats,
@@ -598,10 +622,12 @@ class MaaUpdater:
         channel: str = "stable",
         force: bool = False,
     ) -> dict[str, Any]:
-        """Run MAA update: target='auto' (smart), 'resource' (fast hot-update), or 'full' (binary + resource)."""
+        """Run MAA update: target='auto' (smart), 'resource' (fast hot-update), or 'full'/'binary' (binary + resource)."""
         t = (target or "auto").strip().lower()
+        if t == "binary":
+            t = "full"
         if t not in ("auto", "resource", "full"):
-            raise ValueError(f"Unsupported update target: {target} (expected 'auto', 'resource', or 'full')")
+            raise ValueError(f"Unsupported update target: {target} (expected 'auto', 'resource', 'full', or 'binary')")
 
         if self.mock_mode and self._external_client is None:
             return {

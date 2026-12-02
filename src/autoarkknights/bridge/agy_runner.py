@@ -176,6 +176,7 @@ class _AcpTurnState:
     tool_names: list[str] = field(default_factory=list)
     on_step: StepCallback | None = None
     on_text: TextCallback | None = None
+    saw_tool_since_last_text: bool = False
     superseded: bool = False
 
 
@@ -345,6 +346,14 @@ class _LiveAcpProcess:
                             content = upd.get("content") or {}
                             txt = content.get("text") if isinstance(content, dict) else ""
                             if isinstance(txt, str) and txt:
+                                if (
+                                    turn.saw_tool_since_last_text
+                                    and turn.text_parts
+                                    and not turn.text_parts[-1].endswith("\n")
+                                    and not txt.startswith("\n")
+                                ):
+                                    turn.text_parts.append("\n\n")
+                                turn.saw_tool_since_last_text = False
                                 turn.text_parts.append(txt)
                                 if turn.on_text is not None and not turn.superseded:
                                     full_so_far = "".join(turn.text_parts)
@@ -357,6 +366,8 @@ class _LiveAcpProcess:
 
                                     self._spawn_bg(_run_text_cb(turn.on_text, txt, full_so_far), name="agy:acp_text_cb")
                         elif ut in ("tool_call", "tool_call_update"):
+                            if turn.text_parts:
+                                turn.saw_tool_since_last_text = True
                             tname = str(upd.get("title") or upd.get("toolName") or upd.get("toolCallId") or "").strip()
                             if tname and tname not in turn.tool_names:
                                 turn.tool_names.append(tname)

@@ -320,8 +320,8 @@ class ArknightsPlugin(GamePlugin):
                     "properties": {
                         "target": {
                             "type": "string",
-                            "enum": ["auto", "resource", "full"],
-                            "description": "更新范围：auto（默认，本体有新版则更新本体+资源，否则热更新资源）、resource（仅快速热更新资源）、full（完整更新本体与资源）。",
+                            "enum": ["auto", "resource", "full", "binary"],
+                            "description": "更新范围：auto（默认，本体有新版则更新本体+资源，否则热更新资源）、resource（仅快速热更新资源）、full/binary（完整更新本体与资源；空闲时独立 MAA Worker 已释放 DLL，可直接覆盖无需重启 agy-qq）。",
                         },
                         "channel": {
                             "type": "string",

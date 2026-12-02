@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import queue
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -84,6 +85,7 @@ class MaaCoreEngine:
         touch_mode: str = "MiniTouch",
         guard_maa_gui_process: bool = True,
         mock_mode: bool = False,
+        isolate_process: bool = True,
     ) -> None:
         self.maa_dir = Path(maa_dir)
         self.adb_path = adb_path
@@ -92,6 +94,7 @@ class MaaCoreEngine:
         self.touch_mode = touch_mode
         self.guard_maa_gui_process = guard_maa_gui_process
         self.mock_mode = mock_mode
+        self.isolate_process = isolate_process
 
         self._dll: Any = None
         self._dll_dir_handle: Any = None
@@ -101,6 +104,8 @@ class MaaCoreEngine:
         self._lock = threading.Lock()
         self._initialized = False
         self._connected = False
+        self._active_worker: asyncio.subprocess.Process | None = None
+        self._worker_stop_requested: bool = False
 
     def check_gui_conflict(self) -> str | None:
         if self.mock_mode or not self.guard_maa_gui_process:
@@ -194,7 +199,16 @@ class MaaCoreEngine:
         self._connected = True
 
     def stop_now(self) -> None:
-        """Immediately request MaaCore to stop any running tasks."""
+        """Immediately request MaaCore (in-process or isolated worker) to stop any running tasks."""
+        if self._active_worker is not None and self._active_worker.returncode is None:
+            self._worker_stop_requested = True
+            stdin = self._active_worker.stdin
+            if stdin is not None and not stdin.is_closing():
+                try:
+                    stdin.write(b'{"cmd":"stop"}\n')
+                except Exception as exc:
+                    logger.warning("Failed to write stop command to MaaCore worker: %s", exc)
+            return
         if self.mock_mode:
             return
         if self._dll and self._handle:
@@ -204,6 +218,12 @@ class MaaCoreEngine:
                 logger.warning("AsstStop failed: %s", exc)
 
     def destroy(self) -> None:
+        worker = self._active_worker
+        if worker is not None and worker.returncode is None:
+            try:
+                worker.terminate()
+            except Exception:
+                pass
         with self._lock:
             if self._dll and self._handle:
                 try:
@@ -239,12 +259,215 @@ class MaaCoreEngine:
         if self.mock_mode:
             return await self._run_mock(tasks, on_event=on_event, cancel_event=cancel_event)
 
+        if self.isolate_process:
+            return await self._run_in_worker(
+                tasks,
+                on_event=on_event,
+                cancel_event=cancel_event,
+                timeout_seconds=timeout_seconds,
+            )
+
         return await self._run_native(
             tasks,
             on_event=on_event,
             cancel_event=cancel_event,
             timeout_seconds=timeout_seconds,
         )
+
+    def _build_worker_env(self) -> dict[str, str]:
+        env = dict(os.environ)
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+        # Ensure `src` is importable when running directly from a source checkout
+        src_root = str(Path(__file__).resolve().parents[3])
+        existing_pp = env.get("PYTHONPATH", "")
+        parts = [p for p in existing_pp.split(os.pathsep) if p]
+        if src_root not in parts:
+            parts.insert(0, src_root)
+            env["PYTHONPATH"] = os.pathsep.join(parts)
+        return env
+
+    async def _run_in_worker(
+        self,
+        tasks: list[tuple[str, dict[str, Any]]],
+        on_event: EventCallback | None = None,
+        cancel_event: asyncio.Event | None = None,
+        timeout_seconds: float = 1800.0,
+        worker_mock_mode: bool = False,
+    ) -> MaaRunSummary:
+        """Run MaaCore.dll inside a short-lived isolated subprocess so the DLL is released immediately on exit."""
+        t0 = time.monotonic()
+        task_types = [t[0] for t in tasks]
+        cmd = [sys.executable, "-m", "autoarkknights.games.arknights.maacore", "--worker"]
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=self._build_worker_env(),
+            limit=4 * 1024 * 1024,
+        )
+        self._active_worker = proc
+        self._worker_stop_requested = False
+
+        stderr_lines: list[str] = []
+
+        async def _drain_stderr() -> None:
+            if proc.stderr is None:
+                return
+            try:
+                while True:
+                    raw = await proc.stderr.readline()
+                    if not raw:
+                        break
+                    ln = raw.decode("utf-8", errors="replace").rstrip()
+                    if ln:
+                        stderr_lines.append(ln)
+                        if len(stderr_lines) > 25:
+                            stderr_lines[:] = stderr_lines[-25:]
+                        logger.debug("[maa-worker stderr] %s", ln)
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+
+        async def _watch_cancel() -> None:
+            if cancel_event is None:
+                return
+            try:
+                await cancel_event.wait()
+                if proc.returncode is None and not self._worker_stop_requested:
+                    self._worker_stop_requested = True
+                    if proc.stdin is not None and not proc.stdin.is_closing():
+                        proc.stdin.write(b'{"cmd":"stop"}\n')
+                        await proc.stdin.drain()
+                    # Give AsstStop a brief window to shut down cleanly before forcing worker exit
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=8.0)
+                    except asyncio.TimeoutError:
+                        if proc.returncode is None:
+                            proc.terminate()
+            except asyncio.CancelledError:
+                pass
+            except Exception as exc:
+                logger.debug("MaaCore worker cancel watcher error: %s", exc)
+
+        stderr_task = asyncio.create_task(_drain_stderr(), name="maa:worker_stderr")
+        cancel_task = asyncio.create_task(_watch_cancel(), name="maa:worker_cancel")
+
+        summary_result: MaaRunSummary | None = None
+        worker_error: str | None = None
+        streamed_events: list[MaaEvent] = []
+
+        try:
+            assert proc.stdin is not None and proc.stdout is not None
+            job = {
+                "cmd": "start",
+                "maa_dir": str(self.maa_dir),
+                "adb_path": self.adb_path,
+                "adb_address": self.adb_address,
+                "connect_config": self.connect_config,
+                "touch_mode": self.touch_mode,
+                "guard_maa_gui_process": False,  # Already checked in parent
+                "mock_mode": bool(worker_mock_mode),
+                "tasks": [[tt, params] for tt, params in tasks],
+                "timeout_seconds": float(timeout_seconds),
+            }
+            proc.stdin.write((json.dumps(job, ensure_ascii=True) + "\n").encode("utf-8"))
+            await proc.stdin.drain()
+
+            deadline = t0 + float(timeout_seconds) + 30.0
+            while True:
+                remaining = max(1.0, deadline - time.monotonic())
+                try:
+                    raw_line = await asyncio.wait_for(proc.stdout.readline(), timeout=remaining)
+                except asyncio.TimeoutError:
+                    self.stop_now()
+                    raise RuntimeError(f"MaaCore worker timed out after {timeout_seconds:.0f}s")
+                if not raw_line:
+                    break
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                except json.JSONDecodeError:
+                    logger.debug("[maa-worker stdout] %s", line[:200])
+                    continue
+                mtype = msg.get("type")
+                if mtype == "event":
+                    evt = MaaEvent(
+                        msg_id=int(msg.get("msg_id") or 0),
+                        name=str(msg.get("name") or ""),
+                        details=msg.get("details") if isinstance(msg.get("details"), dict) else {},
+                        raw=str(msg.get("raw") or ""),
+                        timestamp=float(msg.get("timestamp") or time.time()),
+                    )
+                    streamed_events.append(evt)
+                    if on_event is not None:
+                        await on_event(evt)
+                elif mtype == "summary":
+                    summary_result = MaaRunSummary(
+                        ok=bool(msg.get("ok", False)),
+                        stopped=bool(msg.get("stopped", False)),
+                        task_types=list(msg.get("task_types") or task_types),
+                        completed_chains=list(msg.get("completed_chains") or []),
+                        errors=list(msg.get("errors") or []),
+                        events=streamed_events,
+                        duration_seconds=float(msg.get("duration_seconds") or (time.monotonic() - t0)),
+                    )
+                    break
+                elif mtype == "error":
+                    worker_error = str(msg.get("error") or "Unknown MaaCore worker error")
+                    break
+
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=10.0)
+            except asyncio.TimeoutError:
+                proc.terminate()
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=3.0)
+                except asyncio.TimeoutError:
+                    proc.kill()
+                    await proc.wait()
+        finally:
+            cancel_task.cancel()
+            try:
+                await cancel_task
+            except (asyncio.CancelledError, Exception):
+                pass
+            if proc.returncode is None:
+                try:
+                    proc.terminate()
+                    await asyncio.wait_for(proc.wait(), timeout=3.0)
+                except Exception:
+                    try:
+                        proc.kill()
+                        await proc.wait()
+                    except Exception:
+                        pass
+            stderr_task.cancel()
+            try:
+                await stderr_task
+            except (asyncio.CancelledError, Exception):
+                pass
+            if self._active_worker is proc:
+                self._active_worker = None
+
+        if worker_error:
+            raise RuntimeError(worker_error)
+        if summary_result is not None:
+            return summary_result
+        if self._worker_stop_requested or (cancel_event is not None and cancel_event.is_set()):
+            return MaaRunSummary(
+                ok=False,
+                stopped=True,
+                task_types=task_types,
+                events=streamed_events,
+                duration_seconds=time.monotonic() - t0,
+            )
+        tail = " | ".join(stderr_lines[-5:])
+        raise RuntimeError(f"MaaCore worker exited unexpectedly (code={proc.returncode}): {tail}")
 
     async def _run_mock(
         self,
@@ -391,3 +614,106 @@ class MaaCoreEngine:
             summary.ok = False
         summary.duration_seconds = time.monotonic() - t0
         return summary
+
+
+def _worker_emit(obj: dict[str, Any]) -> None:
+    sys.stdout.write(json.dumps(obj, ensure_ascii=True) + "\n")
+    sys.stdout.flush()
+
+
+async def _run_worker_main() -> int:
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+    raw = sys.stdin.readline()
+    if not raw or not raw.strip():
+        _worker_emit({"type": "error", "error": "MaaCore worker received empty job payload."})
+        return 1
+    try:
+        job = json.loads(raw)
+    except Exception as exc:
+        _worker_emit({"type": "error", "error": f"Invalid MaaCore worker job JSON: {exc}"})
+        return 1
+
+    engine = MaaCoreEngine(
+        maa_dir=job["maa_dir"],
+        adb_path=job["adb_path"],
+        adb_address=job["adb_address"],
+        connect_config=str(job.get("connect_config") or "General"),
+        touch_mode=str(job.get("touch_mode") or "MiniTouch"),
+        guard_maa_gui_process=bool(job.get("guard_maa_gui_process", False)),
+        mock_mode=bool(job.get("mock_mode", False)),
+        isolate_process=False,
+    )
+    tasks: list[tuple[str, dict[str, Any]]] = [
+        (str(item[0]), item[1] if isinstance(item[1], dict) else {})
+        for item in (job.get("tasks") or [])
+    ]
+    timeout_seconds = float(job.get("timeout_seconds") or 1800.0)
+    cancel_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def _stdin_stop_listener() -> None:
+        try:
+            for line in sys.stdin:
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    cmd_obj = json.loads(s)
+                except Exception:
+                    continue
+                if isinstance(cmd_obj, dict) and cmd_obj.get("cmd") == "stop":
+                    loop.call_soon_threadsafe(cancel_event.set)
+                    engine.stop_now()
+                    break
+        except Exception:
+            pass
+
+    threading.Thread(target=_stdin_stop_listener, daemon=True, name="maa:worker_stdin").start()
+
+    async def _on_event(evt: MaaEvent) -> None:
+        _worker_emit(
+            {
+                "type": "event",
+                "msg_id": evt.msg_id,
+                "name": evt.name,
+                "details": evt.details,
+                "raw": evt.raw,
+                "timestamp": evt.timestamp,
+            }
+        )
+
+    try:
+        summary = await engine.run_tasks(
+            tasks,
+            on_event=_on_event,
+            cancel_event=cancel_event,
+            timeout_seconds=timeout_seconds,
+        )
+        _worker_emit(
+            {
+                "type": "summary",
+                "ok": summary.ok,
+                "stopped": summary.stopped,
+                "task_types": summary.task_types,
+                "completed_chains": summary.completed_chains,
+                "errors": summary.errors,
+                "duration_seconds": summary.duration_seconds,
+            }
+        )
+        return 0
+    except Exception as exc:
+        _worker_emit({"type": "error", "error": f"{type(exc).__name__}: {exc}"})
+        return 1
+    finally:
+        engine.destroy()
+
+
+if __name__ == "__main__":
+    if "--worker" in sys.argv:
+        sys.exit(asyncio.run(_run_worker_main()))
