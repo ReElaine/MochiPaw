@@ -249,6 +249,33 @@ class _LiveAgyProcess:
                 pass
 
 
+def parse_agy_models_output(text: str) -> list[tuple[str, str]]:
+    """Parse `agy models` stdout lines (`<slug>\\t<display_name>`) into ordered (slug, display_name) pairs."""
+    models: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for raw_line in (text or "").splitlines():
+        line = raw_line.strip()
+        if not line or line.lower().startswith("fetching ") or line.lower().startswith("available "):
+            continue
+        if "\t" in line:
+            slug, display = line.split("\t", 1)
+        else:
+            parts = line.split(None, 1)
+            if not parts:
+                continue
+            slug = parts[0]
+            display = parts[1] if len(parts) > 1 else slug
+        slug = slug.strip()
+        display = display.strip() or slug
+        # Filter out obvious noise/error lines
+        if not slug or " " in slug or slug.startswith("[") or ":" in slug:
+            continue
+        if slug not in seen:
+            seen.add(slug)
+            models.append((slug, display))
+    return models
+
+
 class AgyRunner:
     """On-demand Antigravity CLI (`agy`) runner with warm streaming reuse, idle auto-sleep, and conversation persistence."""
 
@@ -262,6 +289,10 @@ class AgyRunner:
 
         self._sessions_path = Path(config.sessions_file)
         self._conversations: dict[str, str] = {}
+        self._models: dict[str, str] = {}
+        self._efforts: dict[str, str] = {}
+        self._cached_models: list[tuple[str, str]] = []
+        self._cached_models_ts: float = 0.0
         self._processes: dict[str, _LiveAgyProcess] = {}
         self._locks: dict[str, asyncio.Lock] = {}
         self._busy_keys: set[str] = set()
@@ -278,6 +309,14 @@ class AgyRunner:
                 for k, v in convs.items():
                     if isinstance(k, str) and isinstance(v, str) and v.strip():
                         self._conversations[k] = v.strip()
+                if isinstance(data.get("models"), dict):
+                    for k, v in data["models"].items():
+                        if isinstance(k, str) and isinstance(v, str) and v.strip():
+                            self._models[k] = v.strip()
+                if isinstance(data.get("efforts"), dict):
+                    for k, v in data["efforts"].items():
+                        if isinstance(k, str) and isinstance(v, str) and v.strip():
+                            self._efforts[k] = v.strip()
         except Exception as exc:
             logger.warning("Failed to load AGY sessions file %s: %s", self._sessions_path, exc)
 
@@ -285,7 +324,15 @@ class AgyRunner:
         try:
             self._sessions_path.parent.mkdir(parents=True, exist_ok=True)
             self._sessions_path.write_text(
-                json.dumps({"conversations": self._conversations}, ensure_ascii=False, indent=2),
+                json.dumps(
+                    {
+                        "conversations": self._conversations,
+                        "models": self._models,
+                        "efforts": self._efforts,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                ),
                 encoding="utf-8",
             )
         except Exception as exc:
@@ -304,31 +351,138 @@ class AgyRunner:
     def get_conversation_id(self, session_key: str) -> str | None:
         return self._conversations.get(session_key)
 
+    def get_model_override(self, session_key: str) -> str:
+        return self._models.get(session_key, "")
+
+    def get_effort_override(self, session_key: str) -> str:
+        return self._efforts.get(session_key, "")
+
+    def effective_model(self, session_key: str | None = None) -> str:
+        if session_key and self._models.get(session_key):
+            return self._models[session_key]
+        return self.config.model.strip()
+
+    def effective_effort(self, session_key: str | None = None) -> str:
+        if session_key and self._efforts.get(session_key):
+            return self._efforts[session_key]
+        return self.config.effort.strip()
+
     def is_process_warm(self, session_key: str) -> bool:
         live = self._processes.get(session_key)
         return bool(live and live.alive)
 
-    def _build_command(self, resume_conversation_id: str | None = None) -> list[str]:
+    def _base_cli_cmd(self) -> list[str]:
         if self._command_override is not None:
-            cmd = list(self._command_override)
-        else:
-            cmd = [resolve_agy_binary(self.config.agy_bin)]
+            return list(self._command_override)
+        return [resolve_agy_binary(self.config.agy_bin)]
 
+    def _build_command(
+        self,
+        session_key: str | None = None,
+        resume_conversation_id: str | None = None,
+    ) -> list[str]:
+        cmd = self._base_cli_cmd()
         cmd.extend(["--input-format", "stream-json", "--output-format", "stream-json"])
         if resume_conversation_id:
             cmd.extend(["--conversation", resume_conversation_id])
-        if self.config.model.strip():
-            cmd.extend(["--model", self.config.model.strip()])
-        if self.config.effort.strip():
-            cmd.extend(["--effort", self.config.effort.strip()])
+        model = self.effective_model(session_key)
+        if model:
+            cmd.extend(["--model", model])
+        effort = self.effective_effort(session_key)
+        if effort:
+            cmd.extend(["--effort", effort])
         if self.config.dangerously_skip_permissions:
             cmd.append("--dangerously-skip-permissions")
         elif self.config.mode.strip():
             cmd.extend(["--mode", self.config.mode.strip()])
         return cmd
 
-    async def _spawn_process(self, resume_conversation_id: str | None = None) -> _LiveAgyProcess:
-        cmd = self._build_command(resume_conversation_id=resume_conversation_id)
+    async def run_cli_oneshot(self, args: list[str], timeout: float = 30.0) -> tuple[int, str, str]:
+        """Run a standalone non-streaming `agy` CLI command (e.g. `models`, `-p /model`, `-p /usage`)."""
+        cmd = self._base_cli_cmd() + list(args)
+        cwd = str(Path(self.config.workdir).resolve()) if self.config.workdir else None
+        env = build_agy_subprocess_env(proxy_url=self.config.proxy_url)
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            cwd=cwd,
+            env=env,
+        )
+        try:
+            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        except asyncio.TimeoutError:
+            try:
+                proc.terminate()
+                await asyncio.wait_for(proc.wait(), timeout=3.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            raise TimeoutError(f"agy {' '.join(args)} timed out after {timeout:.0f}s")
+        return (
+            int(proc.returncode or 0),
+            stdout_b.decode("utf-8", errors="replace").strip(),
+            stderr_b.decode("utf-8", errors="replace").strip(),
+        )
+
+    async def list_models(self, force_refresh: bool = False) -> list[tuple[str, str]]:
+        now = time.monotonic()
+        if not force_refresh and self._cached_models and (now - self._cached_models_ts) < 300.0:
+            return list(self._cached_models)
+        rc, out, err = await self.run_cli_oneshot(["models"], timeout=30.0)
+        models = parse_agy_models_output(out)
+        if not models and rc != 0:
+            raise RuntimeError(err or out or f"agy models exited with code {rc}")
+        if models:
+            self._cached_models = models
+            self._cached_models_ts = now
+        return list(models)
+
+    async def get_default_model(self) -> tuple[str, str]:
+        rc, out, _ = await self.run_cli_oneshot(["-p", "/model"], timeout=25.0)
+        if rc == 0 and out:
+            parsed = parse_agy_models_output(out)
+            if parsed:
+                return parsed[0]
+        return "", ""
+
+    async def set_model(self, session_key: str, model_slug: str) -> None:
+        """Update model override for session_key and recycle warm subprocess while preserving conversation_id."""
+        lock = self._lock_for(session_key)
+        async with lock:
+            slug = model_slug.strip()
+            if slug:
+                self._models[session_key] = slug
+            else:
+                self._models.pop(session_key, None)
+            self._save_sessions()
+            live = self._processes.pop(session_key, None)
+            if live is not None:
+                await live.close_gracefully(wait_timeout=3.0)
+
+    async def set_effort(self, session_key: str, effort: str) -> None:
+        """Update reasoning effort override for session_key and recycle warm subprocess while preserving conversation_id."""
+        lock = self._lock_for(session_key)
+        async with lock:
+            val = effort.strip().lower()
+            if val:
+                self._efforts[session_key] = val
+            else:
+                self._efforts.pop(session_key, None)
+            self._save_sessions()
+            live = self._processes.pop(session_key, None)
+            if live is not None:
+                await live.close_gracefully(wait_timeout=3.0)
+
+    async def _spawn_process(
+        self,
+        session_key: str | None = None,
+        resume_conversation_id: str | None = None,
+    ) -> _LiveAgyProcess:
+        cmd = self._build_command(session_key=session_key, resume_conversation_id=resume_conversation_id)
         cwd = str(Path(self.config.workdir).resolve()) if self.config.workdir else None
         env = build_agy_subprocess_env(proxy_url=self.config.proxy_url)
 
@@ -464,7 +618,7 @@ class AgyRunner:
                 if live is None or not live.alive:
                     saved_cid = self._conversations.get(session_key)
                     resumed_freshly = bool(saved_cid)
-                    live = await self._spawn_process(resume_conversation_id=saved_cid)
+                    live = await self._spawn_process(session_key=session_key, resume_conversation_id=saved_cid)
                     self._processes[session_key] = live
 
                 try:
@@ -483,7 +637,7 @@ class AgyRunner:
                         )
                         self._conversations.pop(session_key, None)
                         self._save_sessions()
-                        live = await self._spawn_process(resume_conversation_id=None)
+                        live = await self._spawn_process(session_key=session_key, resume_conversation_id=None)
                         self._processes[session_key] = live
                         result = await self._execute_turn_on_process(live, prompt, on_step=on_step)
                     else:

@@ -28,11 +28,35 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 args = sys.argv[1:]
+if "models" in args:
+    print("Fetching available models...", file=sys.stderr, flush=True)
+    print("gemini-4-neon-high\tGemini 4 Neon (High)", flush=True)
+    print("claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)", flush=True)
+    sys.exit(0)
+if "/model" in args:
+    print("gemini-4-neon-high\tGemini 4 Neon (High)", flush=True)
+    sys.exit(0)
+if "/usage" in args:
+    print("Gemini Models\tWeekly Limit Remaining\t63%\t2026-12-08T06:06:26Z", flush=True)
+    sys.exit(0)
+
 conv_id = "conv-new-001"
 if "--conversation" in args:
     idx = args.index("--conversation")
     if idx + 1 < len(args):
         conv_id = args[idx + 1]
+
+model_arg = ""
+if "--model" in args:
+    idx = args.index("--model")
+    if idx + 1 < len(args):
+        model_arg = args[idx + 1]
+
+effort_arg = ""
+if "--effort" in args:
+    idx = args.index("--effort")
+    if idx + 1 < len(args):
+        effort_arg = args[idx + 1]
 
 mcp_url = ""
 if "--mock-mcp-url" in args:
@@ -70,7 +94,7 @@ for raw in sys.stdin:
         has_shot = "结算截图路径:" in content
         reply = f"已收到后台回调并验图（has_shot={has_shot}, conv={conv_id}）"
     else:
-        reply = f"AGY回复: {content} (turn={turn}, conv={conv_id})"
+        reply = f"AGY回复: {content} (turn={turn}, conv={conv_id}, model={model_arg}, effort={effort_arg})"
 
     print(json.dumps({
         "event": "result",
@@ -437,6 +461,49 @@ class AgyQQBridgeTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(waited_rec.task_id, rec3.task_id)
                     await asyncio.sleep(0.2)
                     self.assertEqual(len(platform.sent_messages), before_msgs3)  # Zero duplicate wakeup!
+
+                    # 6. /model, /model 2, /effort, /usage commands work cleanly without breaking stream-json!
+                    m0 = len(platform.sent_messages)
+                    await platform.push_c2c_event("msg_model_list", "OPENID_USER_1", "/model", seq=10)
+                    for _ in range(40):
+                        if len(platform.sent_messages) >= m0 + 1:
+                            break
+                        await asyncio.sleep(0.05)
+                    list_txt = platform.sent_messages[m0]["payload"]["content"]
+                    self.assertIn("gemini-4-neon-high", list_txt)
+                    self.assertIn("claude-sonnet-5-5-high", list_txt)
+
+                    # Switch to model #2 + set effort=high, then send normal message and verify flags passed!
+                    await platform.push_c2c_event("msg_model_set", "OPENID_USER_1", "/model 2", seq=11)
+                    for _ in range(40):
+                        if len(platform.sent_messages) >= m0 + 2:
+                            break
+                        await asyncio.sleep(0.05)
+                    self.assertIn("claude-sonnet-5-5-high", platform.sent_messages[m0 + 1]["payload"]["content"])
+
+                    await platform.push_c2c_event("msg_effort_set", "OPENID_USER_1", "/effort high", seq=12)
+                    for _ in range(40):
+                        if len(platform.sent_messages) >= m0 + 3:
+                            break
+                        await asyncio.sleep(0.05)
+                    self.assertIn("high", platform.sent_messages[m0 + 2]["payload"]["content"])
+
+                    await platform.push_c2c_event("msg_usage_q", "OPENID_USER_1", "/usage", seq=13)
+                    for _ in range(40):
+                        if len(platform.sent_messages) >= m0 + 4:
+                            break
+                        await asyncio.sleep(0.05)
+                    self.assertIn("63%", platform.sent_messages[m0 + 3]["payload"]["content"])
+
+                    await platform.push_c2c_event("msg_after_switch", "OPENID_USER_1", "测试新模型", seq=14)
+                    for _ in range(60):
+                        if len(platform.sent_messages) >= m0 + 5:
+                            break
+                        await asyncio.sleep(0.05)
+                    switched_reply = platform.sent_messages[m0 + 4]["payload"]["content"]
+                    self.assertIn("model=claude-sonnet-5-5-high", switched_reply)
+                    self.assertIn("effort=high", switched_reply)
+                    self.assertIn("conv=conv-new-001", switched_reply)
                 finally:
                     await service.stop()
             finally:

@@ -148,25 +148,152 @@ class AgyQQBridgeService:
         await self.mcp_server.stop()
         await self.registry.shutdown_all()
 
+    async def _handle_model_command(self, openid: str, arg: str) -> str:
+        arg_clean = arg.strip()
+        if arg_clean.lower() in ("default", "reset", "auto", "默认"):
+            await self.agy.set_model(openid, "")
+            default_slug, default_disp = await self.agy.get_default_model()
+            shown = f"{default_slug} ({default_disp})" if default_slug else "AGY 默认模型"
+            return f"✅ 已恢复为默认模型：{shown}（保留当前对话上下文，下一条消息生效）。"
+
+        try:
+            models = await self.agy.list_models(force_refresh=(not arg_clean))
+        except Exception as exc:
+            return f"⚠️ 获取 AGY 可用模型列表失败：{exc}"
+
+        current_override = self.agy.effective_model(openid)
+        if not arg_clean:
+            active_slug = current_override
+            active_label = ""
+            if not active_slug:
+                try:
+                    def_slug, def_disp = await self.agy.get_default_model()
+                    active_slug = def_slug
+                    active_label = f"{def_slug} — {def_disp}（AGY 默认）" if def_slug else "AGY 默认"
+                except Exception:
+                    active_label = "AGY 默认"
+            else:
+                disp = next((d for s, d in models if s == active_slug), active_slug)
+                active_label = f"{active_slug} — {disp}"
+
+            cur_effort = self.agy.effective_effort(openid) or "默认"
+            lines = [
+                f"🤖 当前模型：{active_label}",
+                f"🧠 推理深度：{cur_effort}",
+                "",
+                "可用模型（发 /model 序号 或 /model 关键词 即可切换）：",
+            ]
+            for i, (slug, display) in enumerate(models, start=1):
+                mark = " ✅" if active_slug and slug == active_slug else ""
+                lines.append(f"{i}. {display}  [{slug}]{mark}")
+            lines.append("")
+            lines.append("用法：/model 2  |  /model claude-sonnet-5-5-high  |  /model default")
+            lines.append("推理深度：/effort low|medium|high|xhigh|max|default")
+            return "\n".join(lines)
+
+        # Match by 1-based index
+        chosen: tuple[str, str] | None = None
+        if arg_clean.isdigit():
+            idx = int(arg_clean)
+            if 1 <= idx <= len(models):
+                chosen = models[idx - 1]
+            else:
+                return f"⚠️ 模型序号超出范围（1~{len(models)}），请先发 /model 查看列表。"
+        else:
+            q = arg_clean.lower()
+            exact = [m for m in models if m[0].lower() == q or m[1].lower() == q]
+            if len(exact) == 1:
+                chosen = exact[0]
+            else:
+                partial = [m for m in models if q in m[0].lower() or q in m[1].lower()]
+                if len(partial) == 1:
+                    chosen = partial[0]
+                elif len(partial) > 1:
+                    lines = [f"🔍 匹配到多个包含 '{arg_clean}' 的模型，请用完整名称或 /model 序号 指定："]
+                    for m in partial[:10]:
+                        idx_in_all = models.index(m) + 1
+                        lines.append(f"{idx_in_all}. {m[1]}  [{m[0]}]")
+                    return "\n".join(lines)
+                else:
+                    return f"⚠️ 未找到模型 '{arg_clean}'，请发 /model 查看当前账号可用模型列表。"
+
+        assert chosen is not None
+        slug, display = chosen
+        await self.agy.set_model(openid, slug)
+        return f"✅ 已切换模型为：{display} [{slug}]\n（已保留当前对话上下文，下一条消息立即生效）"
+
+    async def _handle_effort_command(self, openid: str, arg: str) -> str:
+        allowed = ("low", "medium", "high", "xhigh", "max")
+        val = arg.strip().lower()
+        if not val:
+            cur = self.agy.effective_effort(openid) or "默认"
+            return f"🧠 当前推理深度：{cur}\n可设置：/effort low | medium | high | xhigh | max | default"
+        if val in ("default", "reset", "auto", "默认"):
+            await self.agy.set_effort(openid, "")
+            return "✅ 已恢复默认推理深度（下一条消息生效）。"
+        if val not in allowed:
+            return f"⚠️ 无效的推理深度 '{val}'，可选值：{', '.join(allowed)} 或 default。"
+        await self.agy.set_effort(openid, val)
+        return f"✅ 已将推理深度设为：{val}（保留当前对话上下文，下一条消息生效）。"
+
+    async def _handle_usage_command(self, cli_cmd: str = "/usage") -> str:
+        try:
+            rc, out, err = await self.agy.run_cli_oneshot(["-p", cli_cmd], timeout=25.0)
+        except Exception as exc:
+            return f"⚠️ 查询 {cli_cmd} 失败：{exc}"
+        if rc != 0 and not out:
+            return f"⚠️ {cli_cmd} 返回错误：{err or f'exit={rc}'}"
+        if cli_cmd == "/usage" and out:
+            lines = ["📊 AGY 当前模型配额："]
+            for raw in out.splitlines():
+                parts = [p.strip() for p in raw.split("\t") if p.strip()]
+                if len(parts) >= 3:
+                    group, metric, pct = parts[0], parts[1], parts[2]
+                    reset = parts[3] if len(parts) >= 4 and not parts[3].startswith("1970-") else ""
+                    suffix = f"（重置: {reset}）" if reset else ""
+                    lines.append(f"• {group} | {metric}: {pct}{suffix}")
+                elif raw.strip():
+                    lines.append(f"• {raw.strip()}")
+            return "\n".join(lines)
+        return out or err or f"{cli_cmd} 无返回内容。"
+
     async def _handle_quick_command(self, msg: OfficialQQMessage) -> str | None:
-        cmd = msg.text.strip().lower()
-        if cmd in ("/help", "help", "帮助"):
+        raw = msg.text.strip()
+        if not raw:
+            return None
+        parts = raw.split(None, 1)
+        head = parts[0].lower()
+        rest = parts[1].strip() if len(parts) > 1 else ""
+
+        if head in ("/help", "help", "帮助"):
             return (
                 "🎮 AutoArkKnights × Antigravity (AGY) 助手\n"
                 "直接发自然语言即可驱动 AGY 控制模拟器、搜 PRTS 作业并自动抄作业！\n\n"
                 "快捷指令（秒回不耗模型）：\n"
+                "• /model [序号|模型名|default] — 查看或切换 AGY 模型\n"
+                "• /effort [low|medium|high|xhigh|max|default] — 调整推理深度\n"
+                "• /usage — 查看当前 AGY 模型配额\n"
                 "• /status — 查看后台挂机任务与 AGY 会话状态\n"
                 "• /stop — 立即中止当前后台 MAA 任务及正在运行的 AGY 轮次\n"
                 "• /new — 开启全新 AGY 对话（清除上下文）\n"
                 "• /help — 显示本帮助"
             )
-        if cmd in ("/status", "状态"):
+        if head in ("/model", "/models"):
+            return await self._handle_model_command(msg.user_openid, rest)
+        if head == "/effort":
+            return await self._handle_effort_command(msg.user_openid, rest)
+        if head in ("/usage", "/credits"):
+            return await self._handle_usage_command(head)
+        if head in ("/status", "状态"):
             active = self.task_manager.active_task()
             recent = self.task_manager.list_recent(limit=2)
             conv_id = self.agy.get_conversation_id(msg.user_openid) or "（尚未创建）"
             warm = "活跃" if self.agy.is_process_warm(msg.user_openid) else "休眠（按需唤起）"
+            cur_model = self.agy.effective_model(msg.user_openid) or "AGY 默认"
+            cur_effort = self.agy.effective_effort(msg.user_openid) or "默认"
             lines = [
                 f"🧠 AGY 会话: {warm} | ID={conv_id[:12]}",
+                f"🤖 当前模型: {cur_model} | 推理深度: {cur_effort}",
                 f"🔄 自动回调计数: {self._auto_callback_counts.get(msg.user_openid, 0)}/{self.config.agy_bridge.max_auto_callbacks}",
             ]
             if active:
@@ -177,19 +304,19 @@ class AgyQQBridgeService:
                 last = recent[0]
                 lines.append(f"🕘 最近任务: [{last['task_id']}] {last['name']} -> {last['status']}")
             return "\n".join(lines)
-        if cmd in ("/stop", "停止"):
+        if head in ("/stop", "停止"):
             aborted_agy = await self.agy.abort(msg.user_openid)
             stopped_task, task_msg = await self.task_manager.cancel_task()
             self._auto_callback_counts[msg.user_openid] = 0
-            parts = []
+            parts_msg = []
             if stopped_task:
-                parts.append(task_msg)
+                parts_msg.append(task_msg)
             if aborted_agy:
-                parts.append("已中止当前运行中的 AGY 推理进程。")
-            if not parts:
-                parts.append("当前没有正在运行的后台任务或 AGY 进程。")
-            return "⏹️ " + " ".join(parts)
-        if cmd in ("/new", "/reset", "新对话"):
+                parts_msg.append("已中止当前运行中的 AGY 推理进程。")
+            if not parts_msg:
+                parts_msg.append("当前没有正在运行的后台任务或 AGY 进程。")
+            return "⏹️ " + " ".join(parts_msg)
+        if head in ("/new", "/reset", "新对话"):
             await self.agy.reset(msg.user_openid)
             self._auto_callback_counts[msg.user_openid] = 0
             return "✨ 已重置你的 AGY 对话上下文，下一条消息将开启全新会话。"
