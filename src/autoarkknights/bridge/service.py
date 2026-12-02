@@ -2,16 +2,31 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Awaitable, Callable
 
+from autoarkknights import __version__
 from autoarkknights.bot.qq_official import OfficialQQMessage, QQOfficialBotClient
 from autoarkknights.bridge.agy_runner import AgyRunner
+from autoarkknights.bridge.lifecycle import (
+    GitUpdateResult,
+    RestartNotice,
+    cleanup_stale_managed_pids,
+    find_git_repo_root,
+    get_git_head_info,
+    pop_restart_notice,
+    run_git_pull_ff_only,
+    save_restart_notice,
+    sync_dependencies_if_needed,
+)
+from autoarkknights.bridge.plugin_installer import install_agy_plugin
 from autoarkknights.config import AppConfig
 from autoarkknights.core.registry import ToolRegistry, ToolSpec
 from autoarkknights.core.task_manager import TaskManager, TaskRecord, TaskStatus
 from autoarkknights.core.types import ImageAttachment, SessionContext, ToolResult
 from autoarkknights.games.arknights.plugin import ArknightsPlugin
+from autoarkknights.games.emulator.mumu import is_windows_process_running
 from autoarkknights.mcp.server import MCPProtocolHandler, StreamableHTTPMCPServer
 
 logger = logging.getLogger(__name__)
@@ -26,9 +41,27 @@ class AgyQQBridgeService:
         self,
         config: AppConfig,
         agy_command_override: list[str] | None = None,
+        config_path: Path | str = "config.yaml",
+        repo_dir: Path | str | None = None,
+        on_restart_requested: Callable[[], None] | None = None,
+        git_pull_override: Callable[[Path], Awaitable[GitUpdateResult]] | None = None,
+        plugin_sync_override: Callable[[], dict[str, Any]] | None = None,
+        deps_sync_override: Callable[[Path], Awaitable[tuple[bool, str]]] | None = None,
     ) -> None:
         self.config = config
         self.config.ensure_directories()
+        self._config_path = Path(config_path)
+        self._repo_dir = Path(repo_dir).resolve() if repo_dir is not None else find_git_repo_root(config.agy_bridge.workdir or Path.cwd())
+        self._on_restart_requested = on_restart_requested
+        self._git_pull_override = git_pull_override
+        self._plugin_sync_override = plugin_sync_override
+        self._deps_sync_override = deps_sync_override
+
+        self._shutdown_event = asyncio.Event()
+        self.restart_requested: bool = False
+        self._restart_lock = asyncio.Lock()
+        self._restart_in_progress: bool = False
+        self._pending_restart_trigger: bool = False
 
         self.registry = ToolRegistry()
         self.task_manager = TaskManager()
@@ -130,16 +163,40 @@ class AgyQQBridgeService:
             self._turn_user_images.extend(images)
 
     async def start(self) -> None:
+        # 1. Clean up any orphaned agy/MCP subprocesses from a previous run before touching plugin files or MCP port
+        data_dir = Path(self.config.runtime.data_dir)
+        cleaned = cleanup_stale_managed_pids(data_dir)
+        if cleaned:
+            logger.info("Cleaned stale managed child PIDs on startup: %s", cleaned)
+
+        notice = pop_restart_notice(data_dir)
+        if notice and notice.trigger == "update":
+            try:
+                if self._plugin_sync_override is not None:
+                    self._plugin_sync_override()
+                elif not self.config.arknights.mock_mode:
+                    install_agy_plugin(config=self.config, config_path=self._config_path, mode="http")
+            except Exception as exc:
+                logger.warning("Post-update plugin sync skipped: %s", exc)
+
         await self.registry.startup_all()
         await self.mcp_server.start()
         self.qq.start_background()
+        prewarm_tasks: list[asyncio.Task[None]] = []
         if self.config.agy_bridge.prewarm_on_startup:
             targets: list[str] = []
             for oid in list(self.config.qq_official.allowed_openids) + self.agy.known_session_keys():
                 if oid and oid not in targets:
                     targets.append(oid)
             for oid in targets[:3]:
-                asyncio.create_task(self.agy._safe_prewarm(oid), name=f"agy:startup_prewarm:{oid[:8]}")
+                prewarm_tasks.append(
+                    asyncio.create_task(self.agy._safe_prewarm(oid), name=f"agy:startup_prewarm:{oid[:8]}")
+                )
+        if notice is not None and notice.openid:
+            asyncio.create_task(
+                self._deliver_restart_notice(notice, prewarm_tasks),
+                name="agy-qq:restart_notice",
+            )
         logger.info(
             "AgyQQBridgeService started (MCP=http://%s:%d%s, reverse_wakeup=%s, prewarm=%s, idle_timeout=%ds).",
             self.config.agy_bridge.mcp_host,
@@ -150,8 +207,207 @@ class AgyQQBridgeService:
             self.config.agy_bridge.idle_timeout_seconds,
         )
 
+    async def _deliver_restart_notice(
+        self,
+        notice: RestartNotice,
+        prewarm_tasks: list[asyncio.Task[None]],
+    ) -> None:
+        try:
+            if prewarm_tasks:
+                await asyncio.wait(prewarm_tasks, timeout=6.0)
+            else:
+                await asyncio.sleep(0.1)
+            short_commit, oneline = get_git_head_info(self._repo_dir)
+            elapsed = max(0.0, time.time() - notice.requested_at) if notice.requested_at else 0.0
+            trigger_lbl = "/update 热更新" if notice.trigger == "update" else "/restart 重启"
+            lines = [
+                f"✅ AutoArkKnights 服务已重启就绪（{trigger_lbl}，耗时 {elapsed:.1f}s）！",
+                f"• 当前版本：v{__version__} | Git：{oneline or short_commit}",
+            ]
+            if notice.prev_commit and short_commit and short_commit != "unknown" and notice.prev_commit != short_commit:
+                lines.append(f"• 提交变更：{notice.prev_commit} → {short_commit}")
+            if notice.plugin_synced:
+                lines.append("• AGY 插件与规则已同步生效")
+            if notice.deps_note:
+                lines.append(f"• 依赖提示：{notice.deps_note}")
+            await self.qq.send_c2c_text(notice.openid, "\n".join(lines))
+        except Exception as exc:
+            logger.warning("Failed to deliver post-restart notice to %s: %s", notice.openid, exc)
+
+    def request_restart(self) -> None:
+        """Signal the service event loop to shut down cleanly with restart intent."""
+        self.restart_requested = True
+        self._shutdown_event.set()
+        if self._on_restart_requested is not None:
+            try:
+                self._on_restart_requested()
+            except Exception as exc:
+                logger.warning("on_restart_requested callback error: %s", exc)
+
+    async def wait_until_stopped(self) -> None:
+        await self._shutdown_event.wait()
+
+    async def _finalize_restart(self, delay: float = 0.15) -> None:
+        await asyncio.sleep(delay)
+        self.request_restart()
+
+    def _is_admin_openid(self, openid: str) -> bool:
+        allowed = [o.strip() for o in self.config.qq_official.allowed_openids if o and o.strip()]
+        return bool(allowed) and openid in allowed
+
+    def _admin_denied_message(self, openid: str, cmd_name: str) -> str:
+        allowed = [o.strip() for o in self.config.qq_official.allowed_openids if o and o.strip()]
+        if not allowed:
+            return (
+                f"⛔ 出于安全保护，{cmd_name} 仅限白名单管理员使用。\n"
+                f"当前 config.yaml 中 qq_official.allowed_openids 为空，请先把你的 openid 加入白名单后再执行：\n{openid}"
+            )
+        return f"⛔ 权限不足：仅白名单管理员可执行 {cmd_name}。"
+
+    def _check_restart_blockers(self) -> str | None:
+        active = self.task_manager.active_task()
+        if active is not None:
+            return f"后台任务正在运行：[{active.task_id}] {active.name} ({active.status.value})"
+        if not self.config.arknights.mock_mode and is_windows_process_running("MAA.exe"):
+            return "桌面版 MAA.exe 正在运行中"
+        return None
+
+    async def _handle_restart_command(self, msg: OfficialQQMessage, arg: str) -> str:
+        if not self._is_admin_openid(msg.user_openid):
+            return self._admin_denied_message(msg.user_openid, "/restart")
+
+        tokens = {t.lower() for t in arg.split() if t.strip()}
+        force = bool(tokens & {"force", "-f", "--force", "强制"})
+
+        async with self._restart_lock:
+            if self._restart_in_progress:
+                return "⏳ 服务正在重启中，请勿重复触发，就绪后会自动通知你。"
+
+            if not force:
+                blocker = self._check_restart_blockers()
+                if blocker:
+                    return (
+                        f"⚠️ 当前有任务未完成（{blocker}），已取消本次重启以防中断。\n"
+                        "如需强制重启请发送：/restart force"
+                    )
+
+            prev_commit, _ = get_git_head_info(self._repo_dir)
+            save_restart_notice(
+                self.config.runtime.data_dir,
+                RestartNotice(
+                    trigger="restart",
+                    openid=msg.user_openid,
+                    group_openid=msg.group_openid,
+                    prev_commit=prev_commit,
+                    force=force,
+                    requested_at=time.time(),
+                ),
+            )
+            self._restart_in_progress = True
+            self._pending_restart_trigger = True
+            return "🔄 正在重启 AutoArkKnights 服务，重启就绪后会自动通知你，请稍候…"
+
+    async def _handle_update_command(self, msg: OfficialQQMessage, arg: str) -> str:
+        if not self._is_admin_openid(msg.user_openid):
+            return self._admin_denied_message(msg.user_openid, "/update")
+
+        tokens = {t.lower() for t in arg.split() if t.strip()}
+        force = bool(tokens & {"force", "-f", "--force", "强制"})
+
+        async with self._restart_lock:
+            if self._restart_in_progress:
+                return "⏳ 服务正在更新/重启中，请勿重复触发，就绪后会自动通知你。"
+
+            if not force:
+                blocker = self._check_restart_blockers()
+                if blocker:
+                    return (
+                        f"⚠️ 当前有任务未完成（{blocker}），已暂停热更新以防中断。\n"
+                        "如需强制更新并重启请发送：/update force"
+                    )
+
+            repo_root = self._repo_dir or find_git_repo_root(self.config.agy_bridge.workdir or Path.cwd())
+            if repo_root is None:
+                return "❌ 未定位到 Git 仓库根目录，无法执行 /update。"
+
+            self._restart_in_progress = True
+            try:
+                if self._git_pull_override is not None:
+                    res = await self._git_pull_override(repo_root)
+                else:
+                    res = await run_git_pull_ff_only(
+                        repo_root,
+                        proxy_url=self.config.agy_bridge.proxy_url,
+                        timeout=60.0,
+                    )
+            except Exception as exc:
+                self._restart_in_progress = False
+                return f"❌ 执行 git pull 时出错：{type(exc).__name__}: {exc}"
+
+            if not res.ok:
+                self._restart_in_progress = False
+                return f"❌ 拉取更新失败，已中止更新（未覆盖本地文件）：\n{res.error_output[:1200]}"
+
+            if not res.updated:
+                self._restart_in_progress = False
+                shown = res.new_oneline or res.new_commit or "unknown"
+                return f"✅ 当前已是最新版本 {shown}，无需重启。"
+
+            plugin_synced = False
+            plugin_note = ""
+            try:
+                if self._plugin_sync_override is not None:
+                    self._plugin_sync_override()
+                else:
+                    install_agy_plugin(config=self.config, config_path=self._config_path, mode="http")
+                plugin_synced = True
+                plugin_note = "✅ AGY 插件与规则已同步"
+            except Exception as exc:
+                plugin_note = f"⚠️ 插件同步出现警告（重启启动时将自动重试）：{exc}"
+
+            deps_note = ""
+            if res.deps_changed:
+                try:
+                    if self._deps_sync_override is not None:
+                        _, deps_note = await self._deps_sync_override(repo_root)
+                    else:
+                        _, deps_note = await sync_dependencies_if_needed(
+                            repo_root,
+                            proxy_url=self.config.agy_bridge.proxy_url,
+                        )
+                except Exception as exc:
+                    deps_note = f"依赖清单有变更，自动同步失败：{exc}"
+
+            save_restart_notice(
+                self.config.runtime.data_dir,
+                RestartNotice(
+                    trigger="update",
+                    openid=msg.user_openid,
+                    group_openid=msg.group_openid,
+                    prev_commit=res.old_commit,
+                    target_commit=res.new_commit,
+                    commits_summary=res.commits_summary,
+                    plugin_synced=plugin_synced,
+                    deps_note=deps_note,
+                    force=force,
+                    requested_at=time.time(),
+                ),
+            )
+            self._pending_restart_trigger = True
+
+            reply_lines = [f"⬆️ 已拉取最新代码（{res.old_commit} → {res.new_commit}）："]
+            if res.commits_summary:
+                reply_lines.append(res.commits_summary[:600])
+            if plugin_note:
+                reply_lines.append(plugin_note)
+            if deps_note:
+                reply_lines.append(f"📦 {deps_note}")
+            reply_lines.append("🔄 正在重启服务以生效，就绪后会自动通知你，请稍候…")
+            return "\n".join(reply_lines)
+
     async def stop(self) -> None:
         logger.info("Shutting down AgyQQBridgeService...")
+        self._shutdown_event.set()
         await self.qq.close()
         await self.agy.shutdown()
         await self.task_manager.shutdown()
@@ -297,10 +553,16 @@ class AgyQQBridgeService:
                 "• /usage — 查看当前 AGY 模型配额\n"
                 "• /status — 查看后台挂机任务与 AGY 会话状态\n"
                 "• /stop — 立即中止当前后台 MAA 任务及正在运行的 AGY 轮次\n"
+                "• /restart [force] — 优雅重启本服务（仅白名单管理员）\n"
+                "• /update [force] — 一键 git pull + 同步插件 + 自动重启（仅白名单管理员）\n"
                 "• /compact — 压缩当前 AGY 上下文以恢复秒回速度\n"
                 "• /new — 开启全新 AGY 对话（清除上下文）\n"
                 "• /help — 显示本帮助"
             )
+        if head in ("/restart", "重启"):
+            return await self._handle_restart_command(msg, rest)
+        if head in ("/update", "更新服务"):
+            return await self._handle_update_command(msg, rest)
         if head in ("/model", "/models"):
             return await self._handle_model_command(msg.user_openid, rest)
         if head == "/effort":
@@ -394,6 +656,9 @@ class AgyQQBridgeService:
         quick = await self._handle_quick_command(msg)
         if quick is not None:
             await self.qq.send_c2c_text(msg.user_openid, quick, reply_msg_id=msg.msg_id)
+            if self._pending_restart_trigger:
+                self._pending_restart_trigger = False
+                asyncio.create_task(self._finalize_restart(), name="agy-qq:trigger_restart")
             return
 
         # Every fresh user message resets the auto-callback circuit breaker
@@ -479,6 +744,9 @@ class AgyQQBridgeService:
             ]
             if "maa_ok" in record.metadata:
                 callback_lines.append(f"- MaaCore 判定成功: {bool(record.metadata['maa_ok'])}")
+            gui_log_summary = str(record.metadata.get("gui_log_summary") or "").strip()
+            if gui_log_summary:
+                callback_lines.append(f"- MAA gui.log 摘要: {gui_log_summary}")
             if record.error:
                 callback_lines.append(f"- 异常信息: {record.error}")
             ocr_texts = record.metadata.get("settlement_ocr_texts")

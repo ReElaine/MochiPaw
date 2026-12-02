@@ -167,7 +167,7 @@ runtime:
                 self.assertFalse(tap_meta["after_screen"]["image_included"])
                 self.assertTrue(tap_meta["after_screen"]["ocr"]["ok"])
 
-                # 6. tools/call arknights_run_daily + task_wait returns completed status, path & OCR without image by default
+                # 6. tools/call arknights_run_daily (native MAA.exe runner in mock mode) + task_wait
                 daily_resp = await rpc(
                     {
                         "jsonrpc": "2.0",
@@ -175,12 +175,13 @@ runtime:
                         "method": "tools/call",
                         "params": {
                             "name": "arknights_run_daily",
-                            "arguments": {"tasks": ["StartUp", "Award"]},
+                            "arguments": {},
                         },
                     }
                 )
                 daily_data = json.loads(daily_resp["result"]["content"][0]["text"])
                 self.assertTrue(daily_data["started"])
+                self.assertEqual(daily_data["runner"], "maa_exe")
                 task_id = daily_data["task_id"]
 
                 wait_resp = await rpc(

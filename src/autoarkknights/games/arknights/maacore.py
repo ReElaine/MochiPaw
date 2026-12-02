@@ -73,6 +73,24 @@ class MaaRunSummary:
 EventCallback = Callable[[MaaEvent], Awaitable[None]]
 
 
+def _load_maa_resources_native(dll: Any, maa_dir: Path) -> list[Path]:
+    """Load base MAA resource and (when present) hot-updated cache/resource matching official MAA GUI."""
+    loaded: list[Path] = []
+    maa_dir_bytes = str(maa_dir).encode("utf-8")
+    if not dll.AsstLoadResource(maa_dir_bytes):
+        raise RuntimeError(f"AsstLoadResource failed for directory: {maa_dir}")
+    loaded.append(maa_dir)
+
+    cache_dir = maa_dir / "cache"
+    if (cache_dir / "resource").is_dir():
+        if dll.AsstLoadResource(str(cache_dir).encode("utf-8")):
+            logger.info("Loaded MAA hot-update cache resource from %s", cache_dir)
+            loaded.append(cache_dir)
+        else:
+            logger.warning("AsstLoadResource returned false for cache directory: %s", cache_dir)
+    return loaded
+
+
 class MaaCoreEngine:
     """Thread-safe Python wrapper over MaaCore.dll with async streaming events and mock support."""
 
@@ -168,8 +186,7 @@ class MaaCoreEngine:
         maa_dir_bytes = str(self.maa_dir).encode("utf-8")
 
         dll.AsstSetUserDir(maa_dir_bytes)
-        if not dll.AsstLoadResource(maa_dir_bytes):
-            raise RuntimeError(f"AsstLoadResource failed for directory: {self.maa_dir}")
+        _load_maa_resources_native(dll, self.maa_dir)
 
         handle = dll.AsstCreateEx(self._callback_ref, None)
         if not handle:

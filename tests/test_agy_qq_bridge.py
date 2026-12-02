@@ -1233,6 +1233,269 @@ for raw in sys.stdin:
             finally:
                 await platform.stop()
 
+    async def test_restart_and_update_commands_permissions_busy_guard_and_ready_notice(self) -> None:
+        from autoarkknights.bot.qq_official import OfficialQQMessage
+        from autoarkknights.bridge.lifecycle import GitUpdateResult
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mock_script = root / "mock_agy.py"
+            mock_script.write_text(MOCK_AGY_SCRIPT, encoding="utf-8")
+
+            platform = _MockQQPlatform()
+            await platform.start()
+            try:
+                # 1. Empty whitelist must reject /restart with openid hint
+                cfg_open = AppConfig(
+                    arknights=ArknightsConfig(enabled=True, mock_mode=True, copilot_cache_dir=str(root / "copilots")),
+                    runtime=RuntimeConfig(data_dir=str(root / "data_open"), screenshot_dir=str(root / "shots")),
+                    qq_official=QQOfficialConfig(
+                        app_id="1020001",
+                        client_secret="secret_abc",
+                        allowed_openids=[],
+                        inbound_media_dir=str(root / "inbound"),
+                        api_base_url=f"http://127.0.0.1:{platform.http_port}",
+                        token_url=f"http://127.0.0.1:{platform.http_port}/app/getAppAccessToken",
+                        streaming_enabled=False,
+                    ),
+                    agy_bridge=AgyBridgeConfig(
+                        protocol="stream-json",
+                        workdir=str(root),
+                        prewarm_on_startup=False,
+                        mcp_port=0,
+                        sessions_file=str(root / "data_open" / "agy_sessions.json"),
+                    ),
+                )
+                svc_open = AgyQQBridgeService(cfg_open, agy_command_override=[sys.executable, str(mock_script)], repo_dir=root)
+                await svc_open.start()
+                try:
+                    await asyncio.wait_for(platform.ws_ready.wait(), timeout=5.0)
+                    await platform.push_c2c_event("m_deny_1", "OPENID_ADMIN", "/restart", seq=1)
+                    for _ in range(40):
+                        if len(platform.sent_messages) >= 1:
+                            break
+                        await asyncio.sleep(0.05)
+                    self.assertIn("白名单", platform.sent_messages[0]["payload"]["content"])
+                    self.assertIn("OPENID_ADMIN", platform.sent_messages[0]["payload"]["content"])
+                    self.assertFalse(svc_open.restart_requested)
+                finally:
+                    await svc_open.stop()
+
+                # 2. Admin whitelisted: test busy guard, up-to-date /update, real /update -> restart -> ready notice!
+                platform.sent_messages.clear()
+                platform.ws_ready.clear()
+
+                pull_state = {"mode": "uptodate"}
+                plugin_synced_count = {"n": 0}
+                deps_called = {"n": 0}
+
+                async def _fake_pull(_repo: Path) -> GitUpdateResult:
+                    if pull_state["mode"] == "uptodate":
+                        return GitUpdateResult(ok=True, updated=False, old_commit="aaaa111", new_commit="aaaa111", new_oneline="aaaa111 same")
+                    return GitUpdateResult(
+                        ok=True,
+                        updated=True,
+                        old_commit="aaaa111",
+                        new_commit="bbbb222",
+                        new_oneline="bbbb222 add cool feature",
+                        changed_files=["pyproject.toml", "src/autoarkknights/main.py"],
+                        commits_summary="bbbb222 add cool feature",
+                        deps_changed=True,
+                    )
+
+                def _fake_plugin_sync() -> dict[str, Any]:
+                    plugin_synced_count["n"] += 1
+                    return {"plugin_dir": str(root)}
+
+                async def _fake_deps(_repo: Path) -> tuple[bool, str]:
+                    deps_called["n"] += 1
+                    return True, "依赖清单已同步"
+
+                data_dir = root / "data_admin"
+                cfg = AppConfig(
+                    arknights=ArknightsConfig(enabled=True, mock_mode=True, copilot_cache_dir=str(root / "copilots")),
+                    runtime=RuntimeConfig(data_dir=str(data_dir), screenshot_dir=str(root / "shots")),
+                    qq_official=QQOfficialConfig(
+                        app_id="1020001",
+                        client_secret="secret_abc",
+                        allowed_openids=["OPENID_ADMIN"],
+                        inbound_media_dir=str(root / "inbound"),
+                        api_base_url=f"http://127.0.0.1:{platform.http_port}",
+                        token_url=f"http://127.0.0.1:{platform.http_port}/app/getAppAccessToken",
+                        streaming_enabled=False,
+                    ),
+                    agy_bridge=AgyBridgeConfig(
+                        protocol="stream-json",
+                        workdir=str(root),
+                        prewarm_on_startup=False,
+                        mcp_port=0,
+                        sessions_file=str(data_dir / "agy_sessions.json"),
+                    ),
+                )
+                svc = AgyQQBridgeService(
+                    cfg,
+                    agy_command_override=[sys.executable, str(mock_script)],
+                    repo_dir=root,
+                    git_pull_override=_fake_pull,
+                    plugin_sync_override=_fake_plugin_sync,
+                    deps_sync_override=_fake_deps,
+                )
+                await svc.start()
+                try:
+                    await asyncio.wait_for(platform.ws_ready.wait(), timeout=5.0)
+
+                    # Busy task blocks /restart (without force)
+                    gate = asyncio.Event()
+
+                    async def _busy_job(_rec: TaskRecord, ev: asyncio.Event) -> str:
+                        t1 = asyncio.create_task(gate.wait())
+                        t2 = asyncio.create_task(ev.wait())
+                        _, pending = await asyncio.wait({t1, t2}, return_when=asyncio.FIRST_COMPLETED)
+                        for p in pending:
+                            p.cancel()
+                            try:
+                                await p
+                            except asyncio.CancelledError:
+                                pass
+                        return "done"
+
+                    svc.task_manager.start_background_task("测试挂机中", _busy_job, SessionContext(session_id="s"))
+                    await platform.push_c2c_event("m_busy_1", "OPENID_ADMIN", "/restart", seq=2)
+                    for _ in range(40):
+                        if len(platform.sent_messages) >= 1:
+                            break
+                        await asyncio.sleep(0.05)
+                    self.assertIn("/restart force", platform.sent_messages[0]["payload"]["content"])
+                    self.assertFalse(svc.restart_requested)
+
+                    # Cancel busy task cleanly (cancelled tasks skip reverse-wakeup)
+                    await svc.task_manager.cancel_task()
+                    before_upd_idx = len(platform.sent_messages)
+
+                    # /update when already up-to-date
+                    await platform.push_c2c_event("m_upd_same", "OPENID_ADMIN", "/update", seq=3)
+                    for _ in range(40):
+                        if len(platform.sent_messages) >= before_upd_idx + 1:
+                            break
+                        await asyncio.sleep(0.05)
+                    same_txt = (
+                        platform.sent_messages[before_upd_idx]["payload"].get("content")
+                        or (platform.sent_messages[before_upd_idx]["payload"].get("markdown") or {}).get("content", "")
+                    )
+                    self.assertIn("当前已是最新版本", same_txt)
+                    self.assertFalse(svc.restart_requested)
+
+                    # /update with new commit -> syncs plugin & deps, saves restart notice, triggers restart!
+                    before_new_idx = len(platform.sent_messages)
+                    pull_state["mode"] = "new"
+                    await platform.push_c2c_event("m_upd_new", "OPENID_ADMIN", "/update", seq=4)
+                    await asyncio.wait_for(svc.wait_until_stopped(), timeout=5.0)
+                    self.assertTrue(svc.restart_requested)
+                    self.assertEqual(plugin_synced_count["n"], 1)
+                    self.assertEqual(deps_called["n"], 1)
+                    new_txts = [
+                        (m["payload"].get("content") or (m["payload"].get("markdown") or {}).get("content", ""))
+                        for m in platform.sent_messages[before_new_idx:]
+                    ]
+                    self.assertTrue(any("aaaa111 → bbbb222" in t for t in new_txts), f"Unexpected messages: {new_txts}")
+
+                    # Debounce rejects duplicate /restart once restart is already in progress
+                    dup_reply = await svc._handle_quick_command(
+                        OfficialQQMessage(msg_id="m_dup", user_openid="OPENID_ADMIN", text="/restart")
+                    )
+                    self.assertIn("正在重启", dup_reply or "")
+                finally:
+                    await svc.stop()
+
+                # 3. Simulate respawned fresh service instance -> reads restart_notice.json & actively notifies QQ!
+                platform.sent_messages.clear()
+                platform.ws_ready.clear()
+                svc2 = AgyQQBridgeService(
+                    cfg,
+                    agy_command_override=[sys.executable, str(mock_script)],
+                    repo_dir=Path(__file__).resolve().parents[1],
+                    plugin_sync_override=_fake_plugin_sync,
+                )
+                await svc2.start()
+                try:
+                    for _ in range(60):
+                        if len(platform.sent_messages) >= 1:
+                            break
+                        await asyncio.sleep(0.05)
+                    self.assertEqual(len(platform.sent_messages), 1)
+                    ready_txt = platform.sent_messages[0]["payload"]["content"]
+                    self.assertIn("已重启就绪", ready_txt)
+                    self.assertIn("/update", ready_txt)
+                    self.assertIn("依赖清单已同步", ready_txt)
+                    # Notice file must be consumed (deleted) so it won't fire again
+                    self.assertFalse((data_dir / "restart_notice.json").exists())
+                finally:
+                    await svc2.stop()
+            finally:
+                await platform.stop()
+
+    async def test_git_pull_ff_only_aborts_on_dirty_repo_and_pulls_clean_ff(self) -> None:
+        import subprocess
+        from autoarkknights.bridge.lifecycle import run_git_pull_ff_only
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bare = root / "remote.git"
+            work_a = root / "work_a"
+            work_b = root / "work_b"
+
+            def _git(cwd: Path, *args: str) -> None:
+                subprocess.run(
+                    ["git", *args],
+                    cwd=str(cwd),
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    stdin=subprocess.DEVNULL,
+                )
+
+            bare.mkdir()
+            _git(bare, "init", "--bare")
+            _git(root, "clone", str(bare), str(work_a))
+            _git(work_a, "config", "user.email", "test@example.com")
+            _git(work_a, "config", "user.name", "Tester")
+            (work_a / "hello.txt").write_text("v1\n", encoding="utf-8")
+            (work_a / "pyproject.toml").write_text('version = "0.1.0"\n', encoding="utf-8")
+            _git(work_a, "add", ".")
+            _git(work_a, "commit", "-m", "init v1")
+            _git(work_a, "push", "-u", "origin", "HEAD")
+
+            _git(root, "clone", str(bare), str(work_b))
+            _git(work_b, "config", "user.email", "test@example.com")
+            _git(work_b, "config", "user.name", "Tester")
+
+            # 1. Clean & already up-to-date
+            r_same = await run_git_pull_ff_only(work_b, proxy_url="none")
+            self.assertTrue(r_same.ok)
+            self.assertFalse(r_same.updated)
+
+            # 2. Push new commit from work_a modifying pyproject.toml
+            (work_a / "pyproject.toml").write_text('version = "0.2.0"\n', encoding="utf-8")
+            _git(work_a, "add", "pyproject.toml")
+            _git(work_a, "commit", "-m", "bump version to 0.2.0")
+            _git(work_a, "push")
+
+            # 3. Dirty tracked file in work_b -> must abort cleanly without overwriting!
+            (work_b / "hello.txt").write_text("local dirty edit\n", encoding="utf-8")
+            r_dirty = await run_git_pull_ff_only(work_b, proxy_url="none")
+            self.assertFalse(r_dirty.ok)
+            self.assertIn("未提交改动", r_dirty.error_output)
+            self.assertEqual((work_b / "hello.txt").read_text(encoding="utf-8"), "local dirty edit\n")
+
+            # 4. Revert local dirty file -> clean fast-forward succeeds and flags deps_changed!
+            _git(work_b, "checkout", "--", "hello.txt")
+            r_ff = await run_git_pull_ff_only(work_b, proxy_url="none")
+            self.assertTrue(r_ff.ok)
+            self.assertTrue(r_ff.updated)
+            self.assertTrue(r_ff.deps_changed)
+            self.assertIn("bump version to 0.2.0", r_ff.commits_summary)
+            self.assertIn('version = "0.2.0"', (work_b / "pyproject.toml").read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

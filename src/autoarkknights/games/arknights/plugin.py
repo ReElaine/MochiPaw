@@ -2,6 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
+import subprocess
+import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -34,7 +38,8 @@ ARKNIGHTS_SYSTEM_PROMPT = """【明日方舟（MAA + ADB + PRTS）操作指南�
    - 执行 `arknights_run_copilot` 前，通过 OCR 确认已位于目标关卡准备界面（能看到「开始行动」与目标关卡代号）即可直接启动抄作业。
    - QQ 模式下启动 `arknights_run_copilot` 或 `arknights_run_daily` 后立刻回复用户，等待系统后台完成回调唤醒，不要调用 `task_wait` 阻塞；仅在无回调的交互式终端中才使用 `task_wait`。
 4. 日常挂机与配置排查：
-   - 查报错用 `arknights_read_logs(only_errors=True)`；改 `gui.new.json` 用 `arknights_update_tasks`（自动备份与原子回读校验）；跑日常用 `arknights_run_daily`。
+   - 查报错用 `arknights_read_logs(only_errors=True)`；看/改 MAA 配置开关用 `arknights_get_config` / `arknights_update_tasks`（直接改 `gui.new.json`，自动备份与原子回读校验，下次 `MAA.exe` 启动即生效）；
+   - 跑日常直接调 `arknights_run_daily`，它会原生拉起本机 `MAA.exe` 执行你在 MAA 中配好的周计划、备选关卡筛选、干员培养及完成后自动退模拟器/退自身，退出后自动解析 `gui.log` 新增日志并回调汇报。
 5. 发图给用户：工具返回 JSON 中的 `saved_path` / `screenshot_path` 为干净无网格原图路径，可用 `qq_send_image` 或 `screen_capture(send_to_qq=True)` 直接发给 QQ 用户（`send_to_qq=True` 默认不会把图塞进 AI 上下文）。"""
 
 
@@ -52,9 +57,11 @@ class ArknightsPlugin(GamePlugin):
         maa_logs: MaaLogReader | None = None,
         maa_updater: MaaUpdater | None = None,
         prts: PRTSCopilotClient | None = None,
+        maa_exe_command_override: list[str] | None = None,
     ) -> None:
         self.config = config
         self.tasks = task_manager
+        self._maa_exe_command_override = list(maa_exe_command_override) if maa_exe_command_override else None
         mock = config.arknights.mock_mode
 
         self.adb = adb or ADBController(
@@ -402,21 +409,13 @@ class ArknightsPlugin(GamePlugin):
             ),
             ToolSpec(
                 name="arknights_run_daily",
-                description="在后台通过 MaaCore.dll 执行明日方舟日常任务链（默认按 gui.new.json 当前勾选的项目执行，也可显式指定任务列表）。",
+                description="在后台直接原生拉起本机 MAA.exe 执行日常任务链（完全复用 MAA 桌面版已配置的周计划、备选关卡筛选、干员培养及自动退模拟器/退自身设置），退出后自动解析 debug/gui.log 新增日志并通过回调汇报摘要。如需临时开关某项任务请先调用 arknights_update_tasks。",
                 parameters={
                     "type": "object",
                     "properties": {
-                        "tasks": {
-                            "type": "array",
-                            "items": {
-                                "type": "string",
-                                "enum": ["StartUp", "Recruit", "Infrast", "Fight", "Mall", "Award", "Roguelike"],
-                            },
-                            "description": "可选，明确指定要运行的任务列表；留空则读取 gui.new.json 中已启用的任务。",
-                        },
-                        "exclude_roguelike": {
-                            "type": "boolean",
-                            "description": "读取配置执行时是否跳过自动肉鸽（默认 true）。",
+                        "timeout_minutes": {
+                            "type": "number",
+                            "description": "超时保护分钟数（默认 45，范围 0.1~180；超时会自动终止 MAA.exe 并汇报异常）。",
                         },
                     },
                     "required": [],
@@ -432,7 +431,7 @@ class ArknightsPlugin(GamePlugin):
             ),
             ToolSpec(
                 name="task_stop",
-                description="立即停止当前运行中的后台游戏任务（同时调用 MaaCore AsstStop）。",
+                description="立即停止当前运行中的后台游戏任务（中止 MaaCore 抄作业或结束原生 MAA.exe 日常进程）。",
                 parameters={
                     "type": "object",
                     "properties": {
@@ -867,110 +866,247 @@ class ArknightsPlugin(GamePlugin):
             }
         )
 
+    @staticmethod
+    async def _terminate_process_tree(proc: asyncio.subprocess.Process) -> None:
+        """Gracefully terminate a spawned process (e.g. MAA.exe), escalating to taskkill/kill if needed."""
+        if proc.returncode is not None:
+            return
+        try:
+            proc.terminate()
+        except ProcessLookupError:
+            return
+        except Exception as exc:
+            logger.debug("Process terminate error for pid=%s: %s", proc.pid, exc)
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=5.0)
+            return
+        except asyncio.TimeoutError:
+            pass
+        if os.name == "nt" and proc.pid:
+            try:
+                killer = await asyncio.create_subprocess_exec(
+                    "taskkill",
+                    "/F",
+                    "/T",
+                    "/PID",
+                    str(proc.pid),
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                await asyncio.wait_for(killer.wait(), timeout=10.0)
+            except Exception as exc:
+                logger.debug("taskkill fallback failed for pid=%s: %s", proc.pid, exc)
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                return
+            except Exception:
+                pass
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=5.0)
+            except asyncio.TimeoutError:
+                pass
+
     async def _tool_run_daily(self, args: dict[str, Any], ctx: SessionContext) -> ToolResult:
-        conflict = self.maacore.check_gui_conflict()
-        if conflict:
-            return ToolResult(output={"error": conflict}, is_error=True)
-
-        include_types = args.get("tasks")
-        exclude_roguelike = bool(args.get("exclude_roguelike", True))
-        exclude = ["Roguelike"] if (exclude_roguelike and not include_types) else []
-
-        client_type = "Bilibili" if "bilibili" in self.config.emulator.arknights_package.lower() else "Official"
-
-        if self.maa_config.config_path.is_file():
-            task_list = self.maa_config.build_maacore_tasks(
-                include_types=include_types,
-                exclude_types=exclude,
-                client_type=client_type,
-            )
-        elif include_types:
-            task_list = [(t, {"enable": True}) for t in include_types]
-        else:
-            task_list = [
-                ("StartUp", {"enable": True, "client_type": client_type, "start_game_enabled": True}),
-                ("Recruit", {"enable": True}),
-                ("Infrast", {"enable": True}),
-                ("Fight", {"enable": True, "stage": ""}),
-                ("Mall", {"enable": True, "shopping": True}),
-                ("Award", {"enable": True}),
-            ]
-
-        if not task_list:
+        active = self.tasks.active_task()
+        if active is not None:
             return ToolResult(
-                output={"error": "当前配置中没有启用的日常任务，请先开启至少一项任务或显式传入 tasks 参数。"},
+                output={
+                    "error": f"当前已有运行中的后台任务 [{active.task_id}] {active.name}，请等待结束或先调用 task_stop。"
+                },
                 is_error=True,
             )
 
-        task_names = [t[0] for t in task_list]
-
-        async def _runner(record: TaskRecord, cancel_event: asyncio.Event) -> str:
-            async def _on_evt(evt: MaaEvent) -> None:
-                if evt.msg_id == 10002:
-                    chain = evt.details.get("taskchain", "")
-                    record.add_progress(f"完成子链: {chain}")
-                    await ctx.notify(f"📌 日常进度 [{record.task_id}]：已完成 {chain}")
-                elif evt.msg_id in (10000, 20000):
-                    record.add_progress(f"异常: {evt.raw[:120]}")
-
-            summary = await self.maacore.run_tasks(
-                task_list,
-                on_event=_on_evt,
-                cancel_event=cancel_event,
-            )
-            images: list[ImageAttachment] = []
-            try:
-                cap = await self.adb.capture_settled_screen(
-                    max_width=self.config.llm.vision_max_width,
-                    jpeg_quality=80,
-                    draw_grid=False,
-                    save=True,
-                    max_attempts=10,
-                    interval_s=0.7,
+        if not self.config.arknights.mock_mode and self._maa_exe_command_override is None:
+            if is_windows_process_running("MAA.exe"):
+                return ToolResult(
+                    output={"error": "检测到桌面版 MAA.exe 已在运行中，为避免重复拉起已拒绝本次启动。"},
+                    is_error=True,
                 )
-                images.append(ImageAttachment(data=cap.vision_jpeg_bytes, mime_type="image/jpeg", label="daily_end"))
-                if cap.saved_path is not None:
-                    record.metadata["settlement_screenshot_path"] = str(cap.saved_path.resolve())
-                    try:
-                        ocr_res = compact_ocr_payload(
-                            await run_windows_ocr(cap.saved_path, mock_mode=self.config.arknights.mock_mode)
-                        )
-                        if ocr_res.get("ok"):
-                            record.metadata["settlement_ocr_texts"] = [
-                                it["text"] for it in ocr_res.get("items") or [] if it.get("text")
-                            ][:30]
-                    except Exception:
-                        pass
+
+        maa_dir = Path(self.config.arknights.maa_dir)
+        maa_exe = maa_dir / "MAA.exe"
+        if not self.config.arknights.mock_mode and self._maa_exe_command_override is None and not maa_exe.is_file():
+            return ToolResult(
+                output={"error": f"未找到 MAA 可执行文件: {maa_exe}，请检查 config.yaml 中的 arknights.maa_dir。"},
+                is_error=True,
+            )
+
+        timeout_minutes = float(args.get("timeout_minutes", 45.0) or 45.0)
+        timeout_minutes = max(0.05, min(180.0, timeout_minutes))
+        timeout_seconds = timeout_minutes * 60.0
+
+        # Optionally read enabled task names for nicer display (non-fatal if gui.new.json absent)
+        enabled_preview: list[str] = []
+        try:
+            if self.maa_config.config_path.is_file():
+                cfg_sum = self.maa_config.get_summary()
+                enabled_preview = [t["name"] or t["task_type"] for t in cfg_sum.get("tasks", []) if t.get("enabled")]
+        except Exception:
+            pass
+
+        proc_holder: dict[str, asyncio.subprocess.Process | None] = {"proc": None}
+
+        def _on_cancel() -> None:
+            proc = proc_holder.get("proc")
+            if proc is None or proc.returncode is not None:
+                return
+            try:
+                proc.terminate()
             except Exception:
                 pass
-            record.metadata["daily_tasks"] = list(task_names)
-            record.metadata["maa_ok"] = summary.ok
-            if summary.errors:
-                record.metadata["maa_errors"] = list(summary.errors[:3])
+            if os.name == "nt" and proc.pid:
+                try:
+                    subprocess.Popen(
+                        ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                except Exception:
+                    pass
 
-            if summary.stopped:
-                msg = f"⏹️ 日常任务 [{record.task_id}] 已中止（耗时 {summary.duration_seconds:.1f}s）。"
-            elif summary.ok:
-                msg = f"✅ 日常任务 [{record.task_id}] 全部完成（{', '.join(task_names)}，耗时 {summary.duration_seconds:.1f}s）。"
+        async def _runner(record: TaskRecord, cancel_event: asyncio.Event) -> str:
+            t0 = time.monotonic()
+            launch_dt = datetime.now()
+            gui_log_path = self.maa_logs.debug_dir / "gui.log"
+            start_offset = gui_log_path.stat().st_size if gui_log_path.is_file() else 0
+
+            stopped = False
+            timed_out = False
+            exit_code: int | None = 0
+
+            if self.config.arknights.mock_mode and self._maa_exe_command_override is None:
+                record.add_progress("Mock 启动 MAA.exe 日常任务")
+                try:
+                    await asyncio.wait_for(cancel_event.wait(), timeout=0.15)
+                    stopped = True
+                except asyncio.TimeoutError:
+                    pass
+                duration = time.monotonic() - t0
+                log_summary = (
+                    self.maa_logs.summarize_gui_run(since_dt=launch_dt, start_offset=start_offset)
+                    if gui_log_path.is_file()
+                    else {
+                        "completed_tasks": enabled_preview or ["开始唤醒", "自动公招", "基建换班", "领取奖励"],
+                        "skipped_tasks": [],
+                        "selected_stages": [],
+                        "errors": [],
+                        "completed_cleanly": True,
+                        "summary_text": "已完成: " + "、".join(enabled_preview or ["开始唤醒", "自动公招", "基建换班", "领取奖励"]),
+                    }
+                )
             else:
-                err_txt = "; ".join(summary.errors[:3]) or "未知错误"
-                msg = f"⚠️ 日常任务 [{record.task_id}] 结束但含异常（耗时 {summary.duration_seconds:.1f}s）：{err_txt}"
+                cmd = self._maa_exe_command_override or [str(maa_exe)]
+                cwd = str(maa_dir) if maa_dir.is_dir() else None
+                record.add_progress(f"已启动 MAA.exe: {cmd[0]}")
+                proc = await asyncio.create_subprocess_exec(*cmd, cwd=cwd)
+                proc_holder["proc"] = proc
+                record.metadata["maa_pid"] = proc.pid
+
+                wait_task = asyncio.create_task(proc.wait())
+                cancel_task = asyncio.create_task(cancel_event.wait())
+                try:
+                    done, pending = await asyncio.wait(
+                        {wait_task, cancel_task},
+                        timeout=timeout_seconds,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if not done:
+                        timed_out = True
+                        record.add_progress(f"MAA.exe 运行超过 {timeout_minutes:.1f} 分钟，正在超时终止")
+                        await self._terminate_process_tree(proc)
+                    elif cancel_task in done and cancel_event.is_set():
+                        stopped = True
+                        record.add_progress("收到中止指令，正在结束 MAA.exe")
+                        await self._terminate_process_tree(proc)
+                    for p in pending:
+                        p.cancel()
+                        try:
+                            await p
+                        except (asyncio.CancelledError, Exception):
+                            pass
+                finally:
+                    proc_holder["proc"] = None
+
+                exit_code = proc.returncode
+                duration = time.monotonic() - t0
+                # Give MAA.exe a brief moment to flush trailing gui.log lines on exit
+                await asyncio.sleep(0.3)
+                log_summary = self.maa_logs.summarize_gui_run(since_dt=launch_dt, start_offset=start_offset)
+
+            errors = list(log_summary.get("errors") or [])
+            if timed_out:
+                errors.insert(0, f"MAA.exe 执行超时（超过 {timeout_minutes:.1f} 分钟已自动终止）")
+            elif not stopped and exit_code not in (0, None):
+                errors.append(f"MAA.exe 非零退出码: {exit_code}")
+
+            maa_ok = (not stopped) and (not timed_out) and (not errors)
+
+            record.metadata["daily_runner"] = "maa_exe"
+            record.metadata["maa_exit_code"] = exit_code
+            record.metadata["maa_ok"] = maa_ok
+            record.metadata["completed_tasks"] = list(log_summary.get("completed_tasks") or [])
+            record.metadata["skipped_tasks"] = list(log_summary.get("skipped_tasks") or [])
+            record.metadata["selected_stages"] = list(log_summary.get("selected_stages") or [])
+            record.metadata["gui_log_summary"] = str(log_summary.get("summary_text") or "")
+            if errors:
+                record.metadata["maa_errors"] = errors[:5]
+
+            # Note: MAA.exe typically executes ExitEmulator on completion, so only capture if ADB is still alive
+            images: list[ImageAttachment] = []
+            try:
+                if self.config.arknights.mock_mode or await self.adb.is_connected():
+                    cap = await self.adb.capture_settled_screen(
+                        max_width=self.config.llm.vision_max_width,
+                        jpeg_quality=80,
+                        draw_grid=False,
+                        save=True,
+                        max_attempts=3,
+                        interval_s=0.5,
+                    )
+                    images.append(ImageAttachment(data=cap.vision_jpeg_bytes, mime_type="image/jpeg", label="daily_end"))
+                    if cap.saved_path is not None:
+                        record.metadata["settlement_screenshot_path"] = str(cap.saved_path.resolve())
+            except Exception:
+                pass
+
+            summary_txt = str(log_summary.get("summary_text") or "")
+            if stopped:
+                msg = f"⏹️ MAA.exe 日常任务 [{record.task_id}] 已中止（耗时 {duration:.1f}s）。"
+                if summary_txt:
+                    msg += f"\n日志摘要：{summary_txt}"
+            elif timed_out:
+                msg = f"⚠️ MAA.exe 日常任务 [{record.task_id}] 运行超时（>{timeout_minutes:.1f} 分钟已强制终止，耗时 {duration:.1f}s）。"
+                if summary_txt:
+                    msg += f"\n日志摘要：{summary_txt}"
+            elif maa_ok:
+                msg = f"✅ MAA.exe 日常任务 [{record.task_id}] 已完成（耗时 {duration:.1f}s）。\n{summary_txt}"
+            else:
+                err_txt = "; ".join(errors[:3]) or "未知错误"
+                msg = f"⚠️ MAA.exe 日常任务 [{record.task_id}] 结束但含异常（耗时 {duration:.1f}s）：{err_txt}"
+                if summary_txt:
+                    msg += f"\n日志摘要：{summary_txt}"
+
             await ctx.notify(msg, images=images)
             return msg
 
         rec = self.tasks.start_background_task(
-            name=f"明日方舟日常 ({', '.join(task_names)})",
+            name="明日方舟日常 (MAA.exe)",
             runner=_runner,
             ctx=ctx,
             exclusive=True,
-            on_cancel_hook=self.maacore.stop_now,
+            on_cancel_hook=_on_cancel,
         )
         return ToolResult(
             output={
                 "started": True,
+                "runner": "maa_exe",
                 "task_id": rec.task_id,
-                "tasks": task_names,
-                "note": "日常任务已在后台启动，每完成一个阶段和全部结束时都会推送通知。",
+                "maa_exe": str(maa_exe),
+                "timeout_minutes": timeout_minutes,
+                "enabled_tasks_preview": enabled_preview,
+                "note": "已原生拉起 MAA.exe 在后台执行日常任务，退出后将自动解析 debug/gui.log 并回调汇报。",
             }
         )
 

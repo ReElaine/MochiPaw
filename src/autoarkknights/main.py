@@ -4,12 +4,21 @@ import argparse
 import asyncio
 import logging
 import os
+import subprocess
 import sys
+import time
 from pathlib import Path
+from typing import Callable
 
 from autoarkknights.bot.onebot_v11 import IncomingQQMessage, OneBotV11Server, download_qq_images
 from autoarkknights.bot.router import MessageRouter
 from autoarkknights.bridge.agy_runner import resolve_agy_binary
+from autoarkknights.bridge.lifecycle import (
+    ENV_SUPERVISED,
+    EXIT_CODE_RESTART,
+    is_running_under_supervisor,
+    spawn_detached_relaunch,
+)
 from autoarkknights.bridge.plugin_installer import install_agy_plugin
 from autoarkknights.bridge.service import AgyQQBridgeService
 from autoarkknights.config import AppConfig, load_config
@@ -24,7 +33,12 @@ from autoarkknights.mcp.server import MCPProtocolHandler, StreamableHTTPMCPServe
 logger = logging.getLogger(__name__)
 
 
-def build_application(config: AppConfig) -> tuple[MessageRouter, ToolRegistry, TaskManager]:
+def build_application(
+    config: AppConfig,
+    *,
+    config_path: Path | str = "config.yaml",
+    on_restart_requested: Callable[[], None] | None = None,
+) -> tuple[MessageRouter, ToolRegistry, TaskManager]:
     config.ensure_directories()
     registry = ToolRegistry()
     task_manager = TaskManager()
@@ -42,12 +56,25 @@ def build_application(config: AppConfig) -> tuple[MessageRouter, ToolRegistry, T
         registry=registry,
         task_manager=task_manager,
         arknights_plugin=ark_plugin,
+        config_path=config_path,
+        on_restart_requested=on_restart_requested,
     )
     return router, registry, task_manager
 
 
-async def run_server(config: AppConfig) -> None:
-    router, registry, task_manager = build_application(config)
+async def run_server(config: AppConfig, config_path: Path | str = "config.yaml") -> int:
+    stop_event = asyncio.Event()
+    restart_flag = {"requested": False}
+
+    def _on_restart() -> None:
+        restart_flag["requested"] = True
+        stop_event.set()
+
+    router, registry, task_manager = build_application(
+        config,
+        config_path=config_path,
+        on_restart_requested=_on_restart,
+    )
     await registry.startup_all()
 
     server_ref: list[OneBotV11Server] = []
@@ -82,7 +109,6 @@ async def run_server(config: AppConfig) -> None:
     server_ref.append(server)
     await server.start()
 
-    stop_event = asyncio.Event()
     try:
         await stop_event.wait()
     except (KeyboardInterrupt, asyncio.CancelledError):
@@ -91,6 +117,10 @@ async def run_server(config: AppConfig) -> None:
         await task_manager.shutdown()
         await server.stop()
         await registry.shutdown_all()
+
+    if restart_flag["requested"]:
+        return EXIT_CODE_RESTART
+    return 0
 
 
 async def run_cli(config: AppConfig) -> None:
@@ -195,16 +225,78 @@ async def run_mcp(
         await registry.shutdown_all()
 
 
-async def run_agy_qq(config: AppConfig) -> None:
-    service = AgyQQBridgeService(config=config)
+def _resolve_venv_python() -> str:
+    """Prefer the active virtualenv wrapper executable (important for uv trampolines on Windows)."""
+    prefix = Path(sys.prefix)
+    for rel in (("Scripts", "python.exe"), ("bin", "python")):
+        cand = prefix.joinpath(*rel)
+        if cand.is_file():
+            return str(cand)
+    return sys.executable
+
+
+async def run_agy_qq(config: AppConfig, config_path: Path | str = "config.yaml") -> int:
+    service = AgyQQBridgeService(config=config, config_path=config_path)
     await service.start()
-    stop_event = asyncio.Event()
     try:
-        await stop_event.wait()
+        await service.wait_until_stopped()
     except (KeyboardInterrupt, asyncio.CancelledError):
         logger.info("Received stop signal; shutting down AGY-QQ bridge...")
     finally:
         await service.stop()
+
+    if service.restart_requested:
+        if is_running_under_supervisor():
+            logger.info("Exiting worker with restart code %d for supervisor respawn.", EXIT_CODE_RESTART)
+            return EXIT_CODE_RESTART
+        relaunch_cmd = [_resolve_venv_python(), "-m", "autoarkknights", "agy-qq", "-c", str(config_path)]
+        if config.arknights.mock_mode:
+            relaunch_cmd.append("--mock")
+        logger.info("No outer supervisor detected; spawning detached relaunch helper.")
+        spawn_detached_relaunch(relaunch_cmd, cwd=Path.cwd(), delay_seconds=2.0)
+        return 0
+    return 0
+
+
+def run_supervised_worker(
+    command: str,
+    *,
+    config_path: Path,
+    mock: bool = False,
+    respawn_delay: float = 1.5,
+) -> int:
+    """Lightweight outer supervisor loop that respawns a fresh worker process on EXIT_CODE_RESTART (42)."""
+    child_cmd = [_resolve_venv_python(), "-m", "autoarkknights", command, "--no-supervisor", "-c", str(config_path)]
+    if mock:
+        child_cmd.append("--mock")
+    env = dict(os.environ)
+    env[ENV_SUPERVISED] = "1"
+
+    while True:
+        logger.info("[Supervisor] Launching worker: %s", " ".join(child_cmd))
+        try:
+            proc = subprocess.Popen(child_cmd, env=env)
+            rc = proc.wait()
+        except KeyboardInterrupt:
+            logger.info("[Supervisor] KeyboardInterrupt received; stopping worker...")
+            try:
+                proc.terminate()
+                proc.wait(timeout=8.0)
+            except Exception:
+                pass
+            return 0
+
+        if rc == EXIT_CODE_RESTART:
+            logger.info(
+                "[Supervisor] Worker exited with restart code %d; respawning fresh process in %.1fs...",
+                rc,
+                respawn_delay,
+            )
+            time.sleep(respawn_delay)
+            continue
+
+        logger.info("[Supervisor] Worker exited with code %d; supervisor exiting.", rc)
+        return rc
 
 
 def _setup_logging(level_name: str) -> None:
@@ -265,6 +357,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="仅用于 install-agy-plugin：跳过自动向 ~/.gemini/antigravity-cli/settings.json 写入 MCP 白名单",
     )
+    parser.add_argument(
+        "--no-supervisor",
+        action="store_true",
+        help="仅用于 agy-qq / serve：直接单进程运行，不启用内置自重启守护循环",
+    )
     args = parser.parse_args(argv)
 
     config_path = Path(args.config)
@@ -295,8 +392,9 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"     新增放行规则: {', '.join(info['added_permissions'])}")
         return 0
     if args.command == "agy-qq":
-        asyncio.run(run_agy_qq(config))
-        return 0
+        if not args.no_supervisor and not is_running_under_supervisor():
+            return run_supervised_worker("agy-qq", config_path=config_path, mock=args.mock)
+        return asyncio.run(run_agy_qq(config, config_path=config_path))
     if args.command == "mcp":
         asyncio.run(
             run_mcp(
@@ -313,8 +411,9 @@ def main(argv: list[str] | None = None) -> int:
         asyncio.run(run_cli(config))
         return 0
     if args.command == "serve":
-        asyncio.run(run_server(config))
-        return 0
+        if not args.no_supervisor and not is_running_under_supervisor():
+            return run_supervised_worker("serve", config_path=config_path, mock=args.mock)
+        return asyncio.run(run_server(config, config_path=config_path))
     return 1
 
 

@@ -586,6 +586,26 @@ class AgyRunner:
 
         self._load_sessions()
 
+    def _track_child_pid(self, pid: int | None) -> None:
+        if not pid or self._command_override is not None:
+            return
+        try:
+            from autoarkknights.bridge.lifecycle import record_managed_pid
+
+            record_managed_pid(self._sessions_path.parent, pid, kind="agy")
+        except Exception:
+            pass
+
+    def _untrack_child_pid(self, pid: int | None) -> None:
+        if not pid or self._command_override is not None:
+            return
+        try:
+            from autoarkknights.bridge.lifecycle import remove_managed_pid
+
+            remove_managed_pid(self._sessions_path.parent, pid)
+        except Exception:
+            pass
+
     @property
     def use_acp(self) -> bool:
         return (self.config.protocol or "acp").strip().lower() == "acp"
@@ -865,6 +885,7 @@ class AgyRunner:
             env=env,
             limit=8 * 1024 * 1024,
         )
+        self._track_child_pid(proc.pid)
         live = _LiveAcpProcess(proc=proc)
         try:
             init_resp = await live.rpc(
@@ -1134,6 +1155,7 @@ class AgyRunner:
             env=env,
             limit=8 * 1024 * 1024,  # 8 MB line buffer for rich tool_info / OCR JSON lines
         )
+        self._track_child_pid(proc.pid)
         return _LiveAgyProcess(proc=proc, conversation_id=resume_conversation_id or "")
 
     def _schedule_idle_close(self, session_key: str, live: _LiveAgyProcess | _LiveAcpProcess) -> None:
@@ -1469,4 +1491,6 @@ class AgyRunner:
         items = list(self._processes.items())
         self._processes.clear()
         for _, live in items:
+            pid = live.proc.pid
             await live.close_gracefully(wait_timeout=3.0)
+            self._untrack_child_pid(pid)

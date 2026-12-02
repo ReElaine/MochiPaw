@@ -31,7 +31,7 @@ Follow this general, activity-agnostic procedure whenever the user asks to clear
    - Only use `task_wait` if the user explicitly asks you to wait synchronously in an interactive terminal session without reverse-wakeup.
 
 ## 4. Handling `[系统后台任务完成回调]`
-1. Check `MaaCore 判定成功` (`summary.ok`) and `结算画面 OCR` first — avoid calling `read_file` on the screenshot on every normal pass to keep context fast. Only call `read_file` on `结算截图路径` when MAA reported an error/exception, OCR looks abnormal/unclear, or you specifically need to inspect star icons or a popup.
+1. Check `MaaCore 判定成功`, `MAA gui.log 摘要` (for native `MAA.exe` daily runs), and `结算画面 OCR` first — avoid calling `read_file` on the screenshot on every normal pass to keep context fast. Only call `read_file` on `结算截图路径` when MAA reported an error/exception, OCR looks abnormal/unclear, or you specifically need to inspect star icons or a popup.
 2. If it failed or got stuck:
    - Call `arknights_read_logs(only_errors=True)` to diagnose the cause (missing operator, deployment failure, network popup).
    - If the user asked for automatic retry / multi-stage push, pick an alternate copilot or recover the UI and continue.
