@@ -101,6 +101,37 @@ class ArknightsConfig:
 
 
 @dataclass
+class QQOfficialConfig:
+    app_id: str = ""
+    client_secret: str = ""
+    sandbox: bool = False
+    allowed_openids: list[str] = field(default_factory=list)
+    passive_reply_window_seconds: int = 280
+    inbound_media_dir: str = r"data\qq_inbound"
+    api_base_url: str = ""
+    token_url: str = "https://bots.qq.com/app/getAppAccessToken"
+
+
+@dataclass
+class AgyBridgeConfig:
+    agy_bin: str = "agy"
+    workdir: str = "."
+    model: str = ""
+    effort: str = ""
+    mode: str = "auto"
+    dangerously_skip_permissions: bool = False
+    idle_timeout_seconds: int = 600
+    turn_timeout_seconds: int = 600
+    mcp_host: str = "127.0.0.1"
+    mcp_port: int = 8765
+    mcp_path: str = "/mcp"
+    mcp_token: str = ""
+    reverse_wakeup_enabled: bool = True
+    max_auto_callbacks: int = 8
+    sessions_file: str = r"data\agy_sessions.json"
+
+
+@dataclass
 class RuntimeConfig:
     data_dir: str = "data"
     screenshot_dir: str = r"data\screenshots"
@@ -111,6 +142,8 @@ class RuntimeConfig:
 class AppConfig:
     llm: LLMConfig = field(default_factory=LLMConfig)
     onebot: OneBotConfig = field(default_factory=OneBotConfig)
+    qq_official: QQOfficialConfig = field(default_factory=QQOfficialConfig)
+    agy_bridge: AgyBridgeConfig = field(default_factory=AgyBridgeConfig)
     emulator: EmulatorConfig = field(default_factory=EmulatorConfig)
     arknights: ArknightsConfig = field(default_factory=ArknightsConfig)
     runtime: RuntimeConfig = field(default_factory=RuntimeConfig)
@@ -119,6 +152,7 @@ class AppConfig:
         Path(self.runtime.data_dir).mkdir(parents=True, exist_ok=True)
         Path(self.runtime.screenshot_dir).mkdir(parents=True, exist_ok=True)
         Path(self.arknights.copilot_cache_dir).mkdir(parents=True, exist_ok=True)
+        Path(self.qq_official.inbound_media_dir).mkdir(parents=True, exist_ok=True)
 
 
 def _construct(cls: type, data: dict[str, Any] | None) -> Any:
@@ -154,9 +188,19 @@ def load_config(
     if onebot_raw.get("notify_user_id") is not None:
         onebot_raw["notify_user_id"] = int(onebot_raw["notify_user_id"])
 
+    qq_raw = dict(expanded.get("qq_official") or {})
+    if "allowed_openids" in qq_raw and qq_raw["allowed_openids"] is not None:
+        qq_raw["allowed_openids"] = [str(x).strip() for x in qq_raw["allowed_openids"] if str(x).strip()]
+    if "app_id" in qq_raw and qq_raw["app_id"] is not None:
+        qq_raw["app_id"] = str(qq_raw["app_id"]).strip()
+    if "client_secret" in qq_raw and qq_raw["client_secret"] is not None:
+        qq_raw["client_secret"] = str(qq_raw["client_secret"]).strip()
+
     cfg = AppConfig(
         llm=_construct(LLMConfig, expanded.get("llm")),
         onebot=_construct(OneBotConfig, onebot_raw),
+        qq_official=_construct(QQOfficialConfig, qq_raw),
+        agy_bridge=_construct(AgyBridgeConfig, expanded.get("agy_bridge")),
         emulator=_construct(EmulatorConfig, expanded.get("emulator")),
         arknights=_construct(ArknightsConfig, expanded.get("arknights")),
         runtime=_construct(RuntimeConfig, expanded.get("runtime")),

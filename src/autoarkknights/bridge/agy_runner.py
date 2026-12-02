@@ -1,0 +1,427 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import shutil
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Awaitable, Callable
+
+from autoarkknights.config import AgyBridgeConfig
+
+logger = logging.getLogger(__name__)
+
+
+def resolve_agy_binary(configured: str = "agy") -> str:
+    """Resolve the `agy` CLI executable path across PATH and Windows default install directory."""
+    raw = (configured or "agy").strip()
+    if raw and Path(raw).is_file():
+        return str(Path(raw).resolve())
+
+    found = shutil.which(raw)
+    if found:
+        return found
+
+    if os.name == "nt":
+        local_app_data = os.environ.get("LOCALAPPDATA", "")
+        if local_app_data:
+            for name in ("agy.exe", "agy.cmd", "agy.bat"):
+                cand = Path(local_app_data) / "agy" / "bin" / name
+                if cand.is_file():
+                    return str(cand)
+        user_profile = os.environ.get("USERPROFILE", "")
+        if user_profile:
+            for name in ("agy.exe", "agy.cmd"):
+                cand = Path(user_profile) / ".local" / "bin" / name
+                if cand.is_file():
+                    return str(cand)
+    else:
+        cand = Path.home() / ".local" / "bin" / "agy"
+        if cand.is_file():
+            return str(cand)
+
+    return raw
+
+
+@dataclass
+class AgyTurnResult:
+    conversation_id: str
+    status: str
+    response: str
+    error: str = ""
+    duration_seconds: float = 0.0
+    num_turns: int = 0
+    tool_names: list[str] = field(default_factory=list)
+
+    @property
+    def ok(self) -> bool:
+        return self.status.upper() == "SUCCESS" and not self.error
+
+
+StepCallback = Callable[[dict[str, Any]], Awaitable[None]]
+
+
+class _LiveAgyProcess:
+    """Wraps a single warm `agy --input-format stream-json --output-format stream-json` subprocess."""
+
+    def __init__(self, proc: asyncio.subprocess.Process, conversation_id: str = "") -> None:
+        self.proc = proc
+        self.conversation_id = conversation_id
+        self.stderr_tail: list[str] = []
+        self._stderr_task: asyncio.Task[None] = asyncio.create_task(self._drain_stderr(), name="agy:stderr")
+        self.idle_timer: asyncio.Task[None] | None = None
+        self.last_used_at: float = time.monotonic()
+
+    @property
+    def alive(self) -> bool:
+        return self.proc.returncode is None
+
+    async def _drain_stderr(self) -> None:
+        if self.proc.stderr is None:
+            return
+        try:
+            while True:
+                raw = await self.proc.stderr.readline()
+                if not raw:
+                    break
+                line = raw.decode("utf-8", errors="replace").rstrip()
+                if line:
+                    self.stderr_tail.append(line)
+                    if len(self.stderr_tail) > 25:
+                        self.stderr_tail = self.stderr_tail[-25:]
+                    logger.debug("[agy stderr] %s", line)
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            pass
+
+    def cancel_idle_timer(self) -> None:
+        if self.idle_timer is not None and not self.idle_timer.done():
+            self.idle_timer.cancel()
+        self.idle_timer = None
+
+    async def close_gracefully(self, wait_timeout: float = 5.0) -> None:
+        self.cancel_idle_timer()
+        if self.proc.stdin is not None and not self.proc.stdin.is_closing():
+            try:
+                self.proc.stdin.close()
+            except Exception:
+                pass
+        if self.alive:
+            try:
+                await asyncio.wait_for(self.proc.wait(), timeout=wait_timeout)
+            except asyncio.TimeoutError:
+                await self.terminate()
+        if not self._stderr_task.done():
+            self._stderr_task.cancel()
+            try:
+                await self._stderr_task
+            except (asyncio.CancelledError, Exception):
+                pass
+
+    async def terminate(self) -> None:
+        self.cancel_idle_timer()
+        if self.alive:
+            try:
+                self.proc.terminate()
+            except ProcessLookupError:
+                pass
+            try:
+                await asyncio.wait_for(self.proc.wait(), timeout=3.0)
+            except asyncio.TimeoutError:
+                try:
+                    self.proc.kill()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await self.proc.wait()
+                except Exception:
+                    pass
+        if not self._stderr_task.done():
+            self._stderr_task.cancel()
+            try:
+                await self._stderr_task
+            except (asyncio.CancelledError, Exception):
+                pass
+
+
+class AgyRunner:
+    """On-demand Antigravity CLI (`agy`) runner with warm streaming reuse, idle auto-sleep, and conversation persistence."""
+
+    def __init__(
+        self,
+        config: AgyBridgeConfig,
+        command_override: list[str] | None = None,
+    ) -> None:
+        self.config = config
+        self._command_override = list(command_override) if command_override else None
+
+        self._sessions_path = Path(config.sessions_file)
+        self._conversations: dict[str, str] = {}
+        self._processes: dict[str, _LiveAgyProcess] = {}
+        self._locks: dict[str, asyncio.Lock] = {}
+        self._busy_keys: set[str] = set()
+
+        self._load_sessions()
+
+    def _load_sessions(self) -> None:
+        if not self._sessions_path.is_file():
+            return
+        try:
+            data = json.loads(self._sessions_path.read_text(encoding="utf-8-sig"))
+            if isinstance(data, dict):
+                convs = data.get("conversations") if isinstance(data.get("conversations"), dict) else data
+                for k, v in convs.items():
+                    if isinstance(k, str) and isinstance(v, str) and v.strip():
+                        self._conversations[k] = v.strip()
+        except Exception as exc:
+            logger.warning("Failed to load AGY sessions file %s: %s", self._sessions_path, exc)
+
+    def _save_sessions(self) -> None:
+        try:
+            self._sessions_path.parent.mkdir(parents=True, exist_ok=True)
+            self._sessions_path.write_text(
+                json.dumps({"conversations": self._conversations}, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except Exception as exc:
+            logger.warning("Failed to save AGY sessions file %s: %s", self._sessions_path, exc)
+
+    def _lock_for(self, session_key: str) -> asyncio.Lock:
+        lock = self._locks.get(session_key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks[session_key] = lock
+        return lock
+
+    def is_busy(self, session_key: str) -> bool:
+        return session_key in self._busy_keys
+
+    def get_conversation_id(self, session_key: str) -> str | None:
+        return self._conversations.get(session_key)
+
+    def is_process_warm(self, session_key: str) -> bool:
+        live = self._processes.get(session_key)
+        return bool(live and live.alive)
+
+    def _build_command(self, resume_conversation_id: str | None = None) -> list[str]:
+        if self._command_override is not None:
+            cmd = list(self._command_override)
+        else:
+            cmd = [resolve_agy_binary(self.config.agy_bin)]
+
+        cmd.extend(["--input-format", "stream-json", "--output-format", "stream-json"])
+        if resume_conversation_id:
+            cmd.extend(["--conversation", resume_conversation_id])
+        if self.config.model.strip():
+            cmd.extend(["--model", self.config.model.strip()])
+        if self.config.effort.strip():
+            cmd.extend(["--effort", self.config.effort.strip()])
+        if self.config.dangerously_skip_permissions:
+            cmd.append("--dangerously-skip-permissions")
+        elif self.config.mode.strip():
+            cmd.extend(["--mode", self.config.mode.strip()])
+        return cmd
+
+    async def _spawn_process(self, resume_conversation_id: str | None = None) -> _LiveAgyProcess:
+        cmd = self._build_command(resume_conversation_id=resume_conversation_id)
+        cwd = str(Path(self.config.workdir).resolve()) if self.config.workdir else None
+        # Ensure local loopback HTTP MCP (127.0.0.1) never gets routed through a host proxy (Clash/V2Ray -> 502)
+        env = dict(os.environ)
+        existing_no_proxy = env.get("NO_PROXY") or env.get("no_proxy") or ""
+        parts = [p.strip() for p in existing_no_proxy.split(",") if p.strip()]
+        for loopback in ("127.0.0.1", "localhost", "::1"):
+            if loopback not in parts:
+                parts.append(loopback)
+        merged_no_proxy = ",".join(parts)
+        env["NO_PROXY"] = merged_no_proxy
+        env["no_proxy"] = merged_no_proxy
+
+        logger.info("Spawning agy subprocess: %s (cwd=%s)", " ".join(cmd), cwd)
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            cwd=cwd,
+            env=env,
+            limit=8 * 1024 * 1024,  # 8 MB line buffer for rich tool_info / OCR JSON lines
+        )
+        return _LiveAgyProcess(proc=proc, conversation_id=resume_conversation_id or "")
+
+    def _schedule_idle_close(self, session_key: str, live: _LiveAgyProcess) -> None:
+        live.cancel_idle_timer()
+        timeout = int(self.config.idle_timeout_seconds)
+        if timeout <= 0:
+            # Pure one-shot mode: close immediately after turn completes
+            async def _immediate_close() -> None:
+                if not self.is_busy(session_key) and self._processes.get(session_key) is live:
+                    self._processes.pop(session_key, None)
+                    await live.close_gracefully()
+
+            live.idle_timer = asyncio.create_task(_immediate_close(), name=f"agy:close:{session_key[:8]}")
+            return
+
+        async def _idle_sleep() -> None:
+            try:
+                await asyncio.sleep(timeout)
+                if not self.is_busy(session_key) and self._processes.get(session_key) is live:
+                    logger.info("Closing idle agy subprocess for session=%s after %ds.", session_key, timeout)
+                    self._processes.pop(session_key, None)
+                    await live.close_gracefully()
+            except asyncio.CancelledError:
+                pass
+
+        live.idle_timer = asyncio.create_task(_idle_sleep(), name=f"agy:idle:{session_key[:8]}")
+
+    async def _execute_turn_on_process(
+        self,
+        live: _LiveAgyProcess,
+        prompt: str,
+        on_step: StepCallback | None = None,
+    ) -> AgyTurnResult:
+        if live.proc.stdin is None or live.proc.stdout is None:
+            raise RuntimeError("agy subprocess stdio pipes are unavailable.")
+
+        live.cancel_idle_timer()
+        msg_line = json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n"
+        live.proc.stdin.write(msg_line.encode("utf-8"))
+        await live.proc.stdin.drain()
+
+        tool_names: list[str] = []
+        started = time.monotonic()
+        timeout = max(15.0, float(self.config.turn_timeout_seconds))
+
+        while True:
+            remaining = timeout - (time.monotonic() - started)
+            if remaining <= 0:
+                raise asyncio.TimeoutError(f"agy turn timed out after {timeout:.0f}s")
+
+            raw_line = await asyncio.wait_for(live.proc.stdout.readline(), timeout=remaining)
+            if not raw_line:
+                rc = await live.proc.wait()
+                stderr_hint = " | ".join(live.stderr_tail[-5:])
+                raise RuntimeError(f"agy exited unexpectedly (code={rc}) before result: {stderr_hint}")
+
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                logger.debug("[agy non-json stdout] %s", line[:200])
+                continue
+
+            ev_type = ev.get("event")
+            if ev_type == "init":
+                cid = str(ev.get("conversation_id") or "").strip()
+                if cid:
+                    live.conversation_id = cid
+            elif ev_type == "step_update":
+                su = ev.get("step_update") or {}
+                if isinstance(su, dict):
+                    cid = str(su.get("conversation_id") or "").strip()
+                    if cid:
+                        live.conversation_id = cid
+                    tname = su.get("tool_name")
+                    if isinstance(tname, str) and tname and tname not in tool_names:
+                        tool_names.append(tname)
+                    if on_step is not None:
+                        try:
+                            await on_step(su)
+                        except Exception as exc:
+                            logger.debug("on_step callback error: %s", exc)
+            elif ev_type == "result":
+                res = ev.get("result") or {}
+                cid = str(res.get("conversation_id") or live.conversation_id or "").strip()
+                if cid:
+                    live.conversation_id = cid
+                live.last_used_at = time.monotonic()
+                return AgyTurnResult(
+                    conversation_id=cid,
+                    status=str(res.get("status") or "UNKNOWN"),
+                    response=str(res.get("response") or "").strip(),
+                    error=str(res.get("error") or "").strip(),
+                    duration_seconds=float(res.get("duration_seconds") or (time.monotonic() - started)),
+                    num_turns=int(res.get("num_turns") or 0),
+                    tool_names=tool_names,
+                )
+
+    async def ask(
+        self,
+        session_key: str,
+        prompt: str,
+        on_step: StepCallback | None = None,
+    ) -> AgyTurnResult:
+        lock = self._lock_for(session_key)
+        async with lock:
+            self._busy_keys.add(session_key)
+            try:
+                live = self._processes.get(session_key)
+                resumed_freshly = False
+
+                if live is None or not live.alive:
+                    saved_cid = self._conversations.get(session_key)
+                    resumed_freshly = bool(saved_cid)
+                    live = await self._spawn_process(resume_conversation_id=saved_cid)
+                    self._processes[session_key] = live
+
+                try:
+                    result = await self._execute_turn_on_process(live, prompt, on_step=on_step)
+                except Exception as exc:
+                    # Drop dead/broken process
+                    self._processes.pop(session_key, None)
+                    await live.terminate()
+
+                    # If a saved --conversation ID failed on fresh spawn, auto-recover once with a new session
+                    if resumed_freshly:
+                        logger.warning(
+                            "Resuming agy conversation failed for %s (%s); retrying with a fresh conversation.",
+                            session_key,
+                            exc,
+                        )
+                        self._conversations.pop(session_key, None)
+                        self._save_sessions()
+                        live = await self._spawn_process(resume_conversation_id=None)
+                        self._processes[session_key] = live
+                        result = await self._execute_turn_on_process(live, prompt, on_step=on_step)
+                    else:
+                        raise
+
+                if result.conversation_id:
+                    if self._conversations.get(session_key) != result.conversation_id:
+                        self._conversations[session_key] = result.conversation_id
+                        self._save_sessions()
+
+                # If agy returned terminal ERROR, close process so next turn starts clean
+                if not result.ok:
+                    self._processes.pop(session_key, None)
+                    await live.close_gracefully()
+                else:
+                    self._schedule_idle_close(session_key, live)
+
+                return result
+            finally:
+                self._busy_keys.discard(session_key)
+
+    async def abort(self, session_key: str) -> bool:
+        live = self._processes.pop(session_key, None)
+        if live is None:
+            return False
+        await live.terminate()
+        return True
+
+    async def reset(self, session_key: str) -> None:
+        await self.abort(session_key)
+        if session_key in self._conversations:
+            self._conversations.pop(session_key, None)
+            self._save_sessions()
+
+    async def shutdown(self) -> None:
+        items = list(self._processes.items())
+        self._processes.clear()
+        for _, live in items:
+            await live.close_gracefully(wait_timeout=3.0)

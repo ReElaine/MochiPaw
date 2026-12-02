@@ -1,0 +1,124 @@
+from __future__ import annotations
+
+import json
+import shutil
+import sys
+from pathlib import Path
+from typing import Any
+
+from autoarkknights.config import AppConfig
+
+
+def _find_plugin_source_dir() -> Path:
+    """Locate integrations/agy-plugin/autoarkknights relative to repo root or CWD."""
+    candidates = [
+        Path.cwd() / "integrations" / "agy-plugin" / "autoarkknights",
+        Path(__file__).resolve().parents[3] / "integrations" / "agy-plugin" / "autoarkknights",
+    ]
+    for cand in candidates:
+        if (cand / "plugin.json").is_file():
+            return cand
+    raise FileNotFoundError(
+        "Could not locate integrations/agy-plugin/autoarkknights/plugin.json. "
+        "Please run this command from the AutoArkKnights repository root."
+    )
+
+
+def _norm_perm_path(path: Path) -> str:
+    return path.resolve().as_posix()
+
+
+def install_agy_plugin(
+    config: AppConfig,
+    config_path: Path | str = "config.yaml",
+    mode: str = "http",
+    home_dir: Path | None = None,
+    configure_cli_permissions: bool = True,
+) -> dict[str, Any]:
+    """Install AutoArkKnights as an Antigravity plugin and optionally grant headless CLI MCP permissions."""
+    home = home_dir or Path.home()
+    src_dir = _find_plugin_source_dir()
+    dst_dir = home / ".gemini" / "config" / "plugins" / "autoarkknights"
+    dst_dir.parent.mkdir(parents=True, exist_ok=True)
+
+    if dst_dir.exists():
+        shutil.rmtree(dst_dir)
+    shutil.copytree(src_dir, dst_dir)
+
+    # Generate mcp_config.json matching the chosen transport mode
+    if mode == "http":
+        host = config.agy_bridge.mcp_host or "127.0.0.1"
+        port = int(config.agy_bridge.mcp_port or 8765)
+        path = config.agy_bridge.mcp_path or "/mcp"
+        mcp_cfg: dict[str, Any] = {
+            "mcpServers": {
+                "autoarkknights": {
+                    "url": f"http://{host}:{port}{path}",
+                }
+            }
+        }
+    elif mode == "stdio":
+        abs_cfg = str(Path(config_path).resolve())
+        mcp_cfg = {
+            "mcpServers": {
+                "autoarkknights": {
+                    "command": sys.executable,
+                    "args": ["-m", "autoarkknights", "mcp", "-c", abs_cfg],
+                }
+            }
+        }
+    else:
+        raise ValueError(f"Unsupported plugin MCP mode: {mode} (expected 'http' or 'stdio')")
+
+    mcp_path = dst_dir / "mcp_config.json"
+    mcp_path.write_text(json.dumps(mcp_cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    result: dict[str, Any] = {
+        "plugin_dir": str(dst_dir),
+        "mcp_mode": mode,
+        "mcp_config": mcp_cfg,
+        "cli_settings_updated": False,
+        "added_permissions": [],
+    }
+
+    if configure_cli_permissions:
+        cli_settings_path = home / ".gemini" / "antigravity-cli" / "settings.json"
+        cli_settings_path.parent.mkdir(parents=True, exist_ok=True)
+        existing: dict[str, Any] = {}
+        if cli_settings_path.is_file():
+            try:
+                loaded = json.loads(cli_settings_path.read_text(encoding="utf-8-sig"))
+                if isinstance(loaded, dict):
+                    existing = loaded
+            except Exception:
+                existing = {}
+
+        perms = existing.get("permissions")
+        if not isinstance(perms, dict):
+            perms = {}
+            existing["permissions"] = perms
+        allow = perms.get("allow")
+        if not isinstance(allow, list):
+            allow = []
+            perms["allow"] = allow
+
+        data_dir_abs = Path(config.runtime.data_dir)
+        if not data_dir_abs.is_absolute():
+            data_dir_abs = (Path(config_path).resolve().parent / data_dir_abs).resolve()
+
+        desired = [
+            "mcp(autoarkknights/*)",
+            f"read_file({_norm_perm_path(data_dir_abs)})",
+        ]
+        added: list[str] = []
+        for rule in desired:
+            if rule not in allow:
+                allow.append(rule)
+                added.append(rule)
+
+        cli_settings_path.write_text(json.dumps(existing, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        result["cli_settings_path"] = str(cli_settings_path)
+        result["cli_settings_updated"] = True
+        result["added_permissions"] = added
+
+    return result

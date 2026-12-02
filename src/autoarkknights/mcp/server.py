@@ -5,12 +5,12 @@ import json
 import logging
 import sys
 import uuid
-from typing import Any
+from typing import Any, Awaitable, Callable
 from urllib.parse import urlsplit
 
 from autoarkknights import __version__
 from autoarkknights.core.registry import ToolRegistry
-from autoarkknights.core.types import SessionContext
+from autoarkknights.core.types import ImageAttachment, SessionContext
 
 logger = logging.getLogger(__name__)
 
@@ -26,11 +26,14 @@ class MCPProtocolHandler:
         registry: ToolRegistry,
         server_name: str = "autoarkknights",
         server_version: str = __version__,
+        session_context: SessionContext | None = None,
+        on_user_images: Callable[[list[ImageAttachment]], Awaitable[None]] | None = None,
     ) -> None:
         self.registry = registry
         self.server_name = server_name
         self.server_version = server_version
-        self._ctx = SessionContext(session_id="mcp:default")
+        self._ctx = session_context or SessionContext(session_id="mcp:default")
+        self._on_user_images = on_user_images
 
     def _error(self, req_id: Any, code: int, message: str, data: Any = None) -> dict[str, Any]:
         err: dict[str, Any] = {"code": code, "message": message}
@@ -145,6 +148,11 @@ class MCPProtocolHandler:
             return self._error(req_id, -32602, "Invalid params: arguments must be an object")
 
         tool_result = await self.registry.execute(name, arguments, self._ctx)
+        if tool_result.images_for_user and self._on_user_images is not None:
+            try:
+                await self._on_user_images(tool_result.images_for_user)
+            except Exception as exc:
+                logger.warning("Failed to forward images_for_user from MCP tool '%s': %s", name, exc)
         content: list[dict[str, Any]] = [
             {
                 "type": "text",

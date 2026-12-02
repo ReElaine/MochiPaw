@@ -679,8 +679,12 @@ class ArknightsPlugin(GamePlugin):
                     interval_s=0.7,
                 )
                 images.append(ImageAttachment(data=cap.vision_jpeg_bytes, mime_type="image/jpeg", label="copilot_end"))
+                if cap.saved_path is not None:
+                    record.metadata["settlement_screenshot_path"] = str(cap.saved_path.resolve())
             except Exception as exc:
                 logger.warning("Post-copilot screenshot failed: %s", exc)
+            record.metadata["copilot_id"] = copilot_id
+            record.metadata["stage_label"] = stage_label
 
             if summary.stopped:
                 msg = f"⏹️ 抄作业任务 [{record.task_id}] {stage_label} (#{copilot_id}) 已中止（耗时 {summary.duration_seconds:.1f}s）。"
@@ -774,8 +778,11 @@ class ArknightsPlugin(GamePlugin):
                     interval_s=0.7,
                 )
                 images.append(ImageAttachment(data=cap.vision_jpeg_bytes, mime_type="image/jpeg", label="daily_end"))
+                if cap.saved_path is not None:
+                    record.metadata["settlement_screenshot_path"] = str(cap.saved_path.resolve())
             except Exception:
                 pass
+            record.metadata["daily_tasks"] = list(task_names)
 
             if summary.stopped:
                 msg = f"⏹️ 日常任务 [{record.task_id}] 已中止（耗时 {summary.duration_seconds:.1f}s）。"

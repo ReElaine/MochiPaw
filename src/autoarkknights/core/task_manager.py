@@ -32,6 +32,7 @@ class TaskRecord:
     result_summary: str = ""
     error: str = ""
     progress_log: list[str] = field(default_factory=list)
+    metadata: dict[str, Any] = field(default_factory=dict)
 
     def add_progress(self, msg: str) -> None:
         stamp = time.strftime("%H:%M:%S")
@@ -44,7 +45,7 @@ class TaskRecord:
         if self.started_at is not None:
             end = self.finished_at if self.finished_at is not None else time.time()
             elapsed = round(end - self.started_at, 2)
-        return {
+        out: dict[str, Any] = {
             "task_id": self.task_id,
             "name": self.name,
             "session_id": self.session_id,
@@ -54,10 +55,14 @@ class TaskRecord:
             "error": self.error,
             "recent_progress": self.progress_log[-8:],
         }
+        if self.metadata:
+            out["metadata"] = dict(self.metadata)
+        return out
 
 
 TaskRunner = Callable[[TaskRecord, asyncio.Event], Awaitable[str]]
 CancelHook = Callable[[], None]
+TaskCompletionListener = Callable[[TaskRecord, bool], Awaitable[None]]
 
 
 class TaskManager:
@@ -71,6 +76,20 @@ class TaskManager:
         self._async_tasks: dict[str, asyncio.Task[None]] = {}
         self._cancel_events: dict[str, asyncio.Event] = {}
         self._cancel_hooks: dict[str, CancelHook] = {}
+        self._active_waiters: dict[str, int] = {}
+        self._observed_finished: set[str] = set()
+        self._completion_listeners: list[TaskCompletionListener] = []
+
+    def add_completion_listener(self, listener: TaskCompletionListener) -> None:
+        """Register an async callback invoked as listener(record, awaited_by_waiter) when any task finishes."""
+        if listener not in self._completion_listeners:
+            self._completion_listeners.append(listener)
+
+    def is_task_awaited(self, task_id: str) -> bool:
+        return self._active_waiters.get(task_id, 0) > 0
+
+    def was_finished_observed_by_waiter(self, task_id: str) -> bool:
+        return task_id in self._observed_finished
 
     def active_task(self) -> TaskRecord | None:
         if self._active_exclusive_id is None:
@@ -148,11 +167,21 @@ class TaskManager:
                     pass
             finally:
                 record.finished_at = time.time()
+                awaited = self._active_waiters.get(task_id, 0) > 0
                 if self._active_exclusive_id == task_id:
                     self._active_exclusive_id = None
                 self._async_tasks.pop(task_id, None)
                 self._cancel_events.pop(task_id, None)
                 self._cancel_hooks.pop(task_id, None)
+                if self._completion_listeners:
+                    for listener in list(self._completion_listeners):
+                        async def _dispatch(cb: TaskCompletionListener = listener, rec: TaskRecord = record, aw: bool = awaited) -> None:
+                            try:
+                                await cb(rec, aw)
+                            except Exception:
+                                logger.exception("Task completion listener failed for %s", rec.task_id)
+
+                        asyncio.create_task(_dispatch(), name=f"autoark:done:{task_id}")
 
         task = asyncio.create_task(_wrapper(), name=f"autoark:{task_id}")
         self._async_tasks[task_id] = task
@@ -175,17 +204,27 @@ class TaskManager:
         if rec is None:
             return None, False
         if rec.status not in (TaskStatus.PENDING, TaskStatus.RUNNING):
+            self._observed_finished.add(target_id)
             return rec, True
 
         atask = self._async_tasks.get(target_id)
         if atask is None or atask.done():
+            self._observed_finished.add(target_id)
             return rec, True
 
+        self._active_waiters[target_id] = self._active_waiters.get(target_id, 0) + 1
         try:
             await asyncio.wait_for(asyncio.shield(atask), timeout=max(1.0, float(timeout_seconds)))
+            self._observed_finished.add(target_id)
             return rec, True
         except asyncio.TimeoutError:
             return rec, False
+        finally:
+            remaining = self._active_waiters.get(target_id, 1) - 1
+            if remaining <= 0:
+                self._active_waiters.pop(target_id, None)
+            else:
+                self._active_waiters[target_id] = remaining
 
     async def cancel_task(self, task_id: str | None = None) -> tuple[bool, str]:
         target_id = task_id or self._active_exclusive_id

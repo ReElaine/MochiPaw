@@ -1,0 +1,37 @@
+---
+name: arknights-automation
+description: General-purpose Arknights automation workflow using AutoArkKnights MCP tools for emulator control, visual/OCR stage navigation, PRTS copilot search/execution (normal/EX/S/H/challenge modes), daily routines, and post-task settlement inspection.
+---
+
+# Arknights Automation Workflow
+
+Follow this general, activity-agnostic procedure whenever the user asks to clear stages, run PRTS copilots, check game status, or execute daily routines.
+
+## 1. Preflight Check
+1. Call `emulator_status` to check MuMu 12 / ADB readiness, foreground app, and whether `MAA.exe` is running.
+2. If ADB is not connected or Arknights is not in the foreground, call `emulator_start(launch_game=True)`.
+3. Before long multi-stage or daily runs, call `system_time_and_schedule` to ensure no imminent conflict with the scheduled Windows MAA task.
+
+## 2. Visual + OCR Stage Navigation (Activity-Agnostic)
+1. Call `screen_capture` (default returns annotated grid image + clustered WinRT OCR items).
+2. Read the screenshot visually AND check the `ocr` list to identify the current screen and the exact target button.
+3. Prefer `screen_tap_text(text=...)` when the target has a clear label (for example, `终端`, `OS-EX-1`, `开始行动`). When multiple entries exist or OCR doesn't label an icon, use `screen_tap(x, y, normalized=True)` using the grid coordinates.
+4. For scrollable maps or horizontally distributed stage nodes, use `screen_swipe` and re-capture until the target stage code is visible.
+5. Never assume fixed menu layouts across events — always reason from the live screenshot.
+
+## 3. PRTS Copilot Search & Execution
+1. Call `arknights_search_copilot(stage=...)` with the stage code (e.g. `OS-10`, `OS-EX-1`, `OS-EX-8 突袭`, `H12-4`).
+2. Inspect `filter_applied`, `difficulty` (`普通+突袭` / `仅突袭` / `仅普通`), `operators`, `groups`, `rating_level`, and `views`.
+   - For challenge mode (突袭), pick a copilot whose `difficulty` is `普通+突袭` or `仅突袭` and verify the game UI is switched to challenge mode before starting.
+3. Confirm via screenshot that the game is on the target stage's preparation screen (with `开始行动` visible and proxy battle unchecked).
+4. Call `arknights_run_copilot(copilot_id=..., stage_label=...)`.
+5. Choose how to follow up:
+   - For a quick single check or immediate chaining, you may call `task_wait(timeout_seconds=180)` (and repeat if still running), OR
+   - Inform the user briefly that the background battle has started and finish your turn — the bridge service will automatically reverse-wake this conversation with the settlement screenshot path as soon as the battle finishes.
+
+## 4. Handling `[系统后台任务完成回调]`
+1. Use `read_file` on the provided `结算截图路径` to visually verify the outcome (3-star clear, 2-star/failure, connection dialog, or unexpected screen).
+2. If it failed or got stuck:
+   - Call `arknights_read_logs(only_errors=True)` to diagnose the cause (missing operator, deployment failure, network popup).
+   - If the user asked for automatic retry / multi-stage push, pick an alternate copilot or recover the UI and continue.
+3. If the user's goal is complete or requires a decision (e.g. sanity depleted, repeated failures), send a concise Chinese summary; call `qq_send_image` if you want to send a specific screenshot (otherwise the bridge attaches the settlement screenshot automatically when no new task is running).

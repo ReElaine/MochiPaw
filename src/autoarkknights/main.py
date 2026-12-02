@@ -9,6 +9,9 @@ from pathlib import Path
 
 from autoarkknights.bot.onebot_v11 import IncomingQQMessage, OneBotV11Server, download_qq_images
 from autoarkknights.bot.router import MessageRouter
+from autoarkknights.bridge.agy_runner import resolve_agy_binary
+from autoarkknights.bridge.plugin_installer import install_agy_plugin
+from autoarkknights.bridge.service import AgyQQBridgeService
 from autoarkknights.config import AppConfig, load_config
 from autoarkknights.core.agent import GameAgent
 from autoarkknights.core.registry import ToolRegistry
@@ -129,6 +132,10 @@ def run_check(config: AppConfig) -> int:
     print(f"OneBot WS    : ws://{config.onebot.host}:{config.onebot.port}{config.onebot.ws_path}")
     print(f"Access Token : {'已配置' if config.onebot.access_token else '未配置（建议设置强随机 Token）'}")
     print(f"QQ 白名单    : users={config.onebot.allowed_users}, groups={config.onebot.allowed_groups}")
+    print(f"QQ 官方 Bot  : app_id={'已配置' if config.qq_official.app_id else '未配置'}, sandbox={config.qq_official.sandbox}, allowed_openids={config.qq_official.allowed_openids}")
+    agy_path = resolve_agy_binary(config.agy_bridge.agy_bin)
+    agy_found = Path(agy_path).is_file() or (agy_path != config.agy_bridge.agy_bin)
+    print(f"AGY CLI      : {agy_path} ({'OK' if agy_found else '未找到，请先安装 agy CLI'})")
     print(f"Mock 模式    : {config.arknights.mock_mode}")
 
     checks = [
@@ -188,6 +195,18 @@ async def run_mcp(
         await registry.shutdown_all()
 
 
+async def run_agy_qq(config: AppConfig) -> None:
+    service = AgyQQBridgeService(config=config)
+    await service.start()
+    stop_event = asyncio.Event()
+    try:
+        await stop_event.wait()
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        logger.info("Received stop signal; shutting down AGY-QQ bridge...")
+    finally:
+        await service.stop()
+
+
 def _setup_logging(level_name: str) -> None:
     level = getattr(logging, level_name.upper(), logging.INFO)
     logging.basicConfig(
@@ -201,12 +220,12 @@ def _setup_logging(level_name: str) -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="autoarkknights",
-        description="AutoArkKnights — 通用游戏自动化 MCP Server & OneBot v11 QQ 助手",
+        description="AutoArkKnights — 通用游戏自动化 MCP Server、AGY × 官方 QQ Bot 桥接与 OneBot v11 助手",
     )
     parser.add_argument(
         "command",
-        choices=["mcp", "serve", "cli", "check"],
-        help="mcp: 启动通用 MCP Server (推荐接入 DSH / AstrBot / Codex / Claude Code); serve: 独立 OneBot v11 QQ 服务; cli: 本地终端调试; check: 环境自检",
+        choices=["mcp", "agy-qq", "install-agy-plugin", "serve", "cli", "check"],
+        help="agy-qq: 启动常驻官方 QQ Bot + 本地 HTTP MCP + 按需唤起 agy 桥接（含反向回调）; install-agy-plugin: 安装 AGY 插件并写入 CLI MCP 权限; mcp: 启动通用 MCP Server; serve: 独立 OneBot v11; cli: 本地调试; check: 环境自检",
     )
     parser.add_argument(
         "-c",
@@ -229,13 +248,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--port", type=int, default=8765, help="仅用于 mcp --transport http：监听端口")
     parser.add_argument("--path", default="/mcp", help="仅用于 mcp --transport http：MCP HTTP 路径")
     parser.add_argument("--token", default="", help="仅用于 mcp --transport http：Bearer 鉴权 Token（也可设 MCP_AUTH_TOKEN）")
+    parser.add_argument(
+        "--plugin-mode",
+        choices=["http", "stdio"],
+        default="http",
+        help="仅用于 install-agy-plugin：http（默认，配合 agy-qq 常驻本地 MCP）或 stdio（独立使用 AGY 插件）",
+    )
+    parser.add_argument(
+        "--skip-cli-permissions",
+        action="store_true",
+        help="仅用于 install-agy-plugin：跳过自动向 ~/.gemini/antigravity-cli/settings.json 写入 MCP 白名单",
+    )
     args = parser.parse_args(argv)
 
     config_path = Path(args.config)
     if not config_path.is_file():
         if args.mock and Path("config.example.yaml").is_file():
             config_path = Path("config.example.yaml")
-        elif args.command == "mcp" and Path("config.example.yaml").is_file():
+        elif args.command in ("mcp", "install-agy-plugin") and Path("config.example.yaml").is_file():
             config_path = Path("config.example.yaml")
 
     config = load_config(config_path)
@@ -245,6 +275,22 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "check":
         return run_check(config)
+    if args.command == "install-agy-plugin":
+        info = install_agy_plugin(
+            config=config,
+            config_path=config_path,
+            mode=args.plugin_mode,
+            configure_cli_permissions=not args.skip_cli_permissions,
+        )
+        print(f"✅ AGY 插件已安装至: {info['plugin_dir']} (mode={info['mcp_mode']})")
+        if info.get("cli_settings_updated"):
+            print(f"✅ 已更新 AGY CLI 权限配置: {info['cli_settings_path']}")
+            if info["added_permissions"]:
+                print(f"   新增放行规则: {', '.join(info['added_permissions'])}")
+        return 0
+    if args.command == "agy-qq":
+        asyncio.run(run_agy_qq(config))
+        return 0
     if args.command == "mcp":
         asyncio.run(
             run_mcp(

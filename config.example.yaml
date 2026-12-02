@@ -73,3 +73,47 @@ runtime:
   data_dir: "data"
   screenshot_dir: "data\\screenshots"
   log_level: "INFO"
+
+# 官方 QQ 机器人（WebSocket 私聊 C2C 模式，配合 autoarkknights agy-qq 使用）
+qq_official:
+  # 在 QQ 开放平台 -> 开发管理中获取（也可用环境变量 QQ_BOT_APP_ID / QQ_BOT_CLIENT_SECRET）
+  app_id: "${QQ_BOT_APP_ID:-}"
+  client_secret: "${QQ_BOT_CLIENT_SECRET:-}"
+  # 若使用沙箱环境改为 true
+  sandbox: false
+  # 允许控制机器人的 user_openid 白名单；首次留空启动后给机器人发消息会在控制台打印你的 openid，复制填入即可锁死白名单
+  allowed_openids: []
+  # 被动回复 msg_id 有效窗口（秒）；超时后自动回退为主动消息
+  passive_reply_window_seconds: 280
+  # 接收用户私聊发来图片的缓存目录
+  inbound_media_dir: "data\\qq_inbound"
+
+# Antigravity CLI (agy) 按需唤起 + 本地 HTTP MCP + 后台任务反向回调配置
+agy_bridge:
+  # agy 可执行文件（留 "agy" 会自动查找 PATH 及 %LOCALAPPDATA%\agy\bin\agy.exe）
+  agy_bin: "agy"
+  # agy 启动时的工作目录（建议设为 AutoArkKnights 项目根目录）
+  workdir: "."
+  # 可选：固定模型 slug（留空使用 agy 默认模型，例如 gemini-3.6-pro 等，运行 agy models 查看）
+  model: ""
+  # 可选：推理深度（low / medium / high / xhigh / max）
+  effort: ""
+  # agy 执行模式（推荐 auto，配合 install-agy-plugin 自动写入 mcp(autoarkknights/*) 白名单）
+  mode: "auto"
+  # 是否跳过所有权限检查（不推荐，默认 false；建议仅用 permissions.allow 白名单）
+  dangerously_skip_permissions: false
+  # agy 热会话空闲超时（秒）：有消息时按需启动、无消息超过此时间自动退出释放资源，下次自动 --conversation 续聊
+  idle_timeout_seconds: 600
+  # 单轮 agy 回复最大等待时间（秒）
+  turn_timeout_seconds: 600
+  # 常驻本地 Streamable HTTP MCP 监听配置（供 agy 零冷启动连接并持久化后台 MAA 任务）
+  mcp_host: "127.0.0.1"
+  mcp_port: 8765
+  mcp_path: "/mcp"
+  mcp_token: ""
+  # 后台任务（抄作业/日常）结束时，若 agy 未在 task_wait 中等待，则自动反向唤起 agy 验图并汇报/续推
+  reverse_wakeup_enabled: true
+  # 熔断上限：无用户新指令时最多连续自动反向唤起次数（每次用户发新消息重置）
+  max_auto_callbacks: 8
+  # 会话持久化文件（记录 openid -> agy conversation_id）
+  sessions_file: "data\\agy_sessions.json"

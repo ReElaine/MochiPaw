@@ -1,0 +1,419 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+import websockets
+
+from autoarkknights.bot.qq_official import INTENT_GROUP_AND_C2C_EVENT, OP_DISPATCH, OP_HELLO, OP_IDENTIFY
+from autoarkknights.bridge.agy_runner import AgyRunner
+from autoarkknights.bridge.plugin_installer import install_agy_plugin
+from autoarkknights.bridge.service import AgyQQBridgeService
+from autoarkknights.config import AgyBridgeConfig, AppConfig, ArknightsConfig, QQOfficialConfig, RuntimeConfig
+from autoarkknights.core.task_manager import TaskRecord
+from autoarkknights.core.types import SessionContext
+
+
+MOCK_AGY_SCRIPT = r"""
+import json, sys, urllib.request
+
+args = sys.argv[1:]
+conv_id = "conv-new-001"
+if "--conversation" in args:
+    idx = args.index("--conversation")
+    if idx + 1 < len(args):
+        conv_id = args[idx + 1]
+
+mcp_url = ""
+if "--mock-mcp-url" in args:
+    idx = args.index("--mock-mcp-url")
+    if idx + 1 < len(args):
+        mcp_url = args[idx + 1]
+
+print(json.dumps({"event": "init", "conversation_id": conv_id, "init": {"cwd": ".", "tools": ["screen_capture"]}}), flush=True)
+
+turn = 0
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    if msg.get("event") != "user":
+        continue
+    turn += 1
+    content = (msg.get("message") or {}).get("content", "")
+
+    if mcp_url and "截屏" in content:
+        req_body = json.dumps({
+            "jsonrpc": "2.0",
+            "id": turn,
+            "method": "tools/call",
+            "params": {"name": "screen_capture", "arguments": {"send_to_qq": True, "draw_grid": False, "include_ocr": False}},
+        }).encode("utf-8")
+        req = urllib.request.Request(mcp_url, data=req_body, headers={"Content-Type": "application/json"}, method="POST")
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=10) as resp:
+            resp.read()
+        print(json.dumps({"event": "step_update", "step_update": {"conversation_id": conv_id, "step_index": 1, "state": "DONE", "step_type": "tool", "tool_name": "screen_capture"}}), flush=True)
+        reply = f"已通过MCP截屏完成（turn={turn}, conv={conv_id}）"
+    elif "[系统后台任务完成回调]" in content:
+        has_shot = "结算截图路径:" in content
+        reply = f"已收到后台回调并验图（has_shot={has_shot}, conv={conv_id}）"
+    else:
+        reply = f"AGY回复: {content} (turn={turn}, conv={conv_id})"
+
+    print(json.dumps({
+        "event": "result",
+        "result": {
+            "conversation_id": conv_id,
+            "status": "SUCCESS",
+            "response": reply,
+            "duration_seconds": 0.05,
+            "num_turns": turn,
+        },
+    }), flush=True)
+"""
+
+
+class _MockQQPlatform:
+    """In-process mock Official QQ Bot HTTP API + WebSocket Gateway."""
+
+    def __init__(self, fail_passive_once: bool = False) -> None:
+        self.fail_passive_once = fail_passive_once
+        self._failed_passive_already = False
+        self.sent_messages: list[dict[str, Any]] = []
+        self.uploaded_files: list[dict[str, Any]] = []
+        self.identified_payloads: list[dict[str, Any]] = []
+        self._http_server: asyncio.AbstractServer | None = None
+        self._ws_server: Any = None
+        self.http_port: int = 0
+        self.ws_port: int = 0
+        self._ws_client: Any = None
+        self.ws_ready = asyncio.Event()
+
+    async def start(self) -> None:
+        self._ws_server = await websockets.serve(self._handle_ws, "127.0.0.1", 0)
+        self.ws_port = self._ws_server.sockets[0].getsockname()[1]
+        self._http_server = await asyncio.start_server(self._handle_http, "127.0.0.1", 0)
+        self.http_port = self._http_server.sockets[0].getsockname()[1]
+
+    async def stop(self) -> None:
+        if self._ws_server is not None:
+            self._ws_server.close()
+            await self._ws_server.wait_closed()
+        if self._http_server is not None:
+            self._http_server.close()
+            await self._http_server.wait_closed()
+
+    async def _handle_ws(self, ws: Any) -> None:
+        self._ws_client = ws
+        await ws.send(json.dumps({"op": OP_HELLO, "d": {"heartbeat_interval": 60000}}))
+        try:
+            async for raw in ws:
+                frame = json.loads(raw)
+                if frame.get("op") == OP_IDENTIFY:
+                    self.identified_payloads.append(frame["d"])
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "op": OP_DISPATCH,
+                                "s": 1,
+                                "t": "READY",
+                                "d": {"session_id": "mock-sess-1", "user": {"username": "AutoArkTestBot"}},
+                            }
+                        )
+                    )
+                    self.ws_ready.set()
+        except Exception:
+            pass
+
+    async def push_c2c_event(self, msg_id: str, openid: str, content: str, seq: int = 2) -> None:
+        assert self._ws_client is not None
+        await self._ws_client.send(
+            json.dumps(
+                {
+                    "op": OP_DISPATCH,
+                    "s": seq,
+                    "t": "C2C_MESSAGE_CREATE",
+                    "d": {
+                        "id": msg_id,
+                        "content": content,
+                        "author": {"user_openid": openid},
+                    },
+                }
+            )
+        )
+
+    async def _handle_http(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            raw_head = await reader.readuntil(b"\r\n\r\n")
+            lines = raw_head.decode("iso-8859-1").split("\r\n")
+            method, target = lines[0].split(" ")[:2]
+            path = urlsplit(target).path
+            headers: dict[str, str] = {}
+            for ln in lines[1:]:
+                if ":" in ln:
+                    k, v = ln.split(":", 1)
+                    headers[k.strip().lower()] = v.strip()
+            clen = int(headers.get("content-length", "0"))
+            body = await reader.readexactly(clen) if clen > 0 else b""
+            payload = json.loads(body.decode("utf-8")) if body else {}
+
+            status = 200
+            resp_obj: dict[str, Any] = {}
+            if path == "/app/getAppAccessToken":
+                resp_obj = {"access_token": "tok_mock_123", "expires_in": "7200"}
+            elif path == "/gateway":
+                resp_obj = {"url": f"ws://127.0.0.1:{self.ws_port}"}
+            elif path.endswith("/files"):
+                self.uploaded_files.append({"path": path, "payload": payload})
+                resp_obj = {"file_info": f"file_info_{len(self.uploaded_files)}"}
+            elif path.endswith("/messages"):
+                if self.fail_passive_once and not self._failed_passive_already and payload.get("msg_id"):
+                    self._failed_passive_already = True
+                    status = 400
+                    resp_obj = {"code": 40054005, "message": "msg_id expired"}
+                else:
+                    self.sent_messages.append({"path": path, "payload": payload})
+                    resp_obj = {"id": f"sent_{len(self.sent_messages)}"}
+            else:
+                status = 404
+                resp_obj = {"error": f"unknown path {path}"}
+
+            resp_bytes = json.dumps(resp_obj, ensure_ascii=False).encode("utf-8")
+            reason = "OK" if status == 200 else "Bad Request"
+            head = (
+                f"HTTP/1.1 {status} {reason}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Content-Length: {len(resp_bytes)}\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("ascii")
+            writer.write(head + resp_bytes)
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+
+class AgyQQBridgeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_plugin_installer_http_and_cli_permissions(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            cli_dir = home / ".gemini" / "antigravity-cli"
+            cli_dir.mkdir(parents=True)
+            # Pre-existing settings must be preserved
+            (cli_dir / "settings.json").write_text(
+                json.dumps({"theme": "dark", "permissions": {"allow": ["command(git status)"]}}),
+                encoding="utf-8",
+            )
+
+            cfg = AppConfig(
+                runtime=RuntimeConfig(data_dir=str(root / "data"), screenshot_dir=str(root / "data" / "screenshots")),
+                agy_bridge=AgyBridgeConfig(mcp_host="127.0.0.1", mcp_port=8799, mcp_path="/mcp"),
+            )
+            info = install_agy_plugin(cfg, config_path=root / "config.yaml", mode="http", home_dir=home)
+            pdir = Path(info["plugin_dir"])
+            self.assertTrue((pdir / "plugin.json").is_file())
+            self.assertTrue((pdir / "rules" / "AGENTS.md").is_file())
+            self.assertTrue((pdir / "skills" / "arknights-automation" / "SKILL.md").is_file())
+
+            mcp_json = json.loads((pdir / "mcp_config.json").read_text(encoding="utf-8"))
+            self.assertEqual(mcp_json["mcpServers"]["autoarkknights"]["url"], "http://127.0.0.1:8799/mcp")
+
+            settings = json.loads((cli_dir / "settings.json").read_text(encoding="utf-8"))
+            self.assertEqual(settings["theme"], "dark")
+            self.assertIn("command(git status)", settings["permissions"]["allow"])
+            self.assertIn("mcp(autoarkknights/*)", settings["permissions"]["allow"])
+            # Idempotent on second install
+            info2 = install_agy_plugin(cfg, config_path=root / "config.yaml", mode="http", home_dir=home)
+            self.assertEqual(info2["added_permissions"], [])
+
+    async def test_agy_runner_stream_json_resume_and_idle_close(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mock_script = root / "mock_agy.py"
+            mock_script.write_text(MOCK_AGY_SCRIPT, encoding="utf-8")
+
+            sessions_file = root / "agy_sessions.json"
+            cfg = AgyBridgeConfig(
+                workdir=str(root),
+                idle_timeout_seconds=0,  # Close process right after each turn
+                sessions_file=str(sessions_file),
+            )
+            runner = AgyRunner(cfg, command_override=[sys.executable, str(mock_script)])
+            try:
+                r1 = await runner.ask("user_a", "你好")
+                self.assertTrue(r1.ok)
+                self.assertEqual(r1.conversation_id, "conv-new-001")
+                self.assertIn("你好", r1.response)
+                await asyncio.sleep(0.15)
+                self.assertFalse(runner.is_process_warm("user_a"))
+                self.assertTrue(sessions_file.is_file())
+
+                # New runner instance reloads persisted conversation_id and resumes via --conversation
+                runner2 = AgyRunner(cfg, command_override=[sys.executable, str(mock_script)])
+                try:
+                    self.assertEqual(runner2.get_conversation_id("user_a"), "conv-new-001")
+                    r2 = await runner2.ask("user_a", "继续上一轮")
+                    self.assertTrue(r2.ok)
+                    self.assertIn("conv=conv-new-001", r2.response)
+                finally:
+                    await runner2.shutdown()
+            finally:
+                await runner.shutdown()
+
+    async def test_qq_official_ws_bridge_end_to_end_and_reverse_wakeup(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mock_script = root / "mock_agy.py"
+            mock_script.write_text(MOCK_AGY_SCRIPT, encoding="utf-8")
+
+            platform = _MockQQPlatform(fail_passive_once=True)
+            await platform.start()
+            try:
+                cfg = AppConfig(
+                    arknights=ArknightsConfig(
+                        enabled=True,
+                        mock_mode=True,
+                        copilot_cache_dir=str(root / "data" / "copilots"),
+                    ),
+                    runtime=RuntimeConfig(
+                        data_dir=str(root / "data"),
+                        screenshot_dir=str(root / "data" / "screenshots"),
+                    ),
+                    qq_official=QQOfficialConfig(
+                        app_id="1020001",
+                        client_secret="secret_abc",
+                        allowed_openids=["OPENID_USER_1"],
+                        inbound_media_dir=str(root / "data" / "qq_inbound"),
+                        api_base_url=f"http://127.0.0.1:{platform.http_port}",
+                        token_url=f"http://127.0.0.1:{platform.http_port}/app/getAppAccessToken",
+                    ),
+                    agy_bridge=AgyBridgeConfig(
+                        workdir=str(root),
+                        idle_timeout_seconds=60,
+                        mcp_host="127.0.0.1",
+                        mcp_port=0,
+                        mcp_path="/mcp",
+                        reverse_wakeup_enabled=True,
+                        max_auto_callbacks=1,
+                        sessions_file=str(root / "data" / "agy_sessions.json"),
+                    ),
+                )
+
+                # Start service, then point mock agy script at the live bound MCP HTTP port
+                service = AgyQQBridgeService(cfg, agy_command_override=[sys.executable, str(mock_script)])
+                await service.start()
+                mcp_url = f"http://127.0.0.1:{service.mcp_server.bound_port}/mcp"
+                service.agy._command_override = [sys.executable, str(mock_script), "--mock-mcp-url", mcp_url]
+
+                try:
+                    await asyncio.wait_for(platform.ws_ready.wait(), timeout=5.0)
+                    self.assertEqual(len(platform.identified_payloads), 1)
+                    self.assertEqual(platform.identified_payloads[0]["intents"], INTENT_GROUP_AND_C2C_EVENT)
+                    self.assertEqual(platform.identified_payloads[0]["token"], "QQBot tok_mock_123")
+
+                    # 1. Quick command /status (first passive fails -> auto-retries as active without msg_id!)
+                    await platform.push_c2c_event("msg_status_1", "OPENID_USER_1", "/status", seq=2)
+                    # Duplicate msg_id should be ignored
+                    await platform.push_c2c_event("msg_status_1", "OPENID_USER_1", "/status", seq=3)
+
+                    for _ in range(40):
+                        if len(platform.sent_messages) >= 1:
+                            break
+                        await asyncio.sleep(0.05)
+                    self.assertEqual(len(platform.sent_messages), 1)
+                    self.assertIn("AGY 会话", platform.sent_messages[0]["payload"]["content"])
+                    self.assertNotIn("msg_id", platform.sent_messages[0]["payload"])  # Fell back to active!
+                    self.assertFalse(service.agy.is_process_warm("OPENID_USER_1"))  # Quick cmd didn't wake AGY!
+
+                    # 2. User asks to capture screenshot -> wakes AGY -> calls HTTP MCP screen_capture(send_to_qq=True)
+                    await platform.push_c2c_event("msg_cap_2", "OPENID_USER_1", "帮我截屏看看", seq=4)
+                    for _ in range(60):
+                        if len(platform.sent_messages) >= 3 and len(platform.uploaded_files) >= 1:
+                            break
+                        await asyncio.sleep(0.05)
+                    self.assertGreaterEqual(len(platform.uploaded_files), 1)
+                    self.assertEqual(platform.uploaded_files[0]["payload"]["file_type"], 1)
+                    self.assertEqual(platform.sent_messages[-1]["payload"]["msg_type"], 7)
+                    self.assertEqual(service.agy.get_conversation_id("OPENID_USER_1"), "conv-new-001")
+
+                    # 3. Background task completes while AGY is idle -> Reverse-Wakeup AGY + auto-send settlement shot!
+                    shot_path = root / "data" / "screenshots" / "settlement_test.png"
+                    shot_path.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 64)
+
+                    async def _fake_copilot(rec: TaskRecord, _ev: asyncio.Event) -> str:
+                        await asyncio.sleep(0.05)
+                        rec.metadata["settlement_screenshot_path"] = str(shot_path)
+                        rec.metadata["qq_openid"] = "OPENID_USER_1"
+                        return "✅ 抄作业 OS-EX-8 已完成"
+
+                    before_msgs = len(platform.sent_messages)
+                    service.task_manager.start_background_task(
+                        name="抄作业 OS-EX-8",
+                        runner=_fake_copilot,
+                        ctx=SessionContext(session_id="mcp:agy-qq"),
+                    )
+
+                    for _ in range(80):
+                        if len(platform.sent_messages) >= before_msgs + 2:
+                            break
+                        await asyncio.sleep(0.05)
+                    callback_text_msg = platform.sent_messages[before_msgs]["payload"]["content"]
+                    self.assertIn("已收到后台回调并验图（has_shot=True, conv=conv-new-001）", callback_text_msg)
+                    # Auto-attached settlement image
+                    self.assertEqual(platform.sent_messages[before_msgs + 1]["payload"]["msg_type"], 7)
+
+                    # 4. Circuit breaker: max_auto_callbacks=1 already used -> next task falls back to direct push
+                    before_msgs2 = len(platform.sent_messages)
+
+                    async def _fake_copilot_2(rec: TaskRecord, _ev: asyncio.Event) -> str:
+                        await asyncio.sleep(0.05)
+                        rec.metadata["qq_openid"] = "OPENID_USER_1"
+                        return "第二次完成"
+
+                    service.task_manager.start_background_task(
+                        name="抄作业 OS-EX-9",
+                        runner=_fake_copilot_2,
+                        ctx=SessionContext(session_id="mcp:agy-qq"),
+                    )
+                    for _ in range(60):
+                        if len(platform.sent_messages) >= before_msgs2 + 1:
+                            break
+                        await asyncio.sleep(0.05)
+                    self.assertIn("熔断保护", platform.sent_messages[before_msgs2]["payload"]["content"])
+
+                    # 5. Re-entrancy guard: if task_wait is actively awaiting, do NOT fire reverse-wakeup or direct push!
+                    service._auto_callback_counts["OPENID_USER_1"] = 0
+                    before_msgs3 = len(platform.sent_messages)
+
+                    async def _awaited_task(rec: TaskRecord, _ev: asyncio.Event) -> str:
+                        await asyncio.sleep(0.12)
+                        rec.metadata["qq_openid"] = "OPENID_USER_1"
+                        return "被 task_wait 守候完成"
+
+                    rec3 = service.task_manager.start_background_task(
+                        name="守候任务",
+                        runner=_awaited_task,
+                        ctx=SessionContext(session_id="mcp:agy-qq"),
+                    )
+                    waited_rec, finished = await service.task_manager.wait_for_task(rec3.task_id, timeout_seconds=5.0)
+                    self.assertTrue(finished)
+                    self.assertEqual(waited_rec.task_id, rec3.task_id)
+                    await asyncio.sleep(0.2)
+                    self.assertEqual(len(platform.sent_messages), before_msgs3)  # Zero duplicate wakeup!
+                finally:
+                    await service.stop()
+            finally:
+                await platform.stop()
+
+
+if __name__ == "__main__":
+    unittest.main()
