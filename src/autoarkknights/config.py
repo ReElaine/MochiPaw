@@ -110,6 +110,8 @@ class QQOfficialConfig:
     passive_reply_window_seconds: int = 280
     inbound_media_dir: str = r"data\qq_inbound"
     markdown_mode: str = "auto"  # "auto" | "native" | "image" | "text"
+    streaming_enabled: bool = True  # Use QQ native C2C /stream_messages (replace + markdown)
+    stream_throttle_ms: int = 500  # Minimum 300ms per QQ Open Platform rate limits
     api_base_url: str = ""
     token_url: str = "https://bots.qq.com/app/getAppAccessToken"
 

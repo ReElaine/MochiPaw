@@ -165,6 +165,7 @@ class AgyTurnResult:
 
 
 StepCallback = Callable[[dict[str, Any]], Awaitable[None]]
+TextCallback = Callable[[str, str], Awaitable[None]]
 
 
 @dataclass
@@ -173,6 +174,7 @@ class _AcpTurnState:
     text_parts: list[str] = field(default_factory=list)
     tool_names: list[str] = field(default_factory=list)
     on_step: StepCallback | None = None
+    on_text: TextCallback | None = None
     superseded: bool = False
 
 
@@ -342,6 +344,16 @@ class _LiveAcpProcess:
                             txt = content.get("text") if isinstance(content, dict) else ""
                             if isinstance(txt, str) and txt:
                                 turn.text_parts.append(txt)
+                                if turn.on_text is not None and not turn.superseded:
+                                    full_so_far = "".join(turn.text_parts)
+
+                                    async def _run_text_cb(cb: TextCallback, delta: str, full: str) -> None:
+                                        try:
+                                            await cb(delta, full)
+                                        except Exception as exc:
+                                            logger.debug("ACP on_text callback error: %s", exc)
+
+                                    self._spawn_bg(_run_text_cb(turn.on_text, txt, full_so_far), name="agy:acp_text_cb")
                         elif ut in ("tool_call", "tool_call_update"):
                             tname = str(upd.get("title") or upd.get("toolName") or upd.get("toolCallId") or "").strip()
                             if tname and tname not in turn.tool_names:
@@ -1021,6 +1033,7 @@ class AgyRunner:
         live: _LiveAgyProcess,
         prompt: str,
         on_step: StepCallback | None = None,
+        on_text: TextCallback | None = None,
     ) -> AgyTurnResult:
         if live.proc.stdin is None or live.proc.stdout is None:
             raise RuntimeError("agy subprocess stdio pipes are unavailable.")
@@ -1070,6 +1083,11 @@ class AgyRunner:
                     delta = su.get("text_delta")
                     if isinstance(delta, str) and delta:
                         delta_parts.append(delta)
+                        if on_text is not None:
+                            try:
+                                await on_text(delta, "".join(delta_parts))
+                            except Exception as exc:
+                                logger.debug("on_text callback error: %s", exc)
                     tname = su.get("tool_name")
                     if isinstance(tname, str) and tname and tname not in tool_names:
                         tool_names.append(tname)
@@ -1104,6 +1122,7 @@ class AgyRunner:
         *,
         allow_steer: bool = True,
         on_step: StepCallback | None = None,
+        on_text: TextCallback | None = None,
     ) -> AgyTurnResult:
         live = await self._ensure_acp_session(session_key)
         if not allow_steer:
@@ -1113,7 +1132,7 @@ class AgyRunner:
 
         live.cancel_idle_timer()
         rid = live.alloc_rpc_id()
-        turn = _AcpTurnState(rpc_id=rid, on_step=on_step)
+        turn = _AcpTurnState(rpc_id=rid, on_step=on_step, on_text=on_text)
 
         prev = live.active_turn
         if prev is not None:
@@ -1220,6 +1239,7 @@ class AgyRunner:
         *,
         allow_steer: bool = True,
         on_step: StepCallback | None = None,
+        on_text: TextCallback | None = None,
     ) -> AgyTurnResult:
         if self.use_acp:
             return await self._ask_acp(
@@ -1227,6 +1247,7 @@ class AgyRunner:
                 prompt,
                 allow_steer=allow_steer,
                 on_step=on_step,
+                on_text=on_text,
             )
 
         lock = self._lock_for(session_key)
@@ -1243,7 +1264,7 @@ class AgyRunner:
                     self._processes[session_key] = live
 
                 try:
-                    result = await self._execute_turn_on_process(live, prompt, on_step=on_step)
+                    result = await self._execute_turn_on_process(live, prompt, on_step=on_step, on_text=on_text)
                 except Exception as exc:
                     # Drop dead/broken process
                     self._processes.pop(session_key, None)
@@ -1260,7 +1281,7 @@ class AgyRunner:
                         self._save_sessions()
                         live = await self._spawn_process(session_key=session_key, resume_conversation_id=None)
                         self._processes[session_key] = live
-                        result = await self._execute_turn_on_process(live, prompt, on_step=on_step)
+                        result = await self._execute_turn_on_process(live, prompt, on_step=on_step, on_text=on_text)
                     else:
                         raise
 

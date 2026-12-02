@@ -282,6 +282,7 @@ class AgyQQBridgeService:
                 "快捷指令（秒回不耗模型）：\n"
                 "• /model [序号|模型名|default] — 查看或热切换 AGY 模型\n"
                 "• /effort [low|medium|high|xhigh|default] — 调整推理深度\n"
+                "• /stream [on|off] — 开关 QQ 原生打字机流式回复\n"
                 "• /md [auto|native|image|text] — 切换 QQ Markdown 渲染模式\n"
                 "• /usage — 查看当前 AGY 模型配额\n"
                 "• /status — 查看后台挂机任务与 AGY 会话状态\n"
@@ -293,6 +294,23 @@ class AgyQQBridgeService:
             return await self._handle_model_command(msg.user_openid, rest)
         if head == "/effort":
             return await self._handle_effort_command(msg.user_openid, rest)
+        if head in ("/stream", "/streaming"):
+            arg_st = rest.strip().lower()
+            if not arg_st:
+                cur_on = "开启" if self.qq.effective_streaming_enabled else "关闭"
+                sup = self.qq.stream_messages_supported
+                sup_str = "已支持" if sup is True else ("平台未开放（已自动降级）" if sup is False else "待首次探测")
+                return (
+                    f"⚡ QQ 原生流式回复：当前{cur_on}（接口状态：{sup_str}）\n"
+                    "发送 /stream on 开启打字机流式输出，发送 /stream off 改为整段回复。"
+                )
+            if arg_st in ("on", "1", "true", "开", "开启"):
+                self.qq.set_streaming_enabled(True)
+                return "✅ 已开启 QQ 原生流式回复（将在下次回复时实时打字机输出，若平台不支持会自动降级）。"
+            if arg_st in ("off", "0", "false", "关", "关闭"):
+                self.qq.set_streaming_enabled(False)
+                return "✅ 已关闭 QQ 流式回复，改为整段 Markdown / 卡片图回复。"
+            return "⚠️ 参数无效，请使用：/stream on 或 /stream off"
         if head in ("/md", "/markdown"):
             arg_md = rest.strip().lower()
             if not arg_md:
@@ -321,9 +339,10 @@ class AgyQQBridgeService:
             warm = f"热进程在线（{proto_label} / {keep_mode}）" if self.agy.is_process_warm(msg.user_openid) else f"待命（{proto_label} / {keep_mode}）"
             cur_model = self.agy.effective_model(msg.user_openid) or "AGY 默认"
             cur_effort = self.agy.effective_effort(msg.user_openid) or "默认"
+            stream_lbl = "开启" if self.qq.effective_streaming_enabled else "关闭"
             lines = [
                 f"🧠 AGY 会话: {warm} | ID={conv_id[:12]}",
-                f"🤖 当前模型: {cur_model} | 推理深度: {cur_effort} | Markdown: {self.qq.effective_markdown_mode}",
+                f"🤖 当前模型: {cur_model} | 推理深度: {cur_effort} | 流式: {stream_lbl} | Markdown: {self.qq.effective_markdown_mode}",
                 f"🔄 自动回调计数: {self._auto_callback_counts.get(msg.user_openid, 0)}/{self.config.agy_bridge.max_auto_callbacks}",
             ]
             if active:
@@ -377,6 +396,7 @@ class AgyQQBridgeService:
             user_openid=msg.user_openid,
             prompt=prompt,
             reply_msg_id=msg.msg_id,
+            reply_event_id=msg.event_id,
             is_callback=False,
         )
 
@@ -475,6 +495,7 @@ class AgyQQBridgeService:
         user_openid: str,
         prompt: str,
         reply_msg_id: str | None = None,
+        reply_event_id: str = "",
         is_callback: bool = False,
         settlement_path: str = "",
     ) -> None:
@@ -485,6 +506,7 @@ class AgyQQBridgeService:
                 user_openid=user_openid,
                 prompt=prompt,
                 reply_msg_id=reply_msg_id,
+                reply_event_id=reply_event_id,
                 is_callback=False,
                 settlement_path=settlement_path,
                 allow_steer=True,
@@ -497,6 +519,7 @@ class AgyQQBridgeService:
                 user_openid=user_openid,
                 prompt=prompt,
                 reply_msg_id=reply_msg_id,
+                reply_event_id=reply_event_id,
                 is_callback=is_callback,
                 settlement_path=settlement_path,
                 allow_steer=False,
@@ -507,6 +530,7 @@ class AgyQQBridgeService:
         user_openid: str,
         prompt: str,
         reply_msg_id: str | None = None,
+        reply_event_id: str = "",
         is_callback: bool = False,
         settlement_path: str = "",
         allow_steer: bool = True,
@@ -519,10 +543,20 @@ class AgyQQBridgeService:
         seen_tools: list[str] = []
         hint_task: asyncio.Task[None] | None = None
 
+        stream = (
+            self.qq.open_c2c_stream(user_openid, reply_msg_id=reply_msg_id, event_id=reply_event_id)
+            if (not is_callback and self.qq.can_stream_c2c(user_openid, reply_msg_id))
+            else None
+        )
+
         async def _on_step(su: dict[str, Any]) -> None:
             tname = su.get("tool_name")
             if isinstance(tname, str) and tname and tname not in seen_tools:
                 seen_tools.append(tname)
+
+        async def _on_text(_delta: str, full_text: str) -> None:
+            if stream is not None and self._active_turn_token == my_token:
+                await stream.update(full_text)
 
         hint_delay = int(self.config.agy_bridge.progress_hint_seconds)
         if not is_callback and hint_delay > 0:
@@ -530,6 +564,8 @@ class AgyQQBridgeService:
                 try:
                     await asyncio.sleep(hint_delay)
                     if self._active_turn_token != my_token:
+                        return
+                    if stream is not None and stream.has_sent_chunks:
                         return
                     if seen_tools:
                         tools_str = "、".join(seen_tools[-3:])
@@ -550,9 +586,15 @@ class AgyQQBridgeService:
                 prompt,
                 allow_steer=allow_steer,
                 on_step=_on_step,
+                on_text=_on_text if stream is not None else None,
             )
         except Exception as exc:
             logger.exception("AGY turn execution failed for openid=%s", user_openid)
+            if stream is not None:
+                if stream.has_sent_chunks:
+                    await stream.complete()
+                else:
+                    stream.cancel()
             if self._active_turn_token == my_token:
                 await self.qq.send_c2c_text(
                     user_openid,
@@ -577,13 +619,27 @@ class AgyQQBridgeService:
                 queued_images = []
                 explicit_sent = False
 
-        # If a newer user message steered/took over this turn mid-flight, retire silently without spamming QQ
+        # Yield once so any just-spawned on_text task enters stream.update() before we finalize
+        if stream is not None:
+            await asyncio.sleep(0)
+
+        # If a newer user message steered/took over this turn mid-flight, close any open bubble cleanly & retire
         if result.superseded or not is_latest_turn:
+            if stream is not None:
+                if stream.has_sent_chunks:
+                    await stream.complete()
+                else:
+                    stream.cancel()
             logger.debug("Turn token=%d superseded by newer steering message; suppressing reply.", my_token)
             return
 
-        # If explicitly cancelled via /stop, stay silent (/stop already replied)
+        # If explicitly cancelled via /stop, close any open stream bubble cleanly & stay silent
         if result.cancelled:
+            if stream is not None:
+                if stream.has_sent_chunks:
+                    await stream.complete()
+                else:
+                    stream.cancel()
             logger.debug("Turn token=%d cancelled by user; suppressing reply.", my_token)
             return
 
@@ -597,7 +653,17 @@ class AgyQQBridgeService:
             err_part = result.error or f"status={result.status}"
             reply_text = f"⚠️ 执行出现异常（{err_part}）\n{reply_text}".strip()
 
-        if reply_text:
+        streamed_delivered = False
+        if stream is not None:
+            if result.ok and reply_text:
+                streamed_delivered = await stream.complete(reply_text)
+            else:
+                if stream.has_sent_chunks:
+                    await stream.complete()
+                else:
+                    stream.cancel()
+
+        if reply_text and not streamed_delivered:
             try:
                 await self.qq.send_c2c_markdown(user_openid, reply_text, reply_msg_id=reply_msg_id)
             except Exception as exc:

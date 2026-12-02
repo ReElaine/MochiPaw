@@ -95,6 +95,10 @@ qq_official:
   #   "image"  = 富格式回复直接渲染成高清 Markdown 卡片图，短句发美化纯文本
   #   "text"   = 全部转为去星号的美化纯文本
   markdown_mode: "auto"
+  # 启用 QQ 官方私聊原生流式 Markdown（POST /v2/users/{openid}/stream_messages，原地打字机刷新；不支持时自动无感降级）
+  streaming_enabled: true
+  # 流式刷新节流间隔（毫秒，官方建议 >= 500，最低 300）
+  stream_throttle_ms: 500
 
 # Antigravity CLI (agy) 常驻热启动 + 本地 HTTP MCP + 后台任务反向回调配置
 agy_bridge:

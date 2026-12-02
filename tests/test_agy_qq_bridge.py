@@ -112,12 +112,15 @@ for raw in sys.stdin:
 class _MockQQPlatform:
     """In-process mock Official QQ Bot HTTP API + WebSocket Gateway."""
 
-    def __init__(self, fail_passive_once: bool = False) -> None:
+    def __init__(self, fail_passive_once: bool = False, allow_stream_messages: bool = False) -> None:
         self.fail_passive_once = fail_passive_once
+        self.allow_stream_messages = allow_stream_messages
         self._failed_passive_already = False
         self.sent_messages: list[dict[str, Any]] = []
+        self.stream_frames: list[dict[str, Any]] = []
         self.uploaded_files: list[dict[str, Any]] = []
         self.identified_payloads: list[dict[str, Any]] = []
+        self._stream_counter: int = 0
         self._http_server: asyncio.AbstractServer | None = None
         self._ws_server: Any = None
         self.http_port: int = 0
@@ -202,6 +205,17 @@ class _MockQQPlatform:
             elif path.endswith("/files"):
                 self.uploaded_files.append({"path": path, "payload": payload})
                 resp_obj = {"file_info": f"file_info_{len(self.uploaded_files)}"}
+            elif path.endswith("/stream_messages"):
+                if not self.allow_stream_messages:
+                    status = 403
+                    resp_obj = {"code": 11253, "message": "ErrorCheckAppPrivilegeNotPass"}
+                else:
+                    self.stream_frames.append({"path": path, "payload": payload})
+                    sid = payload.get("stream_msg_id")
+                    if not sid:
+                        self._stream_counter += 1
+                        sid = f"stream_bubble_{self._stream_counter}"
+                    resp_obj = {"id": sid}
             elif path.endswith("/messages"):
                 if self.fail_passive_once and not self._failed_passive_already and payload.get("msg_id"):
                     self._failed_passive_already = True
@@ -829,6 +843,191 @@ for raw in sys.stdin:
                     self.assertIn("已中止", platform.sent_messages[-1]["payload"]["content"])
                     self.assertTrue(service.agy.is_process_warm("OPENID_ACP_1"))
                     self.assertEqual(service.agy._processes["OPENID_ACP_1"].proc.pid, pid_before)
+                finally:
+                    await service.stop()
+            finally:
+                await platform.stop()
+
+    async def test_acp_native_c2c_streaming_and_steer_finalize(self) -> None:
+        mock_stream_acp = r'''
+import json, sys, threading, time
+if hasattr(sys.stdin, "reconfigure"):
+    sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+write_lock = threading.Lock()
+state_lock = threading.Lock()
+session_id = "acp-stream-001"
+active_rid = None
+active_cancel = None
+
+def emit(obj):
+    with write_lock:
+        print(json.dumps(obj, ensure_ascii=False), flush=True)
+
+def emit_chunk(text):
+    emit({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {"sessionId": session_id, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}},
+    })
+
+def run_turn(rid, text, cancel_ev):
+    global active_rid
+    if "MULTI_CHUNK" in text:
+        for part in ("## 进度汇报\n", "第一段内容，", "第二段完整收尾喵！"):
+            if cancel_ev.is_set():
+                return
+            emit_chunk(part)
+            time.sleep(0.35)
+        if not cancel_ev.is_set():
+            emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+    elif "STEER_ME_MID_STREAM" in text:
+        emit_chunk("先开始说第一句，")
+        for _ in range(40):
+            if cancel_ev.is_set():
+                return
+            time.sleep(0.05)
+        emit_chunk("旧结尾")
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+    else:
+        emit_chunk(f"**已改道**：{text}")
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+    with state_lock:
+        if active_rid == rid:
+            active_rid = None
+
+for raw in sys.stdin:
+    s = raw.strip()
+    if not s:
+        continue
+    obj = json.loads(s)
+    method = obj.get("method")
+    rid = obj.get("id")
+    params = obj.get("params") or {}
+    if method == "initialize":
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {}}})
+    elif method in ("session/new", "session/resume"):
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": session_id}})
+    elif method in ("session/set_mode", "session/set_model", "session/set_config_option"):
+        emit({"jsonrpc": "2.0", "id": rid, "result": {}})
+    elif method == "session/prompt":
+        blocks = params.get("prompt") or []
+        txt = "".join(b.get("text", "") for b in blocks if isinstance(b, dict))
+        with state_lock:
+            if active_rid is not None and active_cancel is not None:
+                old_id = active_rid
+                active_cancel.set()
+                emit({"jsonrpc": "2.0", "id": old_id, "result": {"stopReason": "end_turn"}})
+            cancel_ev = threading.Event()
+            active_rid = rid
+            active_cancel = cancel_ev
+        threading.Thread(target=run_turn, args=(rid, txt, cancel_ev), daemon=True).start()
+'''
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            script = root / "mock_stream_acp.py"
+            script.write_text(mock_stream_acp, encoding="utf-8")
+
+            platform = _MockQQPlatform(allow_stream_messages=True)
+            await platform.start()
+            try:
+                cfg = AppConfig(
+                    arknights=ArknightsConfig(enabled=True, mock_mode=True, copilot_cache_dir=str(root / "copilots")),
+                    runtime=RuntimeConfig(data_dir=str(root / "data"), screenshot_dir=str(root / "shots")),
+                    qq_official=QQOfficialConfig(
+                        app_id="1020001",
+                        client_secret="secret_abc",
+                        allowed_openids=["OPENID_STRM_1"],
+                        inbound_media_dir=str(root / "inbound"),
+                        markdown_mode="auto",
+                        streaming_enabled=True,
+                        stream_throttle_ms=300,
+                        api_base_url=f"http://127.0.0.1:{platform.http_port}",
+                        token_url=f"http://127.0.0.1:{platform.http_port}/app/getAppAccessToken",
+                    ),
+                    agy_bridge=AgyBridgeConfig(
+                        protocol="acp",
+                        workdir=str(root),
+                        idle_timeout_seconds=-1,
+                        prewarm_on_startup=True,
+                        progress_hint_seconds=0,
+                        mcp_host="127.0.0.1",
+                        mcp_port=0,
+                        mcp_path="/mcp",
+                        sessions_file=str(root / "data" / "agy_sessions.json"),
+                    ),
+                )
+                service = AgyQQBridgeService(cfg, agy_command_override=[sys.executable, str(script)])
+                await service.start()
+                try:
+                    await asyncio.wait_for(platform.ws_ready.wait(), timeout=5.0)
+                    for _ in range(60):
+                        if service.agy.is_process_warm("OPENID_STRM_1"):
+                            break
+                        await asyncio.sleep(0.05)
+
+                    # 1. Multi-chunk live streaming -> stream_messages frames with monotonic index, shared msg_seq, final state=10
+                    await platform.push_c2c_event("msg_s1", "OPENID_STRM_1", "MULTI_CHUNK", seq=2)
+                    for _ in range(80):
+                        if any(f["payload"]["input_state"] == 10 for f in platform.stream_frames):
+                            break
+                        await asyncio.sleep(0.05)
+
+                    frames_1 = [f["payload"] for f in platform.stream_frames]
+                    self.assertGreaterEqual(len(frames_1), 3)
+                    self.assertEqual(frames_1[0]["input_mode"], "replace")
+                    self.assertEqual(frames_1[0]["content_type"], "markdown")
+                    self.assertEqual(frames_1[0]["input_state"], 1)
+                    self.assertEqual(frames_1[0]["index"], 0)
+                    self.assertNotIn("stream_msg_id", frames_1[0])
+
+                    seq0 = frames_1[0]["msg_seq"]
+                    for idx, fr in enumerate(frames_1):
+                        self.assertEqual(fr["msg_seq"], seq0)
+                        self.assertEqual(fr["index"], idx)
+                        if idx > 0:
+                            self.assertEqual(fr["stream_msg_id"], "stream_bubble_1")
+                    self.assertEqual(frames_1[-1]["input_state"], 10)
+                    self.assertIn("第二段完整收尾喵", frames_1[-1]["content_raw"])
+                    # No duplicate static message sent!
+                    self.assertEqual(len(platform.sent_messages), 0)
+
+                    # 2. Mid-turn steering AFTER chunk 0 already opened a bubble -> old bubble cleanly closes (state=10),
+                    # and new steered reply streams/delivers cleanly!
+                    prev_count = len(platform.stream_frames)
+                    await platform.push_c2c_event("msg_s2", "OPENID_STRM_1", "STEER_ME_MID_STREAM", seq=3)
+                    for _ in range(40):
+                        if len(platform.stream_frames) > prev_count:
+                            break
+                        await asyncio.sleep(0.05)
+                    await platform.push_c2c_event("msg_s3", "OPENID_STRM_1", "快换打DS-2", seq=4)
+                    for _ in range(60):
+                        new_frames = [f["payload"] for f in platform.stream_frames[prev_count:]]
+                        b2_done = any(fr.get("msg_id") == "msg_s2" and fr.get("input_state") == 10 for fr in new_frames)
+                        s3_done = any(
+                            "快换打DS-2" in (fr.get("content_raw") or "") and fr.get("input_state") == 10
+                            for fr in new_frames
+                        ) or any(
+                            "快换打DS-2" in ((m["payload"].get("markdown") or {}).get("content") or m["payload"].get("content", ""))
+                            for m in platform.sent_messages
+                        )
+                        if b2_done and s3_done:
+                            break
+                        await asyncio.sleep(0.05)
+
+                    new_frames = [f["payload"] for f in platform.stream_frames[prev_count:]]
+                    # Old bubble MUST have received DONE=10 so QQ doesn't stay stuck in "generating..."
+                    self.assertTrue(any(fr.get("msg_id") == "msg_s2" and fr.get("input_state") == 10 for fr in new_frames))
+
+                    # 3. /stream off disables streaming and switches to static msg_type=2
+                    await platform.push_c2c_event("msg_off", "OPENID_STRM_1", "/stream off", seq=5)
+                    for _ in range(40):
+                        if any("已关闭" in (m["payload"].get("content") or "") for m in platform.sent_messages):
+                            break
+                        await asyncio.sleep(0.05)
+                    self.assertFalse(service.qq.effective_streaming_enabled)
                 finally:
                     await service.stop()
             finally:
