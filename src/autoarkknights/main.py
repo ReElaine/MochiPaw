@@ -218,6 +218,12 @@ def _setup_logging(level_name: str) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     parser = argparse.ArgumentParser(
         prog="autoarkknights",
         description="AutoArkKnights — 通用游戏自动化 MCP Server、AGY × 官方 QQ Bot 桥接与 OneBot v11 助手",
@@ -282,11 +288,11 @@ def main(argv: list[str] | None = None) -> int:
             mode=args.plugin_mode,
             configure_cli_permissions=not args.skip_cli_permissions,
         )
-        print(f"✅ AGY 插件已安装至: {info['plugin_dir']} (mode={info['mcp_mode']})")
+        print(f"[OK] AGY 插件已安装至: {info['plugin_dir']} (mode={info['mcp_mode']})")
         if info.get("cli_settings_updated"):
-            print(f"✅ 已更新 AGY CLI 权限配置: {info['cli_settings_path']}")
+            print(f"[OK] 已更新 AGY CLI 权限配置: {info['cli_settings_path']}")
             if info["added_permissions"]:
-                print(f"   新增放行规则: {', '.join(info['added_permissions'])}")
+                print(f"     新增放行规则: {', '.join(info['added_permissions'])}")
         return 0
     if args.command == "agy-qq":
         asyncio.run(run_agy_qq(config))

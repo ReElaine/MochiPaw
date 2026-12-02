@@ -22,6 +22,10 @@ from autoarkknights.core.types import SessionContext
 
 MOCK_AGY_SCRIPT = r"""
 import json, sys, urllib.request
+if hasattr(sys.stdin, "reconfigure"):
+    sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 args = sys.argv[1:]
 conv_id = "conv-new-001"

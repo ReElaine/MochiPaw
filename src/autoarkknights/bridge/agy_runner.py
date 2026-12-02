@@ -239,6 +239,8 @@ class AgyRunner:
         merged_no_proxy = ",".join(parts)
         env["NO_PROXY"] = merged_no_proxy
         env["no_proxy"] = merged_no_proxy
+        env.setdefault("PYTHONUTF8", "1")
+        env.setdefault("PYTHONIOENCODING", "utf-8")
 
         logger.info("Spawning agy subprocess: %s (cwd=%s)", " ".join(cmd), cwd)
         proc = await asyncio.create_subprocess_exec(
@@ -287,7 +289,8 @@ class AgyRunner:
             raise RuntimeError("agy subprocess stdio pipes are unavailable.")
 
         live.cancel_idle_timer()
-        msg_line = json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n"
+        # Use ensure_ascii=True so JSON sent over Windows stdin pipes is 100% immune to GBK/codepage issues
+        msg_line = json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=True) + "\n"
         live.proc.stdin.write(msg_line.encode("utf-8"))
         await live.proc.stdin.drain()
 
