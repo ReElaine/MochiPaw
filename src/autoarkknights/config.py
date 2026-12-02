@@ -109,6 +109,7 @@ class QQOfficialConfig:
     allowed_openids: list[str] = field(default_factory=list)
     passive_reply_window_seconds: int = 280
     inbound_media_dir: str = r"data\qq_inbound"
+    markdown_mode: str = "auto"  # "auto" | "native" | "image" | "text"
     api_base_url: str = ""
     token_url: str = "https://bots.qq.com/app/getAppAccessToken"
 
@@ -116,6 +117,7 @@ class QQOfficialConfig:
 @dataclass
 class AgyBridgeConfig:
     agy_bin: str = "agy"
+    protocol: str = "acp"  # "acp" (live mid-turn steering + hot model switch) or "stream-json"
     workdir: str = "."
     proxy_url: str = "auto"  # "auto" (read Windows system proxy), explicit URL, or "none"
     model: str = ""
@@ -124,7 +126,7 @@ class AgyBridgeConfig:
     dangerously_skip_permissions: bool = False
     idle_timeout_seconds: int = -1  # <0: always keep warm; 0: close after each turn; >0: idle sleep seconds
     prewarm_on_startup: bool = True
-    progress_hint_seconds: int = 10
+    progress_hint_seconds: int = 0  # 0: disabled (no robotic mid-turn system prompt)
     turn_timeout_seconds: int = 600
     mcp_host: str = "127.0.0.1"
     mcp_port: int = 8765

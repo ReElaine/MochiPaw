@@ -18,6 +18,12 @@ import httpx
 import websockets
 from PIL import Image
 
+from autoarkknights.bot.qq_markdown import (
+    has_rich_markdown,
+    markdown_to_clean_text,
+    render_markdown_card_png,
+    sanitize_for_qq_markdown,
+)
 from autoarkknights.config import QQOfficialConfig
 
 logger = logging.getLogger(__name__)
@@ -121,8 +127,29 @@ class QQOfficialBotClient:
         self._last_inbound_msg: dict[str, tuple[str, float]] = {}
         self._msg_seq_counters: dict[str, int] = {}
         self._logged_openids: set[str] = set()
+        self._native_markdown_supported: bool | None = None
+        self._markdown_mode_override: str | None = None
 
         self._http_client: httpx.AsyncClient | None = None
+
+    @property
+    def effective_markdown_mode(self) -> str:
+        mode = (self._markdown_mode_override or self.config.markdown_mode or "auto").strip().lower()
+        return mode if mode in ("auto", "native", "image", "text") else "auto"
+
+    @property
+    def native_markdown_supported(self) -> bool | None:
+        return self._native_markdown_supported
+
+    def set_markdown_mode(self, mode: str) -> str:
+        clean = mode.strip().lower()
+        if clean not in ("auto", "native", "image", "text"):
+            raise ValueError(f"Unsupported markdown_mode: {mode}")
+        self._markdown_mode_override = clean
+        if clean in ("auto", "native"):
+            # Allow re-testing native markdown if user explicitly switches back
+            self._native_markdown_supported = None
+        return clean
 
     @property
     def api_base_url(self) -> str:
@@ -279,6 +306,104 @@ class QQOfficialBotClient:
             )
             results.append(res)
         return results
+
+    @staticmethod
+    def _is_markdown_permission_error(exc: Exception) -> bool:
+        msg = str(exc).lower()
+        markers = (
+            "11253",
+            "privilege",
+            "permission",
+            "markdown",
+            "not support",
+            "无权限",
+            "权限",
+            "模板",
+        )
+        return any(m in msg for m in markers)
+
+    async def send_c2c_markdown(
+        self,
+        user_openid: str,
+        text: str,
+        reply_msg_id: str | None = None,
+        mode_override: str | None = None,
+    ) -> str:
+        """Send a Markdown-formatted C2C message using the configured rendering mode.
+
+        Returns the actual delivery format used: ``"native"``, ``"image"``, or ``"text"``.
+        """
+        raw = (text or "").strip()
+        if not raw:
+            return "text"
+
+        mode = (mode_override or self.effective_markdown_mode).strip().lower()
+        if mode not in ("auto", "native", "image", "text"):
+            mode = "auto"
+
+        if mode == "text":
+            await self.send_c2c_text(user_openid, markdown_to_clean_text(raw), reply_msg_id=reply_msg_id)
+            return "text"
+
+        if mode == "image":
+            if has_rich_markdown(raw):
+                try:
+                    png_bytes = render_markdown_card_png(raw)
+                    await self.send_c2c_image(
+                        user_openid,
+                        png_bytes,
+                        filename="reply.png",
+                        reply_msg_id=reply_msg_id,
+                    )
+                    return "image"
+                except Exception as exc:
+                    logger.warning("Markdown card image render/send failed; falling back to clean text: %s", exc)
+            await self.send_c2c_text(user_openid, markdown_to_clean_text(raw), reply_msg_id=reply_msg_id)
+            return "text"
+
+        # mode in ("auto", "native"): try native QQ msg_type=2 Markdown first unless already known unsupported
+        if self._native_markdown_supported is not False:
+            md_safe = sanitize_for_qq_markdown(raw)
+            chunks = _split_text_chunks(md_safe, max_len=1800)
+            try:
+                for chunk in chunks:
+                    await self._post_c2c_message(
+                        user_openid,
+                        {"msg_type": 2, "markdown": {"content": chunk}},
+                        reply_msg_id=reply_msg_id,
+                    )
+                self._native_markdown_supported = True
+                return "native"
+            except httpx.HTTPStatusError as exc:
+                if self._is_markdown_permission_error(exc):
+                    self._native_markdown_supported = False
+                    logger.info(
+                        "QQ native Markdown (msg_type=2) unavailable on this bot (%s); switching to automatic fallback.",
+                        exc,
+                    )
+                else:
+                    logger.warning("QQ native Markdown send failed (%s); falling back.", exc)
+            except Exception as exc:
+                logger.warning("QQ native Markdown send error (%s); falling back.", exc)
+
+        # Fallback when native msg_type=2 is unavailable:
+        # In "auto" mode, render rich Markdown (headings/tables/code/lists) as a crisp PNG card;
+        # keep short casual replies as clean Markdown-stripped plain text.
+        if mode == "auto" and has_rich_markdown(raw):
+            try:
+                png_bytes = render_markdown_card_png(raw)
+                await self.send_c2c_image(
+                    user_openid,
+                    png_bytes,
+                    filename="reply.png",
+                    reply_msg_id=reply_msg_id,
+                )
+                return "image"
+            except Exception as exc:
+                logger.warning("Fallback Markdown card send failed; falling back to clean text: %s", exc)
+
+        await self.send_c2c_text(user_openid, markdown_to_clean_text(raw), reply_msg_id=reply_msg_id)
+        return "text"
 
     async def send_c2c_image(
         self,

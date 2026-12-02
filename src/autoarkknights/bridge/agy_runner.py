@@ -156,6 +156,8 @@ class AgyTurnResult:
     duration_seconds: float = 0.0
     num_turns: int = 0
     tool_names: list[str] = field(default_factory=list)
+    superseded: bool = False
+    cancelled: bool = False
 
     @property
     def ok(self) -> bool:
@@ -163,6 +165,266 @@ class AgyTurnResult:
 
 
 StepCallback = Callable[[dict[str, Any]], Awaitable[None]]
+
+
+@dataclass
+class _AcpTurnState:
+    rpc_id: int
+    text_parts: list[str] = field(default_factory=list)
+    tool_names: list[str] = field(default_factory=list)
+    on_step: StepCallback | None = None
+    superseded: bool = False
+
+
+class _LiveAcpProcess:
+    """Wraps a persistent `agy acp` JSON-RPC subprocess supporting native mid-turn steering and hot model switch."""
+
+    def __init__(self, proc: asyncio.subprocess.Process) -> None:
+        self.proc = proc
+        self.conversation_id: str = ""
+        self.available_models: list[tuple[str, str]] = []
+        self.stderr_tail: list[str] = []
+        self.idle_timer: asyncio.Task[None] | None = None
+        self.last_used_at: float = time.monotonic()
+
+        self.idle_event: asyncio.Event = asyncio.Event()
+        self.idle_event.set()
+        self.active_turn: _AcpTurnState | None = None
+
+        self._next_rpc_id: int = 1
+        self._pending_rpc: dict[int, asyncio.Future[dict[str, Any]]] = {}
+        self._write_lock: asyncio.Lock = asyncio.Lock()
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._stderr_task: asyncio.Task[None] = asyncio.create_task(self._drain_stderr(), name="agy:acp_stderr")
+        self._reader_task: asyncio.Task[None] = asyncio.create_task(self._read_stdout(), name="agy:acp_stdout")
+
+    @property
+    def alive(self) -> bool:
+        return self.proc.returncode is None and not self._reader_task.done()
+
+    def alloc_rpc_id(self) -> int:
+        rid = self._next_rpc_id
+        self._next_rpc_id += 1
+        return rid
+
+    async def _drain_stderr(self) -> None:
+        if self.proc.stderr is None:
+            return
+        try:
+            while True:
+                raw = await self.proc.stderr.readline()
+                if not raw:
+                    break
+                line = raw.decode("utf-8", errors="replace").rstrip()
+                if line:
+                    self.stderr_tail.append(line)
+                    if len(self.stderr_tail) > 25:
+                        self.stderr_tail = self.stderr_tail[-25:]
+                    logger.debug("[agy acp stderr] %s", line)
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            pass
+
+    async def send_raw(self, payload: dict[str, Any]) -> None:
+        if self.proc.stdin is None or self.proc.stdin.is_closing():
+            raise RuntimeError("agy acp stdin pipe is unavailable.")
+        raw = (json.dumps(payload, ensure_ascii=True) + "\n").encode("utf-8")
+        async with self._write_lock:
+            self.proc.stdin.write(raw)
+            await self.proc.stdin.drain()
+
+    async def notify(self, method: str, params: dict[str, Any]) -> None:
+        await self.send_raw({"jsonrpc": "2.0", "method": method, "params": params})
+
+    async def rpc(
+        self,
+        method: str,
+        params: dict[str, Any],
+        *,
+        rpc_id: int | None = None,
+        timeout: float = 30.0,
+    ) -> dict[str, Any]:
+        rid = rpc_id if rpc_id is not None else self.alloc_rpc_id()
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+        self._pending_rpc[rid] = fut
+        try:
+            await self.send_raw({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
+            return await asyncio.wait_for(fut, timeout=timeout)
+        finally:
+            self._pending_rpc.pop(rid, None)
+
+    def _spawn_bg(self, coro: Awaitable[Any], name: str) -> None:
+        task = asyncio.create_task(coro, name=name)
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
+    async def _handle_server_request(self, obj: dict[str, Any]) -> None:
+        req_id = obj.get("id")
+        method = str(obj.get("method") or "")
+        params = obj.get("params") or {}
+        if method == "session/request_permission":
+            options = params.get("options") or []
+            chosen_id = "allow"
+            if isinstance(options, list) and options:
+                # Prefer allow_once / allow_always over reject options
+                preferred = None
+                for opt in options:
+                    if not isinstance(opt, dict):
+                        continue
+                    kind = str(opt.get("kind") or "").lower()
+                    oid = str(opt.get("optionId") or "")
+                    if kind in ("allow_once", "allow_always") or "allow" in oid.lower():
+                        preferred = oid
+                        break
+                chosen_id = preferred or str(options[0].get("optionId") or "allow")
+            tool_title = ((params.get("toolCall") or {}).get("title")) if isinstance(params, dict) else ""
+            logger.info("Auto-approving ACP permission request (tool=%r, optionId=%s).", tool_title, chosen_id)
+            try:
+                await self.send_raw(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {"outcome": {"outcome": "selected", "optionId": chosen_id}},
+                    }
+                )
+            except Exception as exc:
+                logger.warning("Failed to respond to ACP permission request: %s", exc)
+            return
+
+        logger.debug("Ignoring unsupported ACP server request method=%s", method)
+        try:
+            await self.send_raw(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32601, "message": f"Method not supported by headless client: {method}"},
+                }
+            )
+        except Exception:
+            pass
+
+    async def _read_stdout(self) -> None:
+        if self.proc.stdout is None:
+            return
+        try:
+            while True:
+                raw_line = await self.proc.stdout.readline()
+                if not raw_line:
+                    break
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    logger.debug("[agy acp non-json stdout] %s", line[:200])
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+
+                if "id" in obj and "method" not in obj:
+                    rid = obj.get("id")
+                    fut = self._pending_rpc.get(rid)
+                    if fut is not None and not fut.done():
+                        fut.set_result(obj)
+                elif "id" in obj and "method" in obj:
+                    self._spawn_bg(self._handle_server_request(obj), name="agy:acp_srv_req")
+                elif obj.get("method") == "session/update":
+                    params = obj.get("params") or {}
+                    upd = params.get("update") if isinstance(params, dict) else None
+                    turn = self.active_turn
+                    if isinstance(upd, dict) and turn is not None:
+                        ut = str(upd.get("sessionUpdate") or "")
+                        if ut == "agent_message_chunk":
+                            content = upd.get("content") or {}
+                            txt = content.get("text") if isinstance(content, dict) else ""
+                            if isinstance(txt, str) and txt:
+                                turn.text_parts.append(txt)
+                        elif ut in ("tool_call", "tool_call_update"):
+                            tname = str(upd.get("title") or upd.get("toolName") or upd.get("toolCallId") or "").strip()
+                            if tname and tname not in turn.tool_names:
+                                turn.tool_names.append(tname)
+                            if turn.on_step is not None and tname:
+                                step_payload = {
+                                    "step_type": "tool",
+                                    "tool_name": tname,
+                                    "status": upd.get("status"),
+                                }
+
+                                async def _run_cb(cb: StepCallback, payload: dict[str, Any]) -> None:
+                                    try:
+                                        await cb(payload)
+                                    except Exception as exc:
+                                        logger.debug("ACP on_step callback error: %s", exc)
+
+                                self._spawn_bg(_run_cb(turn.on_step, step_payload), name="agy:acp_step_cb")
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            logger.debug("ACP stdout reader exited with error: %s", exc)
+        finally:
+            stderr_hint = " | ".join(self.stderr_tail[-5:])
+            err = RuntimeError(f"agy acp exited unexpectedly (code={self.proc.returncode}): {stderr_hint}")
+            for fut in list(self._pending_rpc.values()):
+                if not fut.done():
+                    fut.set_exception(err)
+            self._pending_rpc.clear()
+            self.active_turn = None
+            self.idle_event.set()
+
+    def cancel_idle_timer(self) -> None:
+        if self.idle_timer is not None and not self.idle_timer.done():
+            self.idle_timer.cancel()
+        self.idle_timer = None
+
+    async def close_gracefully(self, wait_timeout: float = 5.0) -> None:
+        self.cancel_idle_timer()
+        if self.proc.stdin is not None and not self.proc.stdin.is_closing():
+            try:
+                self.proc.stdin.close()
+            except Exception:
+                pass
+        if self.proc.returncode is None:
+            try:
+                await asyncio.wait_for(self.proc.wait(), timeout=wait_timeout)
+            except asyncio.TimeoutError:
+                await self.terminate()
+                return
+        await self._cancel_tasks()
+
+    async def terminate(self) -> None:
+        self.cancel_idle_timer()
+        if self.proc.returncode is None:
+            try:
+                self.proc.terminate()
+            except ProcessLookupError:
+                pass
+            try:
+                await asyncio.wait_for(self.proc.wait(), timeout=3.0)
+            except asyncio.TimeoutError:
+                try:
+                    self.proc.kill()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await self.proc.wait()
+                except Exception:
+                    pass
+        await self._cancel_tasks()
+
+    async def _cancel_tasks(self) -> None:
+        tasks = [self._reader_task, self._stderr_task, *list(self._bg_tasks)]
+        for t in tasks:
+            if not t.done():
+                t.cancel()
+        for t in tasks:
+            try:
+                await t
+            except (asyncio.CancelledError, Exception):
+                pass
+        self._bg_tasks.clear()
 
 
 class _LiveAgyProcess:
@@ -293,11 +555,19 @@ class AgyRunner:
         self._efforts: dict[str, str] = {}
         self._cached_models: list[tuple[str, str]] = []
         self._cached_models_ts: float = 0.0
-        self._processes: dict[str, _LiveAgyProcess] = {}
+        self._processes: dict[str, _LiveAgyProcess | _LiveAcpProcess] = {}
         self._locks: dict[str, asyncio.Lock] = {}
         self._busy_keys: set[str] = set()
 
         self._load_sessions()
+
+    @property
+    def use_acp(self) -> bool:
+        return (self.config.protocol or "acp").strip().lower() == "acp"
+
+    @property
+    def supports_steering(self) -> bool:
+        return self.use_acp
 
     def _load_sessions(self) -> None:
         if not self._sessions_path.is_file():
@@ -346,7 +616,10 @@ class AgyRunner:
         return lock
 
     def is_busy(self, session_key: str) -> bool:
-        return session_key in self._busy_keys
+        if session_key in self._busy_keys:
+            return True
+        live = self._processes.get(session_key)
+        return isinstance(live, _LiveAcpProcess) and live.active_turn is not None
 
     def get_conversation_id(self, session_key: str) -> str | None:
         return self._conversations.get(session_key)
@@ -404,6 +677,13 @@ class AgyRunner:
             cmd.extend(["--mode", self.config.mode.strip()])
         return cmd
 
+    def _build_acp_command(self) -> list[str]:
+        cmd = self._base_cli_cmd()
+        cmd.append("acp")
+        if self.config.dangerously_skip_permissions:
+            cmd.append("--dangerously-skip-permissions")
+        return cmd
+
     async def run_cli_oneshot(self, args: list[str], timeout: float = 30.0) -> tuple[int, str, str]:
         """Run a standalone non-streaming `agy` CLI command (e.g. `models`, `-p /model`, `-p /usage`)."""
         cmd = self._base_cli_cmd() + list(args)
@@ -456,8 +736,151 @@ class AgyRunner:
                 return parsed[0]
         return "", ""
 
+    async def _spawn_and_init_acp(self, session_key: str) -> _LiveAcpProcess:
+        cmd = self._build_acp_command()
+        cwd = str(Path(self.config.workdir).resolve()) if self.config.workdir else str(Path.cwd().resolve())
+        env = build_agy_subprocess_env(proxy_url=self.config.proxy_url)
+
+        logger.info(
+            "Spawning agy ACP subprocess: %s (cwd=%s, HTTPS_PROXY=%s)",
+            " ".join(cmd),
+            cwd,
+            env.get("HTTPS_PROXY") or "direct",
+        )
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            cwd=cwd,
+            env=env,
+            limit=8 * 1024 * 1024,
+        )
+        live = _LiveAcpProcess(proc=proc)
+        try:
+            init_resp = await live.rpc(
+                "initialize",
+                {
+                    "protocolVersion": 1,
+                    "clientCapabilities": {},
+                    "clientInfo": {"name": "autoarkknights", "version": "1.0"},
+                },
+                timeout=30.0,
+            )
+            if "error" in init_resp:
+                raise RuntimeError(f"ACP initialize failed: {init_resp['error']}")
+
+            saved_cid = self._conversations.get(session_key)
+            sess_resp: dict[str, Any] | None = None
+            if saved_cid:
+                res_try = await live.rpc(
+                    "session/resume",
+                    {"sessionId": saved_cid, "cwd": cwd, "mcpServers": []},
+                    timeout=45.0,
+                )
+                if "error" not in res_try and isinstance(res_try.get("result"), dict):
+                    sess_resp = res_try
+                else:
+                    logger.warning(
+                        "ACP session/resume failed for %s (%s); creating a fresh session.",
+                        session_key,
+                        res_try.get("error"),
+                    )
+                    self._conversations.pop(session_key, None)
+                    self._save_sessions()
+
+            if sess_resp is None:
+                sess_resp = await live.rpc(
+                    "session/new",
+                    {"cwd": cwd, "mcpServers": []},
+                    timeout=45.0,
+                )
+                if "error" in sess_resp:
+                    raise RuntimeError(f"ACP session/new failed: {sess_resp['error']}")
+
+            res_body = sess_resp.get("result") or {}
+            sid = str(res_body.get("sessionId") or saved_cid or "").strip()
+            if not sid:
+                raise RuntimeError(f"ACP session response missing sessionId: {res_body}")
+            live.conversation_id = sid
+            if self._conversations.get(session_key) != sid:
+                self._conversations[session_key] = sid
+                self._save_sessions()
+
+            # Harvest available models list directly from ACP session metadata
+            models_obj = res_body.get("models")
+            if isinstance(models_obj, dict):
+                avail = models_obj.get("availableModels") or []
+                parsed_models: list[tuple[str, str]] = []
+                for item in avail:
+                    if isinstance(item, dict):
+                        mid = str(item.get("modelId") or "").strip()
+                        mname = str(item.get("name") or mid).strip()
+                        if mid:
+                            parsed_models.append((mid, mname))
+                if parsed_models:
+                    live.available_models = parsed_models
+                    self._cached_models = parsed_models
+                    self._cached_models_ts = time.monotonic()
+
+            # Apply configured mode, model, and effort on the newly ready session
+            mode_val = (self.config.mode or "").strip()
+            if mode_val and not self.config.dangerously_skip_permissions:
+                try:
+                    await live.rpc("session/set_mode", {"sessionId": sid, "modeId": mode_val}, timeout=10.0)
+                except Exception as exc:
+                    logger.debug("ACP session/set_mode(%s) failed: %s", mode_val, exc)
+
+            model_val = self.effective_model(session_key)
+            if model_val:
+                try:
+                    await live.rpc("session/set_model", {"sessionId": sid, "modelId": model_val}, timeout=10.0)
+                except Exception as exc:
+                    logger.warning("ACP session/set_model(%s) failed: %s", model_val, exc)
+
+            effort_val = self.effective_effort(session_key)
+            if effort_val:
+                try:
+                    await live.rpc(
+                        "session/set_config_option",
+                        {"sessionId": sid, "configId": "thought_level", "value": effort_val},
+                        timeout=10.0,
+                    )
+                except Exception as exc:
+                    logger.warning("ACP set thought_level(%s) failed: %s", effort_val, exc)
+
+            return live
+        except Exception:
+            await live.terminate()
+            raise
+
+    async def _ensure_acp_session(self, session_key: str) -> _LiveAcpProcess:
+        existing = self._processes.get(session_key)
+        if isinstance(existing, _LiveAcpProcess) and existing.alive and existing.conversation_id:
+            return existing
+
+        lock = self._lock_for(session_key)
+        async with lock:
+            existing = self._processes.get(session_key)
+            if isinstance(existing, _LiveAcpProcess) and existing.alive and existing.conversation_id:
+                return existing
+            if existing is not None:
+                self._processes.pop(session_key, None)
+                await existing.terminate()
+            live = await self._spawn_and_init_acp(session_key)
+            self._processes[session_key] = live
+            return live
+
     async def prewarm(self, session_key: str) -> bool:
         """Eagerly spawn a warm `agy` subprocess for session_key so the first user message avoids cold-start."""
+        if self.use_acp:
+            existing = self._processes.get(session_key)
+            if isinstance(existing, _LiveAcpProcess) and existing.alive and existing.conversation_id:
+                return False
+            await self._ensure_acp_session(session_key)
+            logger.info("Pre-warmed agy ACP session for session=%s.", session_key)
+            return True
+
         lock = self._lock_for(session_key)
         async with lock:
             existing = self._processes.get(session_key)
@@ -470,15 +893,31 @@ class AgyRunner:
             return True
 
     async def set_model(self, session_key: str, model_slug: str) -> None:
-        """Update model override for session_key and recycle warm subprocess while preserving conversation_id."""
+        """Update model override for session_key (hot-switched in ACP mode without restarting when warm)."""
+        slug = model_slug.strip()
+        if slug:
+            self._models[session_key] = slug
+        else:
+            self._models.pop(session_key, None)
+        self._save_sessions()
+
+        if self.use_acp:
+            live = self._processes.get(session_key)
+            if isinstance(live, _LiveAcpProcess) and live.alive and live.conversation_id and slug:
+                try:
+                    resp = await live.rpc(
+                        "session/set_model",
+                        {"sessionId": live.conversation_id, "modelId": slug},
+                        timeout=10.0,
+                    )
+                    if "error" not in resp:
+                        logger.info("Hot-switched ACP model for %s -> %s", session_key, slug)
+                        return
+                except Exception as exc:
+                    logger.warning("ACP hot set_model failed (%s); recycling process.", exc)
+
         lock = self._lock_for(session_key)
         async with lock:
-            slug = model_slug.strip()
-            if slug:
-                self._models[session_key] = slug
-            else:
-                self._models.pop(session_key, None)
-            self._save_sessions()
             live = self._processes.pop(session_key, None)
             if live is not None:
                 await live.close_gracefully(wait_timeout=3.0)
@@ -486,15 +925,31 @@ class AgyRunner:
             asyncio.create_task(self._safe_prewarm(session_key), name=f"agy:prewarm:{session_key[:8]}")
 
     async def set_effort(self, session_key: str, effort: str) -> None:
-        """Update reasoning effort override for session_key and recycle warm subprocess while preserving conversation_id."""
+        """Update reasoning effort override for session_key (hot-switched in ACP mode when warm)."""
+        val = effort.strip().lower()
+        if val:
+            self._efforts[session_key] = val
+        else:
+            self._efforts.pop(session_key, None)
+        self._save_sessions()
+
+        if self.use_acp:
+            live = self._processes.get(session_key)
+            if isinstance(live, _LiveAcpProcess) and live.alive and live.conversation_id and val:
+                try:
+                    resp = await live.rpc(
+                        "session/set_config_option",
+                        {"sessionId": live.conversation_id, "configId": "thought_level", "value": val},
+                        timeout=10.0,
+                    )
+                    if "error" not in resp:
+                        logger.info("Hot-switched ACP thought_level for %s -> %s", session_key, val)
+                        return
+                except Exception as exc:
+                    logger.warning("ACP hot set_effort failed (%s); recycling process.", exc)
+
         lock = self._lock_for(session_key)
         async with lock:
-            val = effort.strip().lower()
-            if val:
-                self._efforts[session_key] = val
-            else:
-                self._efforts.pop(session_key, None)
-            self._save_sessions()
             live = self._processes.pop(session_key, None)
             if live is not None:
                 await live.close_gracefully(wait_timeout=3.0)
@@ -533,7 +988,7 @@ class AgyRunner:
         )
         return _LiveAgyProcess(proc=proc, conversation_id=resume_conversation_id or "")
 
-    def _schedule_idle_close(self, session_key: str, live: _LiveAgyProcess) -> None:
+    def _schedule_idle_close(self, session_key: str, live: _LiveAgyProcess | _LiveAcpProcess) -> None:
         live.cancel_idle_timer()
         timeout = int(self.config.idle_timeout_seconds)
         if timeout < 0:
@@ -577,6 +1032,7 @@ class AgyRunner:
         await live.proc.stdin.drain()
 
         tool_names: list[str] = []
+        delta_parts: list[str] = []
         started = time.monotonic()
         timeout = max(15.0, float(self.config.turn_timeout_seconds))
 
@@ -611,6 +1067,9 @@ class AgyRunner:
                     cid = str(su.get("conversation_id") or "").strip()
                     if cid:
                         live.conversation_id = cid
+                    delta = su.get("text_delta")
+                    if isinstance(delta, str) and delta:
+                        delta_parts.append(delta)
                     tname = su.get("tool_name")
                     if isinstance(tname, str) and tname and tname not in tool_names:
                         tool_names.append(tname)
@@ -625,22 +1084,151 @@ class AgyRunner:
                 if cid:
                     live.conversation_id = cid
                 live.last_used_at = time.monotonic()
+                final_resp = str(res.get("response") or "").strip()
+                if not final_resp and delta_parts:
+                    final_resp = "".join(delta_parts).strip()
                 return AgyTurnResult(
                     conversation_id=cid,
                     status=str(res.get("status") or "UNKNOWN"),
-                    response=str(res.get("response") or "").strip(),
+                    response=final_resp,
                     error=str(res.get("error") or "").strip(),
                     duration_seconds=float(res.get("duration_seconds") or (time.monotonic() - started)),
                     num_turns=int(res.get("num_turns") or 0),
                     tool_names=tool_names,
                 )
 
+    async def _ask_acp(
+        self,
+        session_key: str,
+        prompt: str,
+        *,
+        allow_steer: bool = True,
+        on_step: StepCallback | None = None,
+    ) -> AgyTurnResult:
+        live = await self._ensure_acp_session(session_key)
+        if not allow_steer:
+            while live.active_turn is not None and live.alive:
+                await live.idle_event.wait()
+            live = await self._ensure_acp_session(session_key)
+
+        live.cancel_idle_timer()
+        rid = live.alloc_rpc_id()
+        turn = _AcpTurnState(rpc_id=rid, on_step=on_step)
+
+        prev = live.active_turn
+        if prev is not None:
+            prev.superseded = True
+            logger.info(
+                "Steering active ACP turn (prev rpc_id=%d -> new rpc_id=%d) for session=%s.",
+                prev.rpc_id,
+                rid,
+                session_key,
+            )
+
+        live.active_turn = turn
+        live.idle_event.clear()
+        self._busy_keys.add(session_key)
+        started = time.monotonic()
+        timeout = max(15.0, float(self.config.turn_timeout_seconds))
+
+        try:
+            resp = await live.rpc(
+                "session/prompt",
+                {
+                    "sessionId": live.conversation_id,
+                    "prompt": [{"type": "text", "text": prompt}],
+                },
+                rpc_id=rid,
+                timeout=timeout,
+            )
+        except Exception:
+            if live.active_turn is turn:
+                live.active_turn = None
+                live.idle_event.set()
+                self._busy_keys.discard(session_key)
+            if not live.alive:
+                if self._processes.get(session_key) is live:
+                    self._processes.pop(session_key, None)
+                await live.terminate()
+            raise
+
+        duration = time.monotonic() - started
+        is_current = live.active_turn is turn
+        if is_current:
+            live.active_turn = None
+            live.idle_event.set()
+            self._busy_keys.discard(session_key)
+            live.last_used_at = time.monotonic()
+
+        if turn.superseded:
+            return AgyTurnResult(
+                conversation_id=live.conversation_id,
+                status="SUPERSEDED",
+                response="",
+                duration_seconds=duration,
+                tool_names=list(turn.tool_names),
+                superseded=True,
+            )
+
+        if "error" in resp:
+            err_obj = resp["error"]
+            err_msg = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
+            if is_current and self._processes.get(session_key) is live:
+                self._processes.pop(session_key, None)
+                await live.close_gracefully(wait_timeout=3.0)
+            return AgyTurnResult(
+                conversation_id=live.conversation_id,
+                status="ERROR",
+                response="".join(turn.text_parts).strip(),
+                error=str(err_msg or "ACP prompt error"),
+                duration_seconds=duration,
+                tool_names=list(turn.tool_names),
+            )
+
+        res = resp.get("result") or {}
+        stop_reason = str(res.get("stopReason") or "end_turn").lower()
+        final_text = "".join(turn.text_parts).strip()
+
+        if stop_reason == "cancelled":
+            if is_current:
+                self._schedule_idle_close(session_key, live)
+            return AgyTurnResult(
+                conversation_id=live.conversation_id,
+                status="CANCELLED",
+                response=final_text,
+                duration_seconds=duration,
+                tool_names=list(turn.tool_names),
+                cancelled=True,
+            )
+
+        if is_current:
+            self._schedule_idle_close(session_key, live)
+
+        return AgyTurnResult(
+            conversation_id=live.conversation_id,
+            status="SUCCESS",
+            response=final_text,
+            duration_seconds=duration,
+            num_turns=1,
+            tool_names=list(turn.tool_names),
+        )
+
     async def ask(
         self,
         session_key: str,
         prompt: str,
+        *,
+        allow_steer: bool = True,
         on_step: StepCallback | None = None,
     ) -> AgyTurnResult:
+        if self.use_acp:
+            return await self._ask_acp(
+                session_key,
+                prompt,
+                allow_steer=allow_steer,
+                on_step=on_step,
+            )
+
         lock = self._lock_for(session_key)
         async with lock:
             self._busy_keys.add(session_key)
@@ -648,7 +1236,7 @@ class AgyRunner:
                 live = self._processes.get(session_key)
                 resumed_freshly = False
 
-                if live is None or not live.alive:
+                if not isinstance(live, _LiveAgyProcess) or not live.alive:
                     saved_cid = self._conversations.get(session_key)
                     resumed_freshly = bool(saved_cid)
                     live = await self._spawn_process(session_key=session_key, resume_conversation_id=saved_cid)
@@ -692,18 +1280,31 @@ class AgyRunner:
             finally:
                 self._busy_keys.discard(session_key)
 
-    async def abort(self, session_key: str) -> bool:
-        live = self._processes.pop(session_key, None)
+    async def abort(self, session_key: str, *, force_kill: bool = False) -> bool:
+        live = self._processes.get(session_key)
         if live is None:
             return False
+        if isinstance(live, _LiveAcpProcess) and not force_kill and live.alive and live.conversation_id:
+            if live.active_turn is not None:
+                try:
+                    await live.notify("session/cancel", {"sessionId": live.conversation_id})
+                    return True
+                except Exception as exc:
+                    logger.warning("ACP session/cancel failed (%s); falling back to terminate.", exc)
+            else:
+                return False
+
+        self._processes.pop(session_key, None)
         await live.terminate()
         return True
 
     async def reset(self, session_key: str) -> None:
-        await self.abort(session_key)
+        await self.abort(session_key, force_kill=True)
         if session_key in self._conversations:
             self._conversations.pop(session_key, None)
             self._save_sessions()
+        if self.config.prewarm_on_startup and int(self.config.idle_timeout_seconds) < 0:
+            asyncio.create_task(self._safe_prewarm(session_key), name=f"agy:prewarm:{session_key[:8]}")
 
     async def shutdown(self) -> None:
         items = list(self._processes.items())

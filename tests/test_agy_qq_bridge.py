@@ -282,6 +282,7 @@ class AgyQQBridgeTests(unittest.IsolatedAsyncioTestCase):
             settings = json.loads((cli_dir / "settings.json").read_text(encoding="utf-8"))
             self.assertEqual(settings["theme"], "dark")
             self.assertIn("command(git status)", settings["permissions"]["allow"])
+            self.assertIn("mcp(autoarkknights_autoarkknights/*)", settings["permissions"]["allow"])
             self.assertIn("mcp(autoarkknights/*)", settings["permissions"]["allow"])
             # Idempotent on second install
             info2 = install_agy_plugin(cfg, config_path=root / "config.yaml", mode="http", home_dir=home)
@@ -295,6 +296,7 @@ class AgyQQBridgeTests(unittest.IsolatedAsyncioTestCase):
 
             sessions_file = root / "agy_sessions.json"
             cfg = AgyBridgeConfig(
+                protocol="stream-json",
                 workdir=str(root),
                 idle_timeout_seconds=0,  # Close process right after each turn
                 sessions_file=str(sessions_file),
@@ -345,10 +347,12 @@ class AgyQQBridgeTests(unittest.IsolatedAsyncioTestCase):
                         client_secret="secret_abc",
                         allowed_openids=["OPENID_USER_1"],
                         inbound_media_dir=str(root / "data" / "qq_inbound"),
+                        markdown_mode="text",
                         api_base_url=f"http://127.0.0.1:{platform.http_port}",
                         token_url=f"http://127.0.0.1:{platform.http_port}/app/getAppAccessToken",
                     ),
                     agy_bridge=AgyBridgeConfig(
+                        protocol="stream-json",
                         workdir=str(root),
                         idle_timeout_seconds=60,
                         prewarm_on_startup=False,
@@ -532,6 +536,7 @@ class AgyQQBridgeTests(unittest.IsolatedAsyncioTestCase):
                         token_url=f"http://127.0.0.1:{platform.http_port}/app/getAppAccessToken",
                     ),
                     agy_bridge=AgyBridgeConfig(
+                        protocol="stream-json",
                         workdir=str(root),
                         idle_timeout_seconds=-1,
                         prewarm_on_startup=True,
@@ -558,6 +563,272 @@ class AgyQQBridgeTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("热启动测试", r.response)
                     await asyncio.sleep(0.15)
                     self.assertTrue(service.agy.is_process_warm("OPENID_WARM_1"))
+                finally:
+                    await service.stop()
+            finally:
+                await platform.stop()
+
+    async def test_acp_live_midturn_steering_hot_model_and_cancel(self) -> None:
+        mock_acp_script = r'''
+import json, os, sys, threading, time
+if hasattr(sys.stdin, "reconfigure"):
+    sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+args = sys.argv[1:]
+if "acp" not in args:
+    if "models" in args:
+        print("gemini-4-neon-high\tGemini 4 Neon (High)", flush=True)
+        print("gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)", flush=True)
+        sys.exit(0)
+    sys.exit(0)
+
+write_lock = threading.Lock()
+state_lock = threading.Lock()
+pid = os.getpid()
+session_id = "acp-sess-001"
+current_model = "gemini-4-neon-high"
+current_effort = "high"
+current_mode = "default"
+active_prompt_id = None
+active_cancel = None
+perm_events = {}
+perm_results = {}
+
+def emit(obj):
+    with write_lock:
+        print(json.dumps(obj, ensure_ascii=False), flush=True)
+
+def run_turn(rid, text, cancel_ev):
+    global active_prompt_id
+    if "SLOW_TOOL" in text:
+        # Simulate MCP permission request + slow in-progress tool
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"sessionId": session_id, "update": {"sessionUpdate": "tool_call", "title": "MCP Tool emulator_status", "status": "in_progress"}},
+        })
+        ev = threading.Event()
+        perm_events["perm-1"] = ev
+        emit({
+            "jsonrpc": "2.0",
+            "id": "perm-1",
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": session_id,
+                "toolCall": {"title": "MCP Tool emulator_status"},
+                "options": [
+                    {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                    {"optionId": "deny", "name": "Deny", "kind": "reject_once"},
+                ],
+            },
+        })
+        ev.wait(timeout=3.0)
+        # Wait up to 3s for either mid-turn steer or /stop cancel
+        for _ in range(60):
+            if cancel_ev.is_set():
+                return
+            time.sleep(0.05)
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"sessionId": session_id, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "OLD_UNSTEERED"}}},
+        })
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+        with state_lock:
+            if active_prompt_id == rid:
+                active_prompt_id = None
+        return
+
+    reply = f"**收到引导**：{text} (pid={pid}, model={current_model}, effort={current_effort}, mode={current_mode}, perm={perm_results.get('perm-1')})"
+    emit({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {"sessionId": session_id, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}}},
+    })
+    emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+    with state_lock:
+        if active_prompt_id == rid:
+            active_prompt_id = None
+
+for raw in sys.stdin:
+    s = raw.strip()
+    if not s:
+        continue
+    obj = json.loads(s)
+    # Client response to server->client request (e.g. session/request_permission)
+    if "id" in obj and "method" not in obj:
+        pid_key = obj["id"]
+        perm_results[pid_key] = ((obj.get("result") or {}).get("outcome") or {}).get("optionId")
+        ev = perm_events.get(pid_key)
+        if ev:
+            ev.set()
+        continue
+
+    method = obj.get("method")
+    rid = obj.get("id")
+    params = obj.get("params") or {}
+
+    if method == "initialize":
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {"sessionCapabilities": {"resume": {}}}}})
+    elif method in ("session/new", "session/resume"):
+        sid = params.get("sessionId") or session_id
+        session_id = sid
+        emit({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "sessionId": sid,
+                "models": {
+                    "availableModels": [
+                        {"modelId": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)"},
+                        {"modelId": "gemini-4-hydrogen-low", "name": "Gemini 4 Hydrogen (Low)"},
+                    ]
+                },
+            },
+        })
+    elif method == "session/set_mode":
+        current_mode = params.get("modeId") or current_mode
+        emit({"jsonrpc": "2.0", "id": rid, "result": {}})
+    elif method == "session/set_model":
+        current_model = params.get("modelId") or current_model
+        emit({"jsonrpc": "2.0", "id": rid, "result": {}})
+    elif method == "session/set_config_option":
+        if params.get("configId") == "thought_level":
+            current_effort = params.get("value") or current_effort
+        emit({"jsonrpc": "2.0", "id": rid, "result": {}})
+    elif method == "session/cancel":
+        with state_lock:
+            if active_prompt_id is not None and active_cancel is not None:
+                old_id = active_prompt_id
+                active_cancel.set()
+                active_prompt_id = None
+                emit({"jsonrpc": "2.0", "id": old_id, "result": {"stopReason": "cancelled"}})
+    elif method == "session/prompt":
+        blocks = params.get("prompt") or []
+        txt = "".join(b.get("text", "") for b in blocks if isinstance(b, dict))
+        with state_lock:
+            # Mirror real agy acp: mid-turn prompt immediately ends previous turn and steers!
+            if active_prompt_id is not None and active_cancel is not None:
+                old_id = active_prompt_id
+                active_cancel.set()
+                emit({"jsonrpc": "2.0", "id": old_id, "result": {"stopReason": "end_turn"}})
+            cancel_ev = threading.Event()
+            active_prompt_id = rid
+            active_cancel = cancel_ev
+        threading.Thread(target=run_turn, args=(rid, txt, cancel_ev), daemon=True).start()
+'''
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            acp_script = root / "mock_acp.py"
+            acp_script.write_text(mock_acp_script, encoding="utf-8")
+
+            platform = _MockQQPlatform()
+            await platform.start()
+            try:
+                cfg = AppConfig(
+                    arknights=ArknightsConfig(enabled=True, mock_mode=True, copilot_cache_dir=str(root / "copilots")),
+                    runtime=RuntimeConfig(data_dir=str(root / "data"), screenshot_dir=str(root / "shots")),
+                    qq_official=QQOfficialConfig(
+                        app_id="1020001",
+                        client_secret="secret_abc",
+                        allowed_openids=["OPENID_ACP_1"],
+                        inbound_media_dir=str(root / "inbound"),
+                        markdown_mode="auto",
+                        api_base_url=f"http://127.0.0.1:{platform.http_port}",
+                        token_url=f"http://127.0.0.1:{platform.http_port}/app/getAppAccessToken",
+                    ),
+                    agy_bridge=AgyBridgeConfig(
+                        protocol="acp",
+                        workdir=str(root),
+                        idle_timeout_seconds=-1,
+                        prewarm_on_startup=True,
+                        progress_hint_seconds=0,
+                        mcp_host="127.0.0.1",
+                        mcp_port=0,
+                        mcp_path="/mcp",
+                        sessions_file=str(root / "data" / "agy_sessions.json"),
+                    ),
+                )
+                service = AgyQQBridgeService(cfg, agy_command_override=[sys.executable, str(acp_script)])
+                await service.start()
+                try:
+                    await asyncio.wait_for(platform.ws_ready.wait(), timeout=5.0)
+                    # Wait for startup ACP prewarm
+                    for _ in range(60):
+                        if service.agy.is_process_warm("OPENID_ACP_1"):
+                            break
+                        await asyncio.sleep(0.05)
+                    self.assertTrue(service.agy.is_process_warm("OPENID_ACP_1"))
+                    self.assertEqual(service.agy.get_conversation_id("OPENID_ACP_1"), "acp-sess-001")
+                    live_before = service.agy._processes["OPENID_ACP_1"]
+                    pid_before = live_before.proc.pid
+
+                    # 1. Start a slow turn (triggers ACP permission request), then inject steering message mid-turn!
+                    await platform.push_c2c_event("msg_acp_1", "OPENID_ACP_1", "SLOW_TOOL 先查状态再打DS-1", seq=2)
+                    await asyncio.sleep(0.25)
+                    await platform.push_c2c_event("msg_acp_2", "OPENID_ACP_1", "改打DS-2吧！", seq=3)
+
+                    for _ in range(60):
+                        if len(platform.sent_messages) >= 1:
+                            break
+                        await asyncio.sleep(0.05)
+                    await asyncio.sleep(0.2)
+
+                    # ONLY ONE reply (the steered one, native msg_type=2 Markdown!), zero superseded/robotic fallback!
+                    self.assertEqual(len(platform.sent_messages), 1)
+                    payload = platform.sent_messages[0]["payload"]
+                    self.assertEqual(payload["msg_type"], 2)
+                    md_content = payload["markdown"]["content"]
+                    self.assertIn("改打DS-2吧", md_content)
+                    self.assertIn("perm=allow", md_content)
+                    self.assertIn("mode=auto", md_content)
+                    self.assertNotIn("OLD_UNSTEERED", md_content)
+                    self.assertNotIn("已完成本次操作", md_content)
+                    import re
+                    m_pid = re.search(r"pid=(\d+)", md_content)
+                    self.assertIsNotNone(m_pid)
+                    inner_pid = m_pid.group(1)
+
+                    # 2. Hot-switch /model and /effort WITHOUT restarting the warm ACP process!
+                    await platform.push_c2c_event("msg_m", "OPENID_ACP_1", "/model 2", seq=4)
+                    await platform.push_c2c_event("msg_e", "OPENID_ACP_1", "/effort low", seq=5)
+                    await platform.push_c2c_event("msg_md", "OPENID_ACP_1", "/md text", seq=6)
+                    for _ in range(60):
+                        if len(platform.sent_messages) >= 4:
+                            break
+                        await asyncio.sleep(0.05)
+                    self.assertIs(service.agy._processes["OPENID_ACP_1"], live_before)
+                    self.assertEqual(service.agy._processes["OPENID_ACP_1"].proc.pid, pid_before)
+
+                    await platform.push_c2c_event("msg_after_hot", "OPENID_ACP_1", "确认热切模型", seq=7)
+                    for _ in range(60):
+                        if len(platform.sent_messages) >= 5:
+                            break
+                        await asyncio.sleep(0.05)
+                    # Because /md text was selected, msg_type=0 with ** stripped!
+                    hot_payload = platform.sent_messages[-1]["payload"]
+                    self.assertEqual(hot_payload["msg_type"], 0)
+                    self.assertNotIn("**", hot_payload["content"])
+                    self.assertIn(f"pid={inner_pid}", hot_payload["content"])
+                    self.assertIn("model=gemini-4-hydrogen-low", hot_payload["content"])
+                    self.assertIn("effort=low", hot_payload["content"])
+
+                    # 3. /stop cancels active ACP turn cleanly WITHOUT killing the warm process!
+                    cnt_before_stop = len(platform.sent_messages)
+                    await platform.push_c2c_event("msg_slow_2", "OPENID_ACP_1", "SLOW_TOOL 第二轮", seq=8)
+                    await asyncio.sleep(0.2)
+                    await platform.push_c2c_event("msg_stop_2", "OPENID_ACP_1", "/stop", seq=9)
+                    for _ in range(60):
+                        if len(platform.sent_messages) >= cnt_before_stop + 1:
+                            break
+                        await asyncio.sleep(0.05)
+                    await asyncio.sleep(0.2)
+                    self.assertEqual(len(platform.sent_messages), cnt_before_stop + 1)
+                    self.assertIn("已中止", platform.sent_messages[-1]["payload"]["content"])
+                    self.assertTrue(service.agy.is_process_warm("OPENID_ACP_1"))
+                    self.assertEqual(service.agy._processes["OPENID_ACP_1"].proc.pid, pid_before)
                 finally:
                     await service.stop()
             finally:

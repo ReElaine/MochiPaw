@@ -42,6 +42,7 @@ class AgyQQBridgeService:
 
         # Active turn routing state (maps MCP side effects back to the triggering QQ user)
         self._active_turn_openid: str | None = None
+        self._active_turn_token: int = 0
         self._last_active_openid: str | None = (
             config.qq_official.allowed_openids[0] if config.qq_official.allowed_openids else None
         )
@@ -277,10 +278,11 @@ class AgyQQBridgeService:
         if head in ("/help", "help", "帮助"):
             return (
                 "🎮 AutoArkKnights × Antigravity (AGY) 助手\n"
-                "直接发自然语言即可驱动 AGY 控制模拟器、搜 PRTS 作业并自动抄作业！\n\n"
+                "直接发自然语言即可控制模拟器、搜 PRTS 作业并自动抄作业（对话中途随时可发消息插话引导）！\n\n"
                 "快捷指令（秒回不耗模型）：\n"
-                "• /model [序号|模型名|default] — 查看或切换 AGY 模型\n"
-                "• /effort [low|medium|high|xhigh|max|default] — 调整推理深度\n"
+                "• /model [序号|模型名|default] — 查看或热切换 AGY 模型\n"
+                "• /effort [low|medium|high|xhigh|default] — 调整推理深度\n"
+                "• /md [auto|native|image|text] — 切换 QQ Markdown 渲染模式\n"
                 "• /usage — 查看当前 AGY 模型配额\n"
                 "• /status — 查看后台挂机任务与 AGY 会话状态\n"
                 "• /stop — 立即中止当前后台 MAA 任务及正在运行的 AGY 轮次\n"
@@ -291,6 +293,23 @@ class AgyQQBridgeService:
             return await self._handle_model_command(msg.user_openid, rest)
         if head == "/effort":
             return await self._handle_effort_command(msg.user_openid, rest)
+        if head in ("/md", "/markdown"):
+            arg_md = rest.strip().lower()
+            if not arg_md:
+                nat = self.qq.native_markdown_supported
+                nat_str = "已支持" if nat is True else ("平台未开放（已自动降级）" if nat is False else "待首次探测")
+                return (
+                    f"📝 当前 Markdown 渲染模式：{self.qq.effective_markdown_mode}（原生 msg_type=2：{nat_str}）\n"
+                    "可选模式：\n"
+                    "• /md auto — 优先原生 Markdown；无权限时富格式自动出高清卡片图，短句走美化纯文本\n"
+                    "• /md native — 优先原生 Markdown，无权限退回美化纯文本\n"
+                    "• /md image — 富格式（标题/表格/代码块）直接渲染成高清卡片图\n"
+                    "• /md text — 全部转为去星号的美化纯文本"
+                )
+            if arg_md not in ("auto", "native", "image", "text"):
+                return "⚠️ 不支持的模式，请使用：/md auto | native | image | text"
+            self.qq.set_markdown_mode(arg_md)
+            return f"✅ Markdown 渲染模式已切换为：{arg_md}"
         if head in ("/usage", "/credits"):
             return await self._handle_usage_command(head)
         if head in ("/status", "状态"):
@@ -298,12 +317,13 @@ class AgyQQBridgeService:
             recent = self.task_manager.list_recent(limit=2)
             conv_id = self.agy.get_conversation_id(msg.user_openid) or "（尚未创建）"
             keep_mode = "常驻热启动" if int(self.config.agy_bridge.idle_timeout_seconds) < 0 else f"空闲 {self.config.agy_bridge.idle_timeout_seconds}s 休眠"
-            warm = f"热进程在线（{keep_mode}）" if self.agy.is_process_warm(msg.user_openid) else f"待命（{keep_mode}）"
+            proto_label = "ACP 随时插话" if self.agy.use_acp else "stream-json"
+            warm = f"热进程在线（{proto_label} / {keep_mode}）" if self.agy.is_process_warm(msg.user_openid) else f"待命（{proto_label} / {keep_mode}）"
             cur_model = self.agy.effective_model(msg.user_openid) or "AGY 默认"
             cur_effort = self.agy.effective_effort(msg.user_openid) or "默认"
             lines = [
                 f"🧠 AGY 会话: {warm} | ID={conv_id[:12]}",
-                f"🤖 当前模型: {cur_model} | 推理深度: {cur_effort}",
+                f"🤖 当前模型: {cur_model} | 推理深度: {cur_effort} | Markdown: {self.qq.effective_markdown_mode}",
                 f"🔄 自动回调计数: {self._auto_callback_counts.get(msg.user_openid, 0)}/{self.config.agy_bridge.max_auto_callbacks}",
             ]
             if active:
@@ -322,9 +342,9 @@ class AgyQQBridgeService:
             if stopped_task:
                 parts_msg.append(task_msg)
             if aborted_agy:
-                parts_msg.append("已中止当前运行中的 AGY 推理进程。")
+                parts_msg.append("已中止当前运行中的对话轮次。")
             if not parts_msg:
-                parts_msg.append("当前没有正在运行的后台任务或 AGY 进程。")
+                parts_msg.append("当前没有正在运行的后台任务或推理轮次。")
             return "⏹️ " + " ".join(parts_msg)
         if head in ("/new", "/reset", "新对话"):
             await self.agy.reset(msg.user_openid)
@@ -458,6 +478,19 @@ class AgyQQBridgeService:
         is_callback: bool = False,
         settlement_path: str = "",
     ) -> None:
+        # In ACP mode, user messages steer the live conversation immediately without waiting on a per-user lock;
+        # background callbacks still serialize politely so they never interrupt an active user turn.
+        if self.agy.supports_steering and not is_callback:
+            await self._execute_locked_agy_turn(
+                user_openid=user_openid,
+                prompt=prompt,
+                reply_msg_id=reply_msg_id,
+                is_callback=False,
+                settlement_path=settlement_path,
+                allow_steer=True,
+            )
+            return
+
         lock = self._lock_for(user_openid)
         async with lock:
             await self._execute_locked_agy_turn(
@@ -466,6 +499,7 @@ class AgyQQBridgeService:
                 reply_msg_id=reply_msg_id,
                 is_callback=is_callback,
                 settlement_path=settlement_path,
+                allow_steer=False,
             )
 
     async def _execute_locked_agy_turn(
@@ -475,7 +509,10 @@ class AgyQQBridgeService:
         reply_msg_id: str | None = None,
         is_callback: bool = False,
         settlement_path: str = "",
+        allow_steer: bool = True,
     ) -> None:
+        self._active_turn_token += 1
+        my_token = self._active_turn_token
         self._active_turn_openid = user_openid
         self._turn_user_images = []
         self._turn_explicit_image_sent = False
@@ -492,11 +529,13 @@ class AgyQQBridgeService:
             async def _send_progress_hint() -> None:
                 try:
                     await asyncio.sleep(hint_delay)
+                    if self._active_turn_token != my_token:
+                        return
                     if seen_tools:
                         tools_str = "、".join(seen_tools[-3:])
-                        txt = f"⏳ 正在处理中（已调用：{tools_str}）..."
+                        txt = f"（处理中：{tools_str}…）"
                     else:
-                        txt = "⏳ 正在思考并调用工具处理中，稍等片刻..."
+                        txt = "（还在看，马上回来…）"
                     await self.qq.send_c2c_text(user_openid, txt, reply_msg_id=reply_msg_id)
                 except asyncio.CancelledError:
                     pass
@@ -506,14 +545,20 @@ class AgyQQBridgeService:
             hint_task = asyncio.create_task(_send_progress_hint(), name=f"qq:hint:{user_openid[:8]}")
 
         try:
-            result = await self.agy.ask(user_openid, prompt, on_step=_on_step)
+            result = await self.agy.ask(
+                user_openid,
+                prompt,
+                allow_steer=allow_steer,
+                on_step=_on_step,
+            )
         except Exception as exc:
             logger.exception("AGY turn execution failed for openid=%s", user_openid)
-            await self.qq.send_c2c_text(
-                user_openid,
-                f"⚠️ 唤起 AGY 执行失败：{type(exc).__name__}: {exc}",
-                reply_msg_id=reply_msg_id,
-            )
+            if self._active_turn_token == my_token:
+                await self.qq.send_c2c_text(
+                    user_openid,
+                    f"⚠️ 唤起 AGY 执行失败：{type(exc).__name__}: {exc}",
+                    reply_msg_id=reply_msg_id,
+                )
             return
         finally:
             if hint_task is not None and not hint_task.done():
@@ -522,10 +567,25 @@ class AgyQQBridgeService:
                     await hint_task
                 except (asyncio.CancelledError, Exception):
                     pass
-            queued_images = list(self._turn_user_images)
-            explicit_sent = self._turn_explicit_image_sent
-            self._turn_user_images = []
-            self._active_turn_openid = None
+            is_latest_turn = self._active_turn_token == my_token
+            if is_latest_turn:
+                queued_images = list(self._turn_user_images)
+                explicit_sent = self._turn_explicit_image_sent
+                self._turn_user_images = []
+                self._active_turn_openid = None
+            else:
+                queued_images = []
+                explicit_sent = False
+
+        # If a newer user message steered/took over this turn mid-flight, retire silently without spamming QQ
+        if result.superseded or not is_latest_turn:
+            logger.debug("Turn token=%d superseded by newer steering message; suppressing reply.", my_token)
+            return
+
+        # If explicitly cancelled via /stop, stay silent (/stop already replied)
+        if result.cancelled:
+            logger.debug("Turn token=%d cancelled by user; suppressing reply.", my_token)
+            return
 
         # Bind newly started background task (if any) to this user_openid for future reverse-wakeup
         active = self.task_manager.active_task()
@@ -535,14 +595,13 @@ class AgyQQBridgeService:
         reply_text = result.response
         if not result.ok:
             err_part = result.error or f"status={result.status}"
-            reply_text = f"⚠️ AGY 返回异常（{err_part}）\n{reply_text}".strip()
-        if not reply_text:
-            reply_text = "✅ AGY 已完成本次操作。"
+            reply_text = f"⚠️ 执行出现异常（{err_part}）\n{reply_text}".strip()
 
-        try:
-            await self.qq.send_c2c_text(user_openid, reply_text, reply_msg_id=reply_msg_id)
-        except Exception as exc:
-            logger.warning("Failed to send AGY text reply to QQ openid=%s: %s", user_openid, exc)
+        if reply_text:
+            try:
+                await self.qq.send_c2c_markdown(user_openid, reply_text, reply_msg_id=reply_msg_id)
+            except Exception as exc:
+                logger.warning("Failed to send AGY reply to QQ openid=%s: %s", user_openid, exc)
 
         # Push any screenshots requested via screen_capture(send_to_qq=True)
         for idx, img in enumerate(queued_images):

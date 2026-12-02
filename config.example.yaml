@@ -89,11 +89,19 @@ qq_official:
   passive_reply_window_seconds: 280
   # 接收用户私聊发来图片的缓存目录
   inbound_media_dir: "data\\qq_inbound"
+  # Markdown 渲染模式：
+  #   "auto"   = 优先发 QQ 原生 Markdown(msg_type=2)；若平台未开权限，富格式(标题/表格/代码块)自动渲染成高清卡片图，短句发美化纯文本
+  #   "native" = 优先原生 Markdown，失败退回美化纯文本
+  #   "image"  = 富格式回复直接渲染成高清 Markdown 卡片图，短句发美化纯文本
+  #   "text"   = 全部转为去星号的美化纯文本
+  markdown_mode: "auto"
 
-# Antigravity CLI (agy) 按需唤起 + 本地 HTTP MCP + 后台任务反向回调配置
+# Antigravity CLI (agy) 常驻热启动 + 本地 HTTP MCP + 后台任务反向回调配置
 agy_bridge:
   # agy 可执行文件（留 "agy" 会自动查找 PATH 及 %LOCALAPPDATA%\agy\bin\agy.exe）
   agy_bin: "agy"
+  # 通信协议："acp"（默认，支持随时中途插话引导、不重启热切模型与快速取消）或 "stream-json"
+  protocol: "acp"
   # agy 启动时的工作目录（建议设为 AutoArkKnights 项目根目录）
   workdir: "."
   # 代理配置："auto" 自动读取 Windows 系统代理（同时保证 127.0.0.1 本地 MCP 不走代理）；也可手填 "http://127.0.0.1:7897" 或 "none"
@@ -110,8 +118,8 @@ agy_bridge:
   idle_timeout_seconds: -1
   # 启动 QQ 桥接服务时是否立即预热拉起 agy 热进程（默认 true）
   prewarm_on_startup: true
-  # 单轮思考/调工具超过多少秒未完成时自动给 QQ 发一条轻量进度提示（默认 10，设 0 关闭）
-  progress_hint_seconds: 10
+  # 单轮思考/调工具超过多少秒未完成时自动给 QQ 发一条轻量进度提示（默认 0 关闭，避免出戏）
+  progress_hint_seconds: 0
   # 单轮 agy 回复最大等待时间（秒）
   turn_timeout_seconds: 600
   # 常驻本地 Streamable HTTP MCP 监听配置（供 agy 零冷启动连接并持久化后台 MAA 任务）

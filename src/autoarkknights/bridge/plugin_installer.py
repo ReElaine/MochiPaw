@@ -107,6 +107,7 @@ def install_agy_plugin(
             data_dir_abs = (Path(config_path).resolve().parent / data_dir_abs).resolve()
 
         desired = [
+            "mcp(autoarkknights_autoarkknights/*)",
             "mcp(autoarkknights/*)",
             f"read_file({_norm_perm_path(data_dir_abs)})",
         ]
