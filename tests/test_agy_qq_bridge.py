@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 import websockets
 
 from autoarkknights.bot.qq_official import INTENT_GROUP_AND_C2C_EVENT, OP_DISPATCH, OP_HELLO, OP_IDENTIFY
-from autoarkknights.bridge.agy_runner import AgyRunner
+from autoarkknights.bridge.agy_runner import AgyRunner, build_agy_subprocess_env, parse_windows_proxy_server
 from autoarkknights.bridge.plugin_installer import install_agy_plugin
 from autoarkknights.bridge.service import AgyQQBridgeService
 from autoarkknights.config import AgyBridgeConfig, AppConfig, ArknightsConfig, QQOfficialConfig, RuntimeConfig
@@ -206,6 +206,30 @@ class _MockQQPlatform:
 
 
 class AgyQQBridgeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_windows_proxy_parsing_and_env_builder(self) -> None:
+        self.assertEqual(
+            parse_windows_proxy_server("127.0.0.1:7897"),
+            ("http://127.0.0.1:7897", "http://127.0.0.1:7897"),
+        )
+        self.assertEqual(
+            parse_windows_proxy_server("http=127.0.0.1:7890;https=127.0.0.1:7891"),
+            ("http://127.0.0.1:7890", "http://127.0.0.1:7891"),
+        )
+        self.assertEqual(
+            parse_windows_proxy_server("socks=127.0.0.1:7897"),
+            ("socks5://127.0.0.1:7897", "socks5://127.0.0.1:7897"),
+        )
+
+        env = build_agy_subprocess_env(proxy_url="127.0.0.1:7897", base_env={"PATH": "C:\\Windows"})
+        self.assertEqual(env["HTTP_PROXY"], "http://127.0.0.1:7897")
+        self.assertEqual(env["HTTPS_PROXY"], "http://127.0.0.1:7897")
+        self.assertIn("127.0.0.1", env["NO_PROXY"])
+        self.assertIn("localhost", env["NO_PROXY"])
+
+        env_none = build_agy_subprocess_env(proxy_url="none", base_env={"PATH": "C:\\Windows"})
+        self.assertNotIn("HTTPS_PROXY", env_none)
+        self.assertIn("127.0.0.1", env_none["NO_PROXY"])
+
     async def test_plugin_installer_http_and_cli_permissions(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

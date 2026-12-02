@@ -116,6 +116,7 @@ class QQOfficialConfig:
 class AgyBridgeConfig:
     agy_bin: str = "agy"
     workdir: str = "."
+    proxy_url: str = "auto"  # "auto" (read Windows system proxy), explicit URL, or "none"
     model: str = ""
     effort: str = ""
     mode: str = "auto"

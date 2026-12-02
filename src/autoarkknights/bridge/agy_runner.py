@@ -15,6 +15,107 @@ from autoarkknights.config import AgyBridgeConfig
 logger = logging.getLogger(__name__)
 
 
+def _normalize_proxy_endpoint(raw: str, default_scheme: str = "http") -> str:
+    val = raw.strip()
+    if not val:
+        return ""
+    if "://" in val:
+        return val
+    return f"{default_scheme}://{val}"
+
+
+def parse_windows_proxy_server(proxy_server: str) -> tuple[str, str]:
+    """Parse Windows Internet Settings ProxyServer value into (http_proxy, https_proxy)."""
+    raw = (proxy_server or "").strip()
+    if not raw:
+        return "", ""
+
+    if "=" not in raw:
+        url = _normalize_proxy_endpoint(raw, "http")
+        return url, url
+
+    mapping: dict[str, str] = {}
+    for item in raw.split(";"):
+        if "=" not in item:
+            continue
+        proto, addr = item.split("=", 1)
+        proto_low = proto.strip().lower()
+        addr_clean = addr.strip()
+        if proto_low and addr_clean:
+            mapping[proto_low] = addr_clean
+
+    http_url = _normalize_proxy_endpoint(mapping.get("http", ""), "http")
+    https_url = _normalize_proxy_endpoint(mapping.get("https", ""), "http")
+    socks_raw = mapping.get("socks", "")
+    socks_url = _normalize_proxy_endpoint(socks_raw, "socks5") if socks_raw else ""
+
+    if not http_url:
+        http_url = https_url or socks_url
+    if not https_url:
+        https_url = http_url or socks_url
+    return http_url, https_url
+
+
+def detect_windows_system_proxy() -> tuple[str, str]:
+    """Read Windows HKCU Internet Settings proxy if enabled. Returns (http_proxy, https_proxy)."""
+    if os.name != "nt":
+        return "", ""
+    try:
+        import winreg
+
+        key_path = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path) as key:
+            enabled, _ = winreg.QueryValueEx(key, "ProxyEnable")
+            if int(enabled) != 1:
+                return "", ""
+            server, _ = winreg.QueryValueEx(key, "ProxyServer")
+            return parse_windows_proxy_server(str(server or ""))
+    except Exception as exc:
+        logger.debug("Could not read Windows system proxy: %s", exc)
+        return "", ""
+
+
+def build_agy_subprocess_env(proxy_url: str = "auto", base_env: dict[str, str] | None = None) -> dict[str, str]:
+    """Build subprocess environment for `agy` with system proxy propagation and loopback NO_PROXY guard."""
+    env = dict(os.environ if base_env is None else base_env)
+
+    mode = (proxy_url or "").strip()
+    mode_low = mode.lower()
+    if mode_low in ("none", "direct", "off", "false"):
+        pass
+    elif mode_low in ("", "auto"):
+        has_http = bool(env.get("HTTP_PROXY") or env.get("http_proxy"))
+        has_https = bool(env.get("HTTPS_PROXY") or env.get("https_proxy"))
+        if not (has_http and has_https):
+            sys_http, sys_https = detect_windows_system_proxy()
+            if sys_http and not has_http:
+                env["HTTP_PROXY"] = sys_http
+                env["http_proxy"] = sys_http
+            if sys_https and not has_https:
+                env["HTTPS_PROXY"] = sys_https
+                env["https_proxy"] = sys_https
+    else:
+        explicit = _normalize_proxy_endpoint(mode, "http")
+        if explicit:
+            env["HTTP_PROXY"] = explicit
+            env["http_proxy"] = explicit
+            env["HTTPS_PROXY"] = explicit
+            env["https_proxy"] = explicit
+
+    # Always bypass proxy for local loopback so http://127.0.0.1:8765/mcp never gets 502 from Clash/V2Ray
+    existing_no_proxy = env.get("NO_PROXY") or env.get("no_proxy") or ""
+    parts = [p.strip() for p in existing_no_proxy.split(",") if p.strip()]
+    for loopback in ("127.0.0.1", "localhost", "::1"):
+        if loopback not in parts:
+            parts.append(loopback)
+    merged_no_proxy = ",".join(parts)
+    env["NO_PROXY"] = merged_no_proxy
+    env["no_proxy"] = merged_no_proxy
+    env.setdefault("PYTHONUTF8", "1")
+    env.setdefault("PYTHONIOENCODING", "utf-8")
+    return env
+
+
 def resolve_agy_binary(configured: str = "agy") -> str:
     """Resolve the `agy` CLI executable path across PATH and Windows default install directory."""
     raw = (configured or "agy").strip()
@@ -229,20 +330,14 @@ class AgyRunner:
     async def _spawn_process(self, resume_conversation_id: str | None = None) -> _LiveAgyProcess:
         cmd = self._build_command(resume_conversation_id=resume_conversation_id)
         cwd = str(Path(self.config.workdir).resolve()) if self.config.workdir else None
-        # Ensure local loopback HTTP MCP (127.0.0.1) never gets routed through a host proxy (Clash/V2Ray -> 502)
-        env = dict(os.environ)
-        existing_no_proxy = env.get("NO_PROXY") or env.get("no_proxy") or ""
-        parts = [p.strip() for p in existing_no_proxy.split(",") if p.strip()]
-        for loopback in ("127.0.0.1", "localhost", "::1"):
-            if loopback not in parts:
-                parts.append(loopback)
-        merged_no_proxy = ",".join(parts)
-        env["NO_PROXY"] = merged_no_proxy
-        env["no_proxy"] = merged_no_proxy
-        env.setdefault("PYTHONUTF8", "1")
-        env.setdefault("PYTHONIOENCODING", "utf-8")
+        env = build_agy_subprocess_env(proxy_url=self.config.proxy_url)
 
-        logger.info("Spawning agy subprocess: %s (cwd=%s)", " ".join(cmd), cwd)
+        logger.info(
+            "Spawning agy subprocess: %s (cwd=%s, HTTPS_PROXY=%s)",
+            " ".join(cmd),
+            cwd,
+            env.get("HTTPS_PROXY") or "direct",
+        )
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdin=asyncio.subprocess.PIPE,

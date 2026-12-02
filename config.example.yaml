@@ -94,6 +94,8 @@ agy_bridge:
   agy_bin: "agy"
   # agy 启动时的工作目录（建议设为 AutoArkKnights 项目根目录）
   workdir: "."
+  # 代理配置："auto" 自动读取 Windows 系统代理（同时保证 127.0.0.1 本地 MCP 不走代理）；也可手填 "http://127.0.0.1:7897" 或 "none"
+  proxy_url: "auto"
   # 可选：固定模型 slug（留空使用 agy 默认模型，例如 gemini-3.6-pro 等，运行 agy models 查看）
   model: ""
   # 可选：推理深度（low / medium / high / xhigh / max）
