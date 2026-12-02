@@ -229,10 +229,15 @@ def _build_git_env(proxy_url: str = "auto") -> dict[str, str]:
     env = build_agy_subprocess_env(proxy_url=proxy_url)
     env["GIT_TERMINAL_PROMPT"] = "0"
     env.setdefault("PYTHONUTF8", "1")
-    if os.name == "nt" and not env.get("GIT_SSH") and not env.get("GIT_SSH_COMMAND"):
-        git_ssh = Path(r"C:\Program Files\Git\usr\bin\ssh.exe")
-        if git_ssh.is_file():
-            env["GIT_SSH"] = str(git_ssh)
+    if os.name == "nt":
+        # OpenSSH sessions set SHELL=powershell.exe, which breaks MSYS ssh.exe ProxyCommand (`exec ...`)
+        shell_val = (env.get("SHELL") or "").lower()
+        if any(tok in shell_val for tok in ("powershell", "pwsh", "cmd.exe")):
+            env.pop("SHELL", None)
+        if not env.get("GIT_SSH_COMMAND"):
+            git_ssh = Path(r"C:\Program Files\Git\usr\bin\ssh.exe")
+            if git_ssh.is_file():
+                env["GIT_SSH_COMMAND"] = '"C:/Program Files/Git/usr/bin/ssh.exe" -o BatchMode=yes -o ConnectTimeout=15'
     return env
 
 
@@ -298,12 +303,26 @@ async def _run_cmd_capture(
     try:
         stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
     except asyncio.TimeoutError:
+        if os.name == "nt" and proc.pid:
+            try:
+                killer = await asyncio.create_subprocess_exec(
+                    "taskkill",
+                    "/F",
+                    "/T",
+                    "/PID",
+                    str(proc.pid),
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                await asyncio.wait_for(killer.wait(), timeout=8.0)
+            except Exception:
+                pass
         try:
             proc.kill()
         except Exception:
             pass
         try:
-            await proc.wait()
+            await asyncio.wait_for(proc.wait(), timeout=5.0)
         except Exception:
             pass
         return 124, "", f"命令执行超时（>{timeout:.0f}s）：{' '.join(cmd)}"
