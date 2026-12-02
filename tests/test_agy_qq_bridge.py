@@ -1154,6 +1154,85 @@ for raw in sys.stdin:
             finally:
                 await runner.shutdown()
 
+    async def test_compact_silent_completion_sends_qq_ack(self) -> None:
+        mock_compact_acp = r'''
+import json, sys
+if hasattr(sys.stdin, "reconfigure"):
+    sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    rid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1}})
+    elif method in ("session/new", "session/load"):
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "conv-compact-1"}})
+    elif method in ("session/set_mode", "session/set_model", "session/set_config_option"):
+        emit({"jsonrpc": "2.0", "id": rid, "result": {}})
+    elif method == "session/prompt":
+        # Native /compact finishes with CHECKPOINT and zero assistant text chunks
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+'''
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            script = root / "mock_compact_acp.py"
+            script.write_text(mock_compact_acp, encoding="utf-8")
+
+            platform = _MockQQPlatform()
+            await platform.start()
+            try:
+                cfg = AppConfig(
+                    arknights=ArknightsConfig(enabled=True, mock_mode=True, copilot_cache_dir=str(root / "copilots")),
+                    runtime=RuntimeConfig(data_dir=str(root / "data"), screenshot_dir=str(root / "shots")),
+                    qq_official=QQOfficialConfig(
+                        app_id="1020001",
+                        client_secret="secret_abc",
+                        allowed_openids=["OPENID_COMPACT"],
+                        inbound_media_dir=str(root / "inbound"),
+                        api_base_url=f"http://127.0.0.1:{platform.http_port}",
+                        token_url=f"http://127.0.0.1:{platform.http_port}/app/getAppAccessToken",
+                        streaming_enabled=False,
+                    ),
+                    agy_bridge=AgyBridgeConfig(
+                        protocol="acp",
+                        workdir=str(root),
+                        idle_timeout_seconds=-1,
+                        prewarm_on_startup=False,
+                        progress_hint_seconds=0,
+                        mcp_host="127.0.0.1",
+                        mcp_port=0,
+                        mcp_path="/mcp",
+                        sessions_file=str(root / "data" / "agy_sessions.json"),
+                    ),
+                )
+                service = AgyQQBridgeService(cfg, agy_command_override=[sys.executable, str(script)])
+                await service.start()
+                try:
+                    await asyncio.wait_for(platform.ws_ready.wait(), timeout=5.0)
+                    await platform.push_c2c_event("msg_compact_1", "OPENID_COMPACT", "/compact", seq=1)
+                    for _ in range(50):
+                        if len(platform.sent_messages) >= 1:
+                            break
+                        await asyncio.sleep(0.05)
+                    self.assertEqual(len(platform.sent_messages), 1)
+                    payload = platform.sent_messages[0]["payload"]
+                    sent_txt = payload.get("content") or (payload.get("markdown") or {}).get("content", "")
+                    self.assertIn("上下文已压缩完成", sent_txt)
+                finally:
+                    await service.stop()
+            finally:
+                await platform.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

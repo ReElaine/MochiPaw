@@ -103,7 +103,7 @@ runtime:
                 self.assertIn("arknights_check_maa_update", tool_names)
                 self.assertIn("arknights_update_maa", tool_names)
 
-                # 5. tools/call screen_capture (defaults now enable grid + OCR) returns native ImageContent + OCR coordinates
+                # 5. tools/call screen_capture defaults to OCR-only (no image in LLM context)
                 shot_resp = await rpc(
                     {
                         "jsonrpc": "2.0",
@@ -118,16 +118,34 @@ runtime:
                 shot_res = shot_resp["result"]
                 self.assertFalse(shot_res["isError"])
                 content = shot_res["content"]
-                self.assertEqual(len(content), 2)
+                self.assertEqual(len(content), 1)
                 self.assertEqual(content[0]["type"], "text")
                 shot_meta = json.loads(content[0]["text"])
+                self.assertFalse(shot_meta["image_included"])
                 self.assertTrue(shot_meta["ocr"]["ok"])
                 self.assertTrue(any(item["text"] == "START ACTION" for item in shot_meta["ocr"]["items"]))
-                self.assertEqual(content[1]["type"], "image")
-                self.assertEqual(content[1]["mimeType"], "image/jpeg")
-                self.assertGreater(len(base64.b64decode(content[1]["data"])), 100)
+                self.assertNotIn("bbox_norm", shot_meta["ocr"]["items"][0])
 
-                # 5b. tools/call screen_tap_text clicks OCR button directly and returns after_screen
+                # 5a. explicit include_image=True returns native ImageContent on demand
+                img_shot_resp = await rpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 40,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "screen_capture",
+                            "arguments": {"include_image": True},
+                        },
+                    }
+                )
+                img_content = img_shot_resp["result"]["content"]
+                self.assertEqual(len(img_content), 2)
+                self.assertTrue(json.loads(img_content[0]["text"])["image_included"])
+                self.assertEqual(img_content[1]["type"], "image")
+                self.assertEqual(img_content[1]["mimeType"], "image/jpeg")
+                self.assertGreater(len(base64.b64decode(img_content[1]["data"])), 100)
+
+                # 5b. tools/call screen_tap_text clicks OCR button directly and returns OCR-only after_screen by default
                 tap_resp = await rpc(
                     {
                         "jsonrpc": "2.0",
@@ -141,13 +159,15 @@ runtime:
                 )
                 tap_res = tap_resp["result"]
                 self.assertFalse(tap_res["isError"])
+                self.assertEqual(len(tap_res["content"]), 1)
                 tap_meta = json.loads(tap_res["content"][0]["text"])
                 self.assertTrue(tap_meta["matched"])
                 self.assertEqual(tap_meta["resolution"], "1280x720")
                 self.assertIn("after_screen", tap_meta)
-                self.assertEqual(tap_res["content"][1]["type"], "image")
+                self.assertFalse(tap_meta["after_screen"]["image_included"])
+                self.assertTrue(tap_meta["after_screen"]["ocr"]["ok"])
 
-                # 6. tools/call arknights_run_daily + task_wait returns completed status & settlement image
+                # 6. tools/call arknights_run_daily + task_wait returns completed status, path & OCR without image by default
                 daily_resp = await rpc(
                     {
                         "jsonrpc": "2.0",
@@ -175,11 +195,33 @@ runtime:
                     }
                 )
                 wait_content = wait_resp["result"]["content"]
+                self.assertEqual(len(wait_content), 1)
                 wait_data = json.loads(wait_content[0]["text"])
                 self.assertTrue(wait_data["completed"])
                 self.assertEqual(wait_data["task"]["status"], "succeeded")
                 self.assertTrue(Path(wait_data["screenshot_path"]).is_file())
-                self.assertEqual(wait_content[1]["type"], "image")
+                self.assertFalse(wait_data["image_included"])
+                self.assertTrue(wait_data["ocr"]["ok"])
+
+                # 6b. task_wait with explicit include_image=True attaches settlement image on demand
+                wait_img_resp = await rpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 61,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "task_wait",
+                            "arguments": {
+                                "task_id": task_id,
+                                "timeout_seconds": 10,
+                                "capture_screenshot": True,
+                                "include_image": True,
+                            },
+                        },
+                    }
+                )
+                self.assertEqual(len(wait_img_resp["result"]["content"]), 2)
+                self.assertEqual(wait_img_resp["result"]["content"][1]["type"], "image")
 
                 # 7. tools/call system_time_and_schedule
                 time_resp = await rpc(
@@ -281,6 +323,29 @@ runtime:
                     self.assertFalse(body["result"]["isError"])
                     status_json = json.loads(body["result"]["content"][0]["text"])
                     self.assertTrue(status_json["adb_connected"])
+                    # tools/call screen_capture(send_to_qq=True) forwards clean image to user without LLM image bloat
+                    forwarded_user_imgs: list[Any] = []
+
+                    async def _on_user_imgs(imgs: list[Any]) -> None:
+                        forwarded_user_imgs.extend(imgs)
+
+                    handler._on_user_images = _on_user_imgs
+                    r_shot = await client.post(
+                        f"{base_url}/mcp",
+                        headers=headers,
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 3,
+                            "method": "tools/call",
+                            "params": {"name": "screen_capture", "arguments": {"send_to_qq": True}},
+                        },
+                    )
+                    self.assertEqual(r_shot.status_code, 200)
+                    shot_body = r_shot.json()["result"]
+                    self.assertFalse(shot_body["isError"])
+                    self.assertEqual(len(shot_body["content"]), 1)  # Zero LLM ImageContent
+                    self.assertEqual(len(forwarded_user_imgs), 1)
+                    self.assertTrue(json.loads(shot_body["content"][0]["text"])["sent_to_qq"])
             finally:
                 await task_mgr.shutdown()
                 await server.stop()

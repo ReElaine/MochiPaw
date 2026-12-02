@@ -29,7 +29,7 @@ class ToolResult:
     def output_text(self) -> str:
         if isinstance(self.output, str):
             return self.output
-        return json.dumps(self.output, ensure_ascii=False, indent=2)
+        return json.dumps(self.output, ensure_ascii=False, separators=(",", ":"))
 
 
 NotifyCallback = Callable[[str, list[ImageAttachment]], Awaitable[None]]

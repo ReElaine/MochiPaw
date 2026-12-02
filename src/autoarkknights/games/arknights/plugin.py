@@ -17,7 +17,7 @@ from autoarkknights.games.arknights.prts import PRTSCopilotClient
 from autoarkknights.games.base import GamePlugin
 from autoarkknights.games.emulator.adb import ADBController
 from autoarkknights.games.emulator.mumu import MuMuController, is_windows_process_running
-from autoarkknights.games.emulator.ocr import find_ocr_matches, run_windows_ocr
+from autoarkknights.games.emulator.ocr import compact_ocr_payload, find_ocr_matches, run_windows_ocr
 from autoarkknights.games.emulator.system_info import get_system_time_and_schedule
 
 logger = logging.getLogger(__name__)
@@ -25,17 +25,17 @@ logger = logging.getLogger(__name__)
 ARKNIGHTS_SYSTEM_PROMPT = """【明日方舟（MAA + ADB + PRTS）操作指南】
 1. 动手前先查状态与时间：
    - 先调用 `emulator_status` 和 `system_time_and_schedule`，确认 MuMu 12 / ADB 状态、桌面版 `MAA.exe` 未占用，以及距离下一次 Windows 定时任务「定时启动MAA」的倒计时；若临近定时触发（如不足 5 分钟），先避让日常跑完再开活动作业。
-2. 视觉导航 + 原生 OCR 精准点击：
-   - 凡是带有明确文字的按钮（如“开始行动”、“终端”、“确认”、“OS-10”、“跳过”），**优先直接调用 `screen_tap_text(text=...)`**，它会自动截屏、OCR 定位按钮中心并点击，比手算坐标准得多；
-   - 需要点图标或文字旁边的勾选框（如“代理指挥”）时，可用 `screen_tap_text(text="代理指挥", offset_x=-40)` 或调用 `screen_capture`（默认带 0~1000 网格 + 分簇 OCR 坐标）再 `screen_tap(x, y, normalized=True)`；
-   - `screen_tap` 和 `screen_tap_text` 默认在点击后自动等待并返回最新画面和 OCR，无需再多调一轮 `screen_capture`。
-3. 抄作业全自动闭环流程：
-   - 用 `arknights_search_copilot` 搜索关卡作业（支持 `OS-10`、`OS-EX-1`、`1-7` 等代号自动映射到 stage_id），挑选干员匹配、评分/浏览高的作业。
-   - 执行 `arknights_run_copilot` 前，必须通过 `screen_capture` 确认已位于目标关卡准备界面且「代理指挥」未误勾（避免与 MAA 抄作业冲突）。
-   - 启动 `arknights_run_copilot` 后，调用 `task_wait(task_id=..., timeout_seconds=60, capture_screenshot=True)` 安静等待结束（未结束可继续调用 `task_wait`，不会中止任务）；结束后自动返回最新结算图供判断胜负（赢了切下一关，失败换更稳作业重打）。
+2. OCR 优先导航 + 按需看图（避免上下文被旧截图撑爆）：
+   - `screen_capture`、`screen_tap`、`screen_tap_text` 默认**只返回紧凑 OCR 文字与 0~1000 中心坐标，不回传图片给 AI**；绝大多数界面跳转与按钮点击直接基于 OCR 文字坐标即可完成；
+   - 凡是带有明确文字的按钮（如“开始行动”、“终端”、“确认”、“DS-1”、“跳过”），**优先直接调用 `screen_tap_text(text=...)`**；点击后默认自动回传最新 OCR 列表，无需再多调一轮 `screen_capture`；
+   - **仅在确实看不清画面时**（例如纯图标无文字按钮 `×`/返回箭头、异常弹窗卡住、或需要核验战斗结算星级）才显式传 `include_image=True`（或按需对 `saved_path` 调 `read_file`）。
+3. 抄作业全自动闭环流程（默认直接走抄作业，无需检查代理指挥勾选状态）：
+   - 用 `arknights_search_copilot` 搜索关卡作业（支持 `DS-1`、`OS-EX-1`、`1-7` 等代号自动映射到 stage_id），挑选干员匹配、评分/浏览高的作业。
+   - 执行 `arknights_run_copilot` 前，通过 OCR 确认已位于目标关卡准备界面（能看到「开始行动」与目标关卡代号）即可直接启动抄作业。
+   - QQ 模式下启动 `arknights_run_copilot` 或 `arknights_run_daily` 后立刻回复用户，等待系统后台完成回调唤醒，不要调用 `task_wait` 阻塞；仅在无回调的交互式终端中才使用 `task_wait`。
 4. 日常挂机与配置排查：
-   - 查报错用 `arknights_read_logs(only_errors=True)`；改 `gui.new.json` 用 `arknights_update_tasks`（自动备份与原子回读校验）；跑日常用 `arknights_run_daily` + `task_wait`。
-5. 发图给用户：工具返回 JSON 中的 `saved_path` / `screenshot_path` 为干净无网格原图路径，可直接用于 QQ 渠道发送。"""
+   - 查报错用 `arknights_read_logs(only_errors=True)`；改 `gui.new.json` 用 `arknights_update_tasks`（自动备份与原子回读校验）；跑日常用 `arknights_run_daily`。
+5. 发图给用户：工具返回 JSON 中的 `saved_path` / `screenshot_path` 为干净无网格原图路径，可用 `qq_send_image` 或 `screen_capture(send_to_qq=True)` 直接发给 QQ 用户（`send_to_qq=True` 默认不会把图塞进 AI 上下文）。"""
 
 
 class ArknightsPlugin(GamePlugin):
@@ -157,21 +157,25 @@ class ArknightsPlugin(GamePlugin):
             ),
             ToolSpec(
                 name="screen_capture",
-                description="截取当前模拟器游戏画面。默认同时返回带 0~1000 坐标网格的画面与按按钮分簇后的 Windows 原生 OCR 文字坐标列表。",
+                description="截取当前模拟器游戏画面。默认只返回紧凑的 Windows 原生 OCR 文字及 0~1000 中心坐标与本地截图路径（不向 AI 上下文塞图片以保持高速响应）；仅在需要看无文字图标、异常弹窗或星级时传 include_image=true。",
                 parameters={
                     "type": "object",
                     "properties": {
+                        "include_image": {
+                            "type": "boolean",
+                            "description": "是否把截图图片回传给 AI 上下文（默认 false，仅返回 OCR 文字与中心坐标；仅在纯图标按钮、异常排障或核验星级时设为 true）。",
+                        },
                         "draw_grid": {
                             "type": "boolean",
-                            "description": "是否在给 AI 查看的画面上绘制 0~1000 归一化坐标网格（默认 true）。",
+                            "description": "当 include_image=true 时，是否在给 AI 查看的画面上绘制 0~1000 归一化坐标网格（默认 true）。",
                         },
                         "include_ocr": {
                             "type": "boolean",
-                            "description": "是否同时运行 Windows 原生 OCR 并返回画面中所有按钮文字的 0~1000 归一化坐标（默认 true）。",
+                            "description": "是否同时运行 Windows 原生 OCR 并返回画面中所有按钮文字的 0~1000 中心坐标（默认 true）。",
                         },
                         "send_to_qq": {
                             "type": "boolean",
-                            "description": "是否把干净无网格的实时截图一并发送给 QQ 用户（默认 false）。",
+                            "description": "是否把干净无网格的实时截图发送给 QQ 用户（默认 false；不会顺带把图塞进 AI 上下文）。",
                         },
                     },
                     "required": [],
@@ -180,7 +184,7 @@ class ArknightsPlugin(GamePlugin):
             ),
             ToolSpec(
                 name="screen_tap",
-                description="通过 ADB 点击模拟器屏幕坐标（默认使用 0~1000 归一化坐标，已自动适配横竖屏逻辑分辨率）。默认点击后自动截一张最新画面与 OCR 返回以确认是否生效。",
+                description="通过 ADB 点击模拟器屏幕坐标（默认使用 0~1000 归一化坐标，已自动适配横竖屏逻辑分辨率）。默认点击后自动等待并返回最新 OCR 文字坐标（不附带图片，需看图时传 include_image=true）。",
                 parameters={
                     "type": "object",
                     "properties": {
@@ -188,7 +192,8 @@ class ArknightsPlugin(GamePlugin):
                         "y": {"type": "number", "description": "纵坐标（normalized=true 时范围 0~1000）。"},
                         "normalized": {"type": "boolean", "description": "是否使用 0~1000 归一化坐标（默认 true）。"},
                         "wait_after_ms": {"type": "integer", "description": "点击后等待画面响应的毫秒数（默认 900）。"},
-                        "capture_after": {"type": "boolean", "description": "点击等待后是否自动回传最新截图与 OCR（默认 true）。"},
+                        "capture_after": {"type": "boolean", "description": "点击等待后是否自动回传最新 OCR 文字坐标（默认 true）。"},
+                        "include_image": {"type": "boolean", "description": "capture_after=true 时是否一并把截图图片回传给 AI（默认 false）。"},
                     },
                     "required": ["x", "y"],
                 },
@@ -196,17 +201,18 @@ class ArknightsPlugin(GamePlugin):
             ),
             ToolSpec(
                 name="screen_tap_text",
-                description="通过 OCR 按按钮文字直接精准点击（推荐优先用于所有带文字按钮，如“开始行动”“终端”“OS-10”“确认”）。内部自动截屏、定位文字中心（支持偏移量）、点击并回传点击后的最新画面与 OCR。",
+                description="通过 OCR 按按钮文字直接精准点击（推荐优先用于所有带文字按钮，如“开始行动”“终端”“DS-1”“确认”）。内部自动截屏、OCR 定位文字中心、点击并默认回传点击后的最新 OCR 文字坐标（不回传图片以节省上下文）。",
                 parameters={
                     "type": "object",
                     "properties": {
                         "text": {"type": "string", "description": "要点击的目标文字（自动忽略空格和大小写，支持子串匹配）。"},
                         "exact": {"type": "boolean", "description": "是否严格完全匹配文字（默认 false，子串匹配）。"},
                         "occurrence": {"type": "integer", "description": "有多个匹配项时点击第几个（从 1 开始，默认 1）。"},
-                        "offset_x": {"type": "number", "description": "在识别中心 X 上的 0~1000 归一化偏移量（默认 0；如点文字左侧复选框可设负值）。"},
+                        "offset_x": {"type": "number", "description": "在识别中心 X 上的 0~1000 归一化偏移量（默认 0）。"},
                         "offset_y": {"type": "number", "description": "在识别中心 Y 上的 0~1000 归一化偏移量（默认 0）。"},
                         "wait_after_ms": {"type": "integer", "description": "点击后等待画面响应的毫秒数（默认 900）。"},
-                        "capture_after": {"type": "boolean", "description": "点击等待后是否自动回传最新截图与 OCR（默认 true）。"},
+                        "capture_after": {"type": "boolean", "description": "点击等待后是否自动回传最新 OCR 文字坐标（默认 true）。"},
+                        "include_image": {"type": "boolean", "description": "是否把截图图片回传给 AI 上下文（默认 false，仅使用并返回 OCR 坐标）。"},
                     },
                     "required": ["text"],
                 },
@@ -375,7 +381,7 @@ class ArknightsPlugin(GamePlugin):
             # --- MAA Core Async Tasks ---
             ToolSpec(
                 name="arknights_run_copilot",
-                description="在后台启动 MaaCore 自动抄作业任务（不阻塞 QQ 对话），完成后自动推送结果与结算截图。调用前应确认游戏已进入对应关卡准备界面且代理指挥未误勾。",
+                description="在后台启动 MaaCore 自动抄作业任务（不阻塞 QQ 对话），完成后自动推送结果与结算截图。调用前通过 OCR 确认游戏已进入对应关卡准备界面（可见开始行动）即可直接启动。",
                 parameters={
                     "type": "object",
                     "properties": {
@@ -438,7 +444,7 @@ class ArknightsPlugin(GamePlugin):
             ),
             ToolSpec(
                 name="task_wait",
-                description="等待指定（或当前运行中）的后台游戏任务完成或到达单次等待超时；结束或返回进度时可自动截取最新游戏画面供 AI 判断胜负与决定下一步（连推活动关卡必备）。",
+                description="等待指定（或当前运行中）的后台游戏任务完成或到达单次等待超时；结束或返回进度时默认保存最新游戏截图并返回路径与 OCR 文字坐标（不塞图片进 AI 上下文，需视觉核验时传 include_image=true）。",
                 parameters={
                     "type": "object",
                     "properties": {
@@ -449,7 +455,11 @@ class ArknightsPlugin(GamePlugin):
                         },
                         "capture_screenshot": {
                             "type": "boolean",
-                            "description": "返回时是否自动截取最新游戏画面（默认 true，便于确认结算结果）。",
+                            "description": "返回时是否自动截取最新游戏画面并运行 OCR（默认 true，便于确认结算结果）。",
+                        },
+                        "include_image": {
+                            "type": "boolean",
+                            "description": "capture_screenshot=true 时是否把截图图片回传给 AI 上下文（默认 false，仅返回 screenshot_path 与 OCR）。",
                         },
                     },
                     "required": [],
@@ -526,6 +536,7 @@ class ArknightsPlugin(GamePlugin):
 
     async def _capture_with_optional_ocr(
         self,
+        include_image: bool = False,
         draw_grid: bool = True,
         include_ocr: bool = True,
         send_to_qq: bool = False,
@@ -534,15 +545,22 @@ class ArknightsPlugin(GamePlugin):
         cap = await self.adb.capture_settled_screen(
             max_width=self.config.llm.vision_max_width,
             jpeg_quality=self.config.llm.vision_jpeg_quality,
-            draw_grid=draw_grid,
+            draw_grid=draw_grid if include_image else False,
             save=True,
             max_attempts=settle_attempts,
             interval_s=0.6,
+            render_jpeg=include_image,
         )
-        llm_img = ImageAttachment(data=cap.vision_jpeg_bytes, mime_type="image/jpeg", label="vision_capture")
+        llm_imgs: list[ImageAttachment] = (
+            [ImageAttachment(data=cap.vision_jpeg_bytes, mime_type="image/jpeg", label="vision_capture")]
+            if include_image and cap.vision_jpeg_bytes
+            else []
+        )
         user_imgs: list[ImageAttachment] = []
         if send_to_qq:
-            if draw_grid:
+            if include_image and not draw_grid and cap.vision_jpeg_bytes:
+                user_imgs.append(ImageAttachment(data=cap.vision_jpeg_bytes, mime_type="image/jpeg", label="qq_capture"))
+            else:
                 from autoarkknights.games.emulator.adb import render_vision_image
 
                 _, _, clean_jpeg = render_vision_image(
@@ -552,27 +570,31 @@ class ArknightsPlugin(GamePlugin):
                     draw_grid=False,
                 )
                 user_imgs.append(ImageAttachment(data=clean_jpeg, mime_type="image/jpeg", label="qq_capture"))
-            else:
-                user_imgs.append(ImageAttachment(data=cap.vision_jpeg_bytes, mime_type="image/jpeg", label="qq_capture"))
 
         payload: dict[str, Any] = {
             "resolution": f"{cap.width}x{cap.height}",
-            "draw_grid": draw_grid,
-            "sent_to_qq": send_to_qq,
+            "image_included": include_image,
             "saved_path": str(cap.saved_path.resolve()) if cap.saved_path else None,
         }
+        if include_image:
+            payload["draw_grid"] = draw_grid
+        if send_to_qq:
+            payload["sent_to_qq"] = True
         if include_ocr and cap.saved_path is not None:
-            payload["ocr"] = await run_windows_ocr(
+            raw_ocr = await run_windows_ocr(
                 cap.saved_path,
                 mock_mode=self.config.arknights.mock_mode,
             )
-        return payload, [llm_img], user_imgs
+            payload["ocr"] = compact_ocr_payload(raw_ocr)
+        return payload, llm_imgs, user_imgs
 
     async def _tool_screen_capture(self, args: dict[str, Any], _ctx: SessionContext) -> ToolResult:
+        include_image = bool(args.get("include_image", False))
         draw_grid = bool(args.get("draw_grid", True))
         include_ocr = bool(args.get("include_ocr", True))
         send_to_qq = bool(args.get("send_to_qq", False))
         payload, llm_imgs, user_imgs = await self._capture_with_optional_ocr(
+            include_image=include_image,
             draw_grid=draw_grid,
             include_ocr=include_ocr,
             send_to_qq=send_to_qq,
@@ -585,6 +607,7 @@ class ArknightsPlugin(GamePlugin):
         normalized = bool(args.get("normalized", True))
         wait_after_ms = max(0, min(5000, int(args.get("wait_after_ms", 900))))
         capture_after = bool(args.get("capture_after", True))
+        include_image = bool(args.get("include_image", False))
         px, py = await self.adb.tap(x, y, normalized=normalized)
         if wait_after_ms > 0 and not self.config.arknights.mock_mode:
             await asyncio.sleep(wait_after_ms / 1000.0)
@@ -597,7 +620,11 @@ class ArknightsPlugin(GamePlugin):
         }
         llm_imgs: list[ImageAttachment] = []
         if capture_after:
-            after_payload, llm_imgs, _ = await self._capture_with_optional_ocr(draw_grid=True, include_ocr=True)
+            after_payload, llm_imgs, _ = await self._capture_with_optional_ocr(
+                include_image=include_image,
+                draw_grid=True,
+                include_ocr=True,
+            )
             output["after_screen"] = after_payload
         return ToolResult(output=output, images_for_llm=llm_imgs)
 
@@ -609,8 +636,13 @@ class ArknightsPlugin(GamePlugin):
         offset_y = float(args.get("offset_y", 0.0))
         wait_after_ms = max(0, min(5000, int(args.get("wait_after_ms", 900))))
         capture_after = bool(args.get("capture_after", True))
+        include_image = bool(args.get("include_image", False))
 
-        before_payload, before_imgs, _ = await self._capture_with_optional_ocr(draw_grid=True, include_ocr=True)
+        before_payload, before_imgs, _ = await self._capture_with_optional_ocr(
+            include_image=include_image,
+            draw_grid=True,
+            include_ocr=True,
+        )
         ocr_data = before_payload.get("ocr") or {}
         if not ocr_data.get("ok"):
             return ToolResult(
@@ -626,7 +658,10 @@ class ArknightsPlugin(GamePlugin):
                 output={
                     "matched": False,
                     "query": query,
-                    "message": f"未在当前画面 OCR 中找到文字 '{query}'，请查看返回的 ocr.items 或网格截图改用 screen_tap。",
+                    "message": (
+                        f"未在当前画面 OCR 中找到文字 '{query}'，请查看返回的 ocr.items 改用已有文字或坐标；"
+                        "若目标为无文字图标再调用 screen_capture(include_image=True)。"
+                    ),
                     "before_screen": before_payload,
                 },
                 images_for_llm=before_imgs,
@@ -645,7 +680,7 @@ class ArknightsPlugin(GamePlugin):
         output: dict[str, Any] = {
             "matched": True,
             "query": query,
-            "matched_item": chosen,
+            "matched_item": {"text": chosen.get("text", ""), "x": chosen.get("x", 0), "y": chosen.get("y", 0)},
             "match_count": len(matches),
             "tapped_norm": [round(target_x, 1), round(target_y, 1)],
             "tapped_pixel": [px, py],
@@ -653,7 +688,11 @@ class ArknightsPlugin(GamePlugin):
         }
         llm_imgs: list[ImageAttachment] = []
         if capture_after:
-            after_payload, llm_imgs, _ = await self._capture_with_optional_ocr(draw_grid=True, include_ocr=True)
+            after_payload, llm_imgs, _ = await self._capture_with_optional_ocr(
+                include_image=include_image,
+                draw_grid=True,
+                include_ocr=True,
+            )
             output["after_screen"] = after_payload
         return ToolResult(output=output, images_for_llm=llm_imgs)
 
@@ -780,10 +819,23 @@ class ArknightsPlugin(GamePlugin):
                 images.append(ImageAttachment(data=cap.vision_jpeg_bytes, mime_type="image/jpeg", label="copilot_end"))
                 if cap.saved_path is not None:
                     record.metadata["settlement_screenshot_path"] = str(cap.saved_path.resolve())
+                    try:
+                        ocr_res = compact_ocr_payload(
+                            await run_windows_ocr(cap.saved_path, mock_mode=self.config.arknights.mock_mode)
+                        )
+                        if ocr_res.get("ok"):
+                            record.metadata["settlement_ocr_texts"] = [
+                                it["text"] for it in ocr_res.get("items") or [] if it.get("text")
+                            ][:30]
+                    except Exception:
+                        pass
             except Exception as exc:
                 logger.warning("Post-copilot screenshot failed: %s", exc)
             record.metadata["copilot_id"] = copilot_id
             record.metadata["stage_label"] = stage_label
+            record.metadata["maa_ok"] = summary.ok
+            if summary.errors:
+                record.metadata["maa_errors"] = list(summary.errors[:3])
 
             if summary.stopped:
                 msg = f"⏹️ 抄作业任务 [{record.task_id}] {stage_label} (#{copilot_id}) 已中止（耗时 {summary.duration_seconds:.1f}s）。"
@@ -879,9 +931,22 @@ class ArknightsPlugin(GamePlugin):
                 images.append(ImageAttachment(data=cap.vision_jpeg_bytes, mime_type="image/jpeg", label="daily_end"))
                 if cap.saved_path is not None:
                     record.metadata["settlement_screenshot_path"] = str(cap.saved_path.resolve())
+                    try:
+                        ocr_res = compact_ocr_payload(
+                            await run_windows_ocr(cap.saved_path, mock_mode=self.config.arknights.mock_mode)
+                        )
+                        if ocr_res.get("ok"):
+                            record.metadata["settlement_ocr_texts"] = [
+                                it["text"] for it in ocr_res.get("items") or [] if it.get("text")
+                            ][:30]
+                    except Exception:
+                        pass
             except Exception:
                 pass
             record.metadata["daily_tasks"] = list(task_names)
+            record.metadata["maa_ok"] = summary.ok
+            if summary.errors:
+                record.metadata["maa_errors"] = list(summary.errors[:3])
 
             if summary.stopped:
                 msg = f"⏹️ 日常任务 [{record.task_id}] 已中止（耗时 {summary.duration_seconds:.1f}s）。"
@@ -926,6 +991,7 @@ class ArknightsPlugin(GamePlugin):
         task_id = args.get("task_id")
         timeout_seconds = max(1, min(180, int(args.get("timeout_seconds", 45))))
         capture_screenshot = bool(args.get("capture_screenshot", True))
+        include_image = bool(args.get("include_image", False))
 
         rec, completed = await self.tasks.wait_for_task(task_id=task_id, timeout_seconds=float(timeout_seconds))
         if rec is None:
@@ -945,10 +1011,19 @@ class ArknightsPlugin(GamePlugin):
                     save=True,
                     max_attempts=10,
                     interval_s=0.7,
+                    render_jpeg=include_image,
                 )
                 payload["screenshot_path"] = str(cap.saved_path.resolve()) if cap.saved_path else None
                 payload["resolution"] = f"{cap.width}x{cap.height}"
-                images.append(ImageAttachment(data=cap.vision_jpeg_bytes, mime_type="image/jpeg", label="task_wait_shot"))
+                payload["image_included"] = include_image
+                if cap.saved_path is not None:
+                    raw_ocr = await run_windows_ocr(
+                        cap.saved_path,
+                        mock_mode=self.config.arknights.mock_mode,
+                    )
+                    payload["ocr"] = compact_ocr_payload(raw_ocr)
+                if include_image and cap.vision_jpeg_bytes:
+                    images.append(ImageAttachment(data=cap.vision_jpeg_bytes, mime_type="image/jpeg", label="task_wait_shot"))
             except Exception as exc:
                 payload["screenshot_error"] = str(exc)
 

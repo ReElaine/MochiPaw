@@ -297,6 +297,7 @@ class AgyQQBridgeService:
                 "• /usage — 查看当前 AGY 模型配额\n"
                 "• /status — 查看后台挂机任务与 AGY 会话状态\n"
                 "• /stop — 立即中止当前后台 MAA 任务及正在运行的 AGY 轮次\n"
+                "• /compact — 压缩当前 AGY 上下文以恢复秒回速度\n"
                 "• /new — 开启全新 AGY 对话（清除上下文）\n"
                 "• /help — 显示本帮助"
             )
@@ -476,14 +477,19 @@ class AgyQQBridgeService:
                 f"- 最终状态: {record.status.value}（耗时 {elapsed:.1f}s）",
                 f"- 执行摘要: {record.result_summary or '无'}",
             ]
+            if "maa_ok" in record.metadata:
+                callback_lines.append(f"- MaaCore 判定成功: {bool(record.metadata['maa_ok'])}")
             if record.error:
                 callback_lines.append(f"- 异常信息: {record.error}")
+            ocr_texts = record.metadata.get("settlement_ocr_texts")
+            if isinstance(ocr_texts, list) and ocr_texts:
+                callback_lines.append(f"- 结算画面 OCR: {' | '.join(str(t) for t in ocr_texts[:20])}")
             if settlement_path:
                 callback_lines.append(f"- 结算截图路径: {settlement_path}")
             callback_lines.append(f"- 当前连续自动回调次数: {count + 1}/{limit}")
             callback_lines.append(
                 "\n请你处理本次后台回调：\n"
-                "1. 如有结算截图路径，先用 read_file 查看该截图确认是否三星通关、代理翻车或弹窗阻塞；\n"
+                "1. 优先根据 MaaCore 判定结果与「结算画面 OCR」判断是否成功通关；仅在 MAA 报错/异常、OCR 不明确或需要确认星级/异常弹窗时才用 read_file 查看结算截图（避免无谓塞图进上下文）；\n"
                 "2. 如果任务失败且用户此前要求自动重试或连推后续关卡，可查阅日志/换作业或继续下一关；\n"
                 "3. 如果已全部完成或需要用户确认，请给出简洁清晰的中文汇报（如需把特定截图发给用户可调用 qq_send_image，否则若未发起新后台任务，系统也会自动附带本次结算截图）。"
             )
@@ -667,6 +673,8 @@ class AgyQQBridgeService:
         if not result.ok:
             err_part = result.error or f"status={result.status}"
             reply_text = f"⚠️ 执行出现异常（{err_part}）\n{reply_text}".strip()
+        elif not reply_text and prompt.strip().lower().startswith("/compact"):
+            reply_text = "✅ 上下文已压缩完成，现在可以继续轻快对话啦！"
 
         streamed_delivered = False
         if stream is not None:

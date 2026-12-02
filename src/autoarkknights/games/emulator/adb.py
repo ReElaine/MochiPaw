@@ -223,6 +223,7 @@ class ADBController:
         jpeg_quality: int = 75,
         draw_grid: bool = False,
         save: bool = True,
+        render_jpeg: bool = True,
     ) -> CapturedImage:
         if self.mock_mode:
             png_bytes = _make_mock_screenshot(*self._cached_resolution)
@@ -235,12 +236,17 @@ class ADBController:
                 raise RuntimeError(f"ADB screencap failed (rc={rc}): {err_txt}")
             png_bytes = out
 
-        orig_w, orig_h, jpeg_bytes = render_vision_image(
-            png_bytes,
-            max_width=max_width,
-            jpeg_quality=jpeg_quality,
-            draw_grid=draw_grid,
-        )
+        if render_jpeg:
+            orig_w, orig_h, jpeg_bytes = render_vision_image(
+                png_bytes,
+                max_width=max_width,
+                jpeg_quality=jpeg_quality,
+                draw_grid=draw_grid,
+            )
+        else:
+            with Image.open(io.BytesIO(png_bytes)) as img:
+                orig_w, orig_h = img.size
+            jpeg_bytes = b""
         self._cached_resolution = (orig_w, orig_h)
         self._resolution_verified = True
 
@@ -257,7 +263,7 @@ class ADBController:
             raw_png_bytes=png_bytes,
             vision_jpeg_bytes=jpeg_bytes,
             saved_path=saved_path,
-            has_grid=draw_grid,
+            has_grid=draw_grid if render_jpeg else False,
         )
 
     async def capture_settled_screen(
@@ -268,6 +274,7 @@ class ADBController:
         save: bool = True,
         max_attempts: int = 8,
         interval_s: float = 0.7,
+        render_jpeg: bool = True,
     ) -> CapturedImage:
         """Capture screen, automatically retrying past black fade-out transition frames."""
         attempts = 1 if self.mock_mode else max(1, int(max_attempts))
@@ -278,9 +285,18 @@ class ADBController:
                 jpeg_quality=jpeg_quality,
                 draw_grid=draw_grid,
                 save=False,
+                render_jpeg=False,
             )
             last_cap = cap
             if not is_dark_transition_frame(cap.raw_png_bytes) or idx == attempts - 1:
+                if render_jpeg:
+                    _, _, cap.vision_jpeg_bytes = render_vision_image(
+                        cap.raw_png_bytes,
+                        max_width=max_width,
+                        jpeg_quality=jpeg_quality,
+                        draw_grid=draw_grid,
+                    )
+                    cap.has_grid = draw_grid
                 if save:
                     self.screenshot_dir.mkdir(parents=True, exist_ok=True)
                     ts = time.strftime("%Y%m%d_%H%M%S")

@@ -111,7 +111,7 @@ class AgentAndTaskTests(unittest.IsolatedAsyncioTestCase):
                                                 "type": "function",
                                                 "function": {
                                                     "name": "screen_capture",
-                                                    "arguments": json.dumps({"draw_grid": True, "send_to_qq": True}),
+                                                    "arguments": json.dumps({"include_image": True, "draw_grid": True, "send_to_qq": True}),
                                                 },
                                             }
                                         ],

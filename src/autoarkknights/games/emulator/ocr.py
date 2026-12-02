@@ -217,6 +217,29 @@ async def run_windows_ocr(
         return {"ok": False, "error": f"Failed to parse OCR JSON: {exc}", "raw": out_text[:300], "items": []}
 
 
+def compact_ocr_payload(ocr_data: dict[str, Any], include_bbox: bool = False) -> dict[str, Any]:
+    """Strip verbose OCR fields to keep MCP tool responses compact for LLM context."""
+    if not ocr_data.get("ok"):
+        return {
+            "ok": False,
+            "error": str(ocr_data.get("error") or "OCR failed"),
+            "items": [],
+        }
+    compact_items: list[dict[str, Any]] = []
+    for it in ocr_data.get("items") or []:
+        if not isinstance(it, dict):
+            continue
+        entry: dict[str, Any] = {
+            "text": it.get("text", ""),
+            "x": it.get("x", 0),
+            "y": it.get("y", 0),
+        }
+        if include_bbox and "bbox_norm" in it:
+            entry["bbox_norm"] = it["bbox_norm"]
+        compact_items.append(entry)
+    return {"ok": True, "items": compact_items}
+
+
 _PUNCT_NORM_RE = re.compile(r"[\s\-－—–·•\.．_]+")
 
 
