@@ -388,6 +388,100 @@ class PRTSClientTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(res_cached["filter_applied"])
                 self.assertEqual(level_hits["count"], 1)
 
+    async def test_cross_activity_duplicate_stage_code_disambiguation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            maa_dir = root / "maa"
+            (maa_dir / "resource").mkdir(parents=True)
+
+            # Put older event act1dp_s01 BEFORE newer SideStory act56side_01 to verify priority sorting!
+            prts_levels = [
+                {"stage_id": "act1dp_s01", "cat_one": "活动关卡", "cat_two": "逐影集趣", "cat_three": "DS-1", "name": "午间休息！"},
+                {"stage_id": "act56side_01", "cat_one": "活动关卡", "cat_two": "星星不愿入睡", "cat_three": "DS-1", "name": "小仙女"},
+            ]
+
+            new_copilot = {
+                "stage_name": "act56side_01",
+                "doc": {"title": "星星不愿入睡 - DS-1 - 小仙女", "details": "稳过"},
+                "opers": [{"name": "维什戴尔"}],
+                "actions": [{"type": "Deploy"}],
+            }
+            old_copilot = {
+                "stage_name": "act1dp_s01",
+                "doc": {"title": "逐影集趣 - DS-1", "details": "老活动"},
+                "opers": [{"name": "棘刺"}],
+                "actions": [{"type": "Deploy"}],
+            }
+
+            state = {"empty_new_event": False}
+
+            def handler(request: httpx.Request) -> httpx.Response:
+                if request.url.path == "/arknights/level":
+                    return httpx.Response(200, json={"status_code": 200, "data": prts_levels})
+                if request.url.path == "/copilot/query":
+                    kw = request.url.params.get("levelKeyword")
+                    if kw == "act56side_01":
+                        if state["empty_new_event"]:
+                            return httpx.Response(200, json={"status_code": 200, "data": {"total": 0, "data": []}})
+                        return httpx.Response(
+                            200,
+                            json={
+                                "status_code": 200,
+                                "data": {
+                                    "total": 9,
+                                    "data": [{"id": 111128, "available": True, "views": 500, "rating_level": 9.5, "content": json.dumps(new_copilot, ensure_ascii=False)}],
+                                },
+                            },
+                        )
+                    if kw == "act1dp_s01":
+                        return httpx.Response(
+                            200,
+                            json={
+                                "status_code": 200,
+                                "data": {
+                                    "total": 2,
+                                    "data": [{"id": 103219, "available": True, "views": 200, "rating_level": 9.0, "content": json.dumps(old_copilot, ensure_ascii=False)}],
+                                },
+                            },
+                        )
+                    return httpx.Response(200, json={"status_code": 200, "data": {"total": 45186, "data": []}})
+                return httpx.Response(404)
+
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+                client = PRTSCopilotClient(cache_dir=root / "copilots", maa_dir=maa_dir, http_client=http_client)
+
+                # 1. Newer event act56side_01 wins over act1dp_s01 even without version.json
+                res = await client.search("DS-1")
+                self.assertTrue(res["filter_applied"])
+                self.assertEqual(res["resolved_stage_id"], "act56side_01")
+                self.assertEqual(res["resolved_activity"], "星星不愿入睡")
+                self.assertEqual(res["results"][0]["id"], 111128)
+                self.assertEqual(len(res["other_matching_stages"]), 1)
+                self.assertEqual(res["other_matching_stages"][0]["stage_id"], "act1dp_s01")
+
+                # 2. Even if new event has 0 copilots so far, NEVER silently fall back to older unrelated activity act1dp_s01!
+                state["empty_new_event"] = True
+                res_empty = await client.search("DS-1")
+                self.assertTrue(res_empty["filter_applied"])
+                self.assertEqual(res_empty["resolved_stage_id"], "act56side_01")
+                self.assertEqual(res_empty["results"], [])
+                state["empty_new_event"] = False
+
+                # 3. Explicit activity parameter selects the requested event
+                res_old = await client.search("DS-1", activity="逐影集趣")
+                self.assertEqual(res_old["resolved_stage_id"], "act1dp_s01")
+                self.assertEqual(res_old["resolved_activity"], "逐影集趣")
+                self.assertEqual(res_old["results"][0]["id"], 103219)
+
+                # 4. MAA resource/version.json active activity takes #1 priority
+                (maa_dir / "resource" / "version.json").write_text(
+                    json.dumps({"activity": {"name": "逐影集趣"}, "last_updated": "2026-12-02 05:32:04.000"}, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+                client.invalidate_cache(reset_prts_levels=False)
+                res_active = await client.search("DS-1")
+                self.assertEqual(res_active["resolved_stage_id"], "act1dp_s01")
+
 
 if __name__ == "__main__":
     unittest.main()

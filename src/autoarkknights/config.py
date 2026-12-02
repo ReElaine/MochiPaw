@@ -98,6 +98,7 @@ class ArknightsConfig:
     prts_base_url: str = "https://prts.maa.plus"
     copilot_cache_dir: str = r"data\copilots"
     guard_maa_gui_process: bool = True
+    auto_update_resource_on_startup: bool = False
 
 
 @dataclass

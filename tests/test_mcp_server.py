@@ -95,11 +95,13 @@ runtime:
                 # 4. tools/list
                 list_resp = await rpc({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
                 tool_names = {t["name"] for t in list_resp["result"]["tools"]}
-                self.assertEqual(len(tool_names), 18)
+                self.assertEqual(len(tool_names), 20)
                 self.assertIn("screen_capture", tool_names)
                 self.assertIn("screen_tap_text", tool_names)
                 self.assertIn("task_wait", tool_names)
                 self.assertIn("system_time_and_schedule", tool_names)
+                self.assertIn("arknights_check_maa_update", tool_names)
+                self.assertIn("arknights_update_maa", tool_names)
 
                 # 5. tools/call screen_capture (defaults now enable grid + OCR) returns native ImageContent + OCR coordinates
                 shot_resp = await rpc(

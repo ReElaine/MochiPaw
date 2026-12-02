@@ -20,6 +20,8 @@ _MODE_SUFFIX_RE = re.compile(r"(#f#|#s)$", re.IGNORECASE)
 _PAREN_TAG_RE = re.compile(r"[（(]\s*(标准|磨难|简单|突袭)\s*[）)]\s*$")
 # Trailing space/inline Chinese mode tags typed by user/AI, e.g. 'OS-EX-1 突袭', '12-4磨难'
 _TRAILING_MODE_RE = re.compile(r"(?:\s*[（(]?\s*(突袭|磨难|标准|简单)\s*[）)]?)\s*$")
+# Extract numeric event sequence from stage_id like 'act56side_01', 'act6bossrush_01', 'act3break_04'
+_ACT_NUM_RE = re.compile(r"^act(\d+)", re.IGNORECASE)
 
 _DIFFICULTY_LABELS: dict[int, str] = {
     1: "仅普通",
@@ -27,7 +29,8 @@ _DIFFICULTY_LABELS: dict[int, str] = {
     3: "普通+突袭",
 }
 
-_PRTS_LEVELS_CACHE_TTL_S = 24 * 3600
+# Keep PRTS /arknights/level cache relatively fresh (2h) so Day-1 new events are picked up quickly
+_PRTS_LEVELS_CACHE_TTL_S = 2 * 3600
 _PRTS_LEVELS_REFRESH_COOLDOWN_S = 300
 
 
@@ -84,21 +87,46 @@ def _parse_stage_query(stage: str) -> tuple[str, bool, str | None]:
     return raw, wants_hard, explicit_tag
 
 
-def _stage_id_priority(stage_id: str, paren_tag: str | None = None) -> tuple[int, int, int, int]:
-    """Lower tuple = higher priority as default stage_id for a base code."""
+def _extract_activity_num(stage_id: str) -> int:
+    m = _ACT_NUM_RE.match(stage_id.strip())
+    return int(m.group(1)) if m else 0
+
+
+def _stage_id_priority(
+    stage_id: str,
+    paren_tag: str | None = None,
+    cat_two: str = "",
+    active_activity_name: str = "",
+) -> tuple[int, int, int, int, int, int]:
+    """Lower tuple = higher priority as default stage_id for a display stage code.
+
+    Priority order:
+      1. Matches current active event in MAA resource/version.json (if known)
+      2. Untagged / 标准 over 简单 / 磨难
+      3. Base stage_id over #f# / #s
+      4. Clean stage_id over _rep / _perm
+      5. Non-tough_ over tough_
+      6. Newer event number (higher actNN, e.g. act56side_01 > act1dp_s01; act6bossrush > act1bossrush)
+    """
     sid_low = stage_id.lower()
+    active_rank = 1
+    if active_activity_name and cat_two:
+        a = active_activity_name.strip().lower()
+        c = cat_two.strip().lower()
+        if a and c and (a == c or a in c or c in a):
+            active_rank = 0
+
     has_rerun = 1 if _RERUN_SUFFIX_RE.search(sid_low) else 0
     has_mode = 1 if _MODE_SUFFIX_RE.search(sid_low) else 0
-    # Prefer untagged or 标准 over 磨难 / 简单 when user omits difficulty tag
     if paren_tag in (None, "", "标准"):
         tag_rank = 0
     elif paren_tag == "简单":
         tag_rank = 1
     else:
         tag_rank = 2
-    # Prefer non-tough_ id over tough_ when untagged
     is_tough = 1 if sid_low.startswith("tough_") else 0
-    return (tag_rank, has_mode, has_rerun, is_tough)
+    neg_act_num = -_extract_activity_num(sid_low)
+    return (active_rank, tag_rank, has_mode, has_rerun, is_tough, neg_act_num)
 
 
 def _format_difficulty(val: Any) -> str | None:
@@ -153,6 +181,7 @@ class PRTSCopilotClient:
         # Indexed stage_id candidates (ordered by priority, deduplicated)
         self._code_map: dict[str, list[str]] | None = None
         self._name_map: dict[str, list[str]] | None = None
+        self._level_meta: dict[str, dict[str, str]] = {}
         self._prts_levels_data: list[dict[str, Any]] | None = None
         self._prts_levels_loaded: bool = False
         self._last_levels_fetch_ts: float = 0.0
@@ -164,6 +193,35 @@ class PRTSCopilotClient:
     def _invalidate_stage_index(self) -> None:
         self._code_map = None
         self._name_map = None
+        self._level_meta = {}
+
+    def invalidate_cache(self, reset_prts_levels: bool = True) -> None:
+        """Clear in-memory stage index (and optionally force next query to refresh /arknights/level)."""
+        self._invalidate_stage_index()
+        if reset_prts_levels:
+            self._prts_levels_data = None
+            self._prts_levels_loaded = False
+            self._last_levels_fetch_ts = 0.0
+
+    def _load_current_activity_name(self) -> str:
+        """Read current active event name from MAA resource/version.json if available."""
+        if self.maa_dir is None:
+            return ""
+        for p in (
+            self.maa_dir / "resource" / "version.json",
+            self.maa_dir / "cache" / "resource" / "version.json",
+        ):
+            if not p.is_file():
+                continue
+            try:
+                data = json.loads(p.read_text(encoding="utf-8-sig"))
+                if isinstance(data, dict):
+                    act = data.get("activity")
+                    if isinstance(act, dict) and act.get("name"):
+                        return str(act["name"]).strip()
+            except Exception:
+                continue
+        return ""
 
     def _load_disk_prts_levels(self) -> tuple[list[dict[str, Any]] | None, bool]:
         """Load cached /arknights/level JSON from disk. Returns (levels, is_fresh)."""
@@ -219,7 +277,6 @@ class PRTSCopilotClient:
         except Exception as exc:
             logger.warning("Could not fetch PRTS /arknights/level (falling back to local cache/stages.json): %s", exc)
 
-        # Mark loaded for this session if we already have disk cache or failed once, to avoid spamming upstream
         self._prts_levels_loaded = True
 
     def _build_stage_index(self) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
@@ -227,17 +284,24 @@ class PRTSCopilotClient:
         if self._code_map is not None and self._name_map is not None:
             return self._code_map, self._name_map
 
-        # Lazy-read disk cache if synchronous caller runs before any async search/download
         if self._prts_levels_data is None:
             cached, _ = self._load_disk_prts_levels()
             if cached is not None:
                 self._prts_levels_data = cached
 
-        # Temporary buckets storing (priority_tuple, stage_id)
-        code_buckets: dict[str, list[tuple[tuple[int, int, int, int], str]]] = {}
-        name_buckets: dict[str, list[tuple[tuple[int, int, int, int], str]]] = {}
+        active_activity = self._load_current_activity_name()
 
-        def _add(bucket: dict[str, list[tuple[tuple[int, int, int, int], str]]], key: str, sid: str, prio: tuple[int, int, int, int]) -> None:
+        # Temporary buckets storing (priority_tuple, stage_id)
+        code_buckets: dict[str, list[tuple[tuple[int, int, int, int, int, int], str]]] = {}
+        name_buckets: dict[str, list[tuple[tuple[int, int, int, int, int, int], str]]] = {}
+        level_meta: dict[str, dict[str, str]] = {}
+
+        def _add(
+            bucket: dict[str, list[tuple[tuple[int, int, int, int, int, int], str]]],
+            key: str,
+            sid: str,
+            prio: tuple[int, int, int, int, int, int],
+        ) -> None:
             if not key or not sid:
                 return
             bucket.setdefault(key, []).append((prio, sid))
@@ -250,35 +314,46 @@ class PRTSCopilotClient:
             if not sid:
                 continue
             base_sid = canonical_stage_id(sid)
+            cat_one = str(entry.get("cat_one") or "").strip()
+            cat_two = str(entry.get("cat_two") or "").strip()
             cat_three = str(entry.get("cat_three") or "").strip()
             stage_title = str(entry.get("name") or "").strip()
 
+            meta_obj = {
+                "stage_id": base_sid,
+                "cat_one": cat_one,
+                "cat_two": cat_two,
+                "cat_three": cat_three,
+                "name": stage_title,
+            }
+            level_meta.setdefault(base_sid.lower(), meta_obj)
+            level_meta.setdefault(sid.lower(), meta_obj)
+
             # Direct stage_id self-mapping
-            _add(code_buckets, _normalize_code_key(sid), sid, (0, 0, 0, 0))
+            _add(code_buckets, _normalize_code_key(sid), sid, (0, 0, 0, 0, 0, -_extract_activity_num(sid)))
             if base_sid and base_sid != sid:
-                _add(code_buckets, _normalize_code_key(base_sid), base_sid, (0, 0, 0, 0))
+                _add(code_buckets, _normalize_code_key(base_sid), base_sid, (0, 0, 0, 0, 0, -_extract_activity_num(base_sid)))
 
             if cat_three:
                 m_tag = _PAREN_TAG_RE.search(cat_three)
                 paren_tag = m_tag.group(1) if m_tag else None
                 exact_key = _normalize_code_key(cat_three)
-                prio_exact = _stage_id_priority(sid, None)
-                # Prefer base_sid (without #f#/#s) first, keep raw sid secondary
-                _add(code_buckets, exact_key, base_sid, (prio_exact[0], 0, prio_exact[2], prio_exact[3]))
+                prio_exact = _stage_id_priority(sid, None, cat_two=cat_two, active_activity_name=active_activity)
+                _add(code_buckets, exact_key, base_sid, (prio_exact[0], prio_exact[1], 0, prio_exact[3], prio_exact[4], prio_exact[5]))
                 if sid != base_sid:
                     _add(code_buckets, exact_key, sid, prio_exact)
 
                 if m_tag:
                     base_code = _normalize_code_key(cat_three[: m_tag.start()])
-                    prio_base = _stage_id_priority(sid, paren_tag)
-                    _add(code_buckets, base_code, base_sid, (prio_base[0], 0, prio_base[2], prio_base[3]))
+                    prio_base = _stage_id_priority(sid, paren_tag, cat_two=cat_two, active_activity_name=active_activity)
+                    _add(code_buckets, base_code, base_sid, (prio_base[0], prio_base[1], 0, prio_base[3], prio_base[4], prio_base[5]))
                     if sid != base_sid:
                         _add(code_buckets, base_code, sid, prio_base)
 
             if stage_title:
                 title_key = _normalize_code_key(stage_title)
-                prio_name = _stage_id_priority(sid, None)
-                _add(name_buckets, title_key, base_sid, (prio_name[0], 0, prio_name[2], prio_name[3]))
+                prio_name = _stage_id_priority(sid, None, cat_two=cat_two, active_activity_name=active_activity)
+                _add(name_buckets, title_key, base_sid, (prio_name[0], prio_name[1], 0, prio_name[3], prio_name[4], prio_name[5]))
 
         # 2. Secondary source: MAA resource/stages.json (drop stages + brand-new rerun _rep IDs)
         if self.maa_dir is not None:
@@ -317,17 +392,16 @@ class PRTSCopilotClient:
                         continue
                     base_sid = canonical_stage_id(sid)
                     prio = _stage_id_priority(sid, None)
-                    # Slightly lower tie-breaker priority than /arknights/level (offset rerun/mode)
                     _add(code_buckets, _normalize_code_key(sid), sid, prio)
                     if code:
                         ckey = _normalize_code_key(code)
                         if base_sid and base_sid != sid:
-                            _add(code_buckets, ckey, base_sid, (prio[0], 0, 0, prio[3]))
+                            _add(code_buckets, ckey, base_sid, (prio[0], prio[1], 0, 0, prio[4], prio[5]))
                         _add(code_buckets, ckey, sid, prio)
                 if entries:
                     break
 
-        def _finalize(buckets: dict[str, list[tuple[tuple[int, int, int, int], str]]]) -> dict[str, list[str]]:
+        def _finalize(buckets: dict[str, list[tuple[tuple[int, int, int, int, int, int], str]]]) -> dict[str, list[str]]:
             result: dict[str, list[str]] = {}
             for key, pairs in buckets.items():
                 pairs.sort(key=lambda item: item[0])
@@ -340,9 +414,10 @@ class PRTSCopilotClient:
 
         self._code_map = _finalize(code_buckets)
         self._name_map = _finalize(name_buckets)
+        self._level_meta = level_meta
         return self._code_map, self._name_map
 
-    def _lookup_mapped_ids(self, stage: str) -> list[str]:
+    def _lookup_mapped_ids(self, stage: str, activity: str | None = None) -> list[str]:
         """Resolve stage code / name / stage_id to ordered mapped stage_ids from index."""
         code_map, name_map = self._build_stage_index()
         cleaned, _, explicit_tag = _parse_stage_query(stage)
@@ -357,32 +432,53 @@ class PRTSCopilotClient:
             keys_to_try.append(_normalize_code_key(f"{cleaned}({explicit_tag})"))
         keys_to_try.extend([raw_key, clean_key])
 
+        matched: list[str] = []
         for key in keys_to_try:
             if key in code_map:
-                return list(code_map[key])
+                matched = list(code_map[key])
+                break
 
-        # Fallback: match Chinese stage title (e.g. '饮净水', '以人的名')
-        if clean_key in name_map:
-            return list(name_map[clean_key])
-        return []
+        if not matched and clean_key in name_map:
+            matched = list(name_map[clean_key])
 
-    def resolve_stage_keyword(self, stage: str) -> str:
-        """Resolve a user-facing stage code (e.g. 'OS-10', 'OS-EX-1', 'H12-4') to its canonical PRTS stage_id."""
+        if matched and activity and activity.strip():
+            act_q = activity.strip().lower()
+            filtered = []
+            for sid in matched:
+                meta = self._level_meta.get(canonical_stage_id(sid).lower()) or self._level_meta.get(sid.lower()) or {}
+                hay = f"{meta.get('cat_two', '')} {meta.get('name', '')} {sid}".lower()
+                if act_q in hay:
+                    filtered.append(sid)
+            if filtered:
+                return filtered
+
+        return matched
+
+    def _distinct_mapped_bases(self, mapped: list[str]) -> list[str]:
+        bases: list[str] = []
+        for sid in mapped:
+            b = canonical_stage_id(sid)
+            if b and b not in bases:
+                bases.append(b)
+        return bases
+
+    def resolve_stage_keyword(self, stage: str, activity: str | None = None) -> str:
+        """Resolve a user-facing stage code (e.g. 'OS-10', 'OS-EX-1', 'DS-1', 'H12-4') to its canonical PRTS stage_id."""
         cleaned, _, _ = _parse_stage_query(stage)
         if not cleaned:
             return stage.strip()
-        mapped = self._lookup_mapped_ids(stage)
+        mapped = self._lookup_mapped_ids(stage, activity=activity)
         if mapped:
             return canonical_stage_id(mapped[0])
         return canonical_stage_id(cleaned)
 
-    def stage_candidates(self, stage: str) -> list[str]:
-        """Return ordered candidate levelKeywords (canonical base stage_id first, then variants, then raw code)."""
+    def stage_candidates(self, stage: str, activity: str | None = None) -> list[str]:
+        """Return ordered candidate levelKeywords for the PRIMARY resolved stage (never silently falling back to an unrelated activity)."""
         cleaned, wants_hard, _ = _parse_stage_query(stage)
         if not cleaned:
             return []
 
-        mapped = self._lookup_mapped_ids(stage)
+        mapped = self._lookup_mapped_ids(stage, activity=activity)
         ordered: list[str] = []
 
         def _push(val: str) -> None:
@@ -390,28 +486,35 @@ class PRTSCopilotClient:
             if v and v not in ordered:
                 ordered.append(v)
 
-        # Cap mapped base candidates to avoid spamming PRTS on highly ambiguous codes (e.g. LT-2)
-        for sid in mapped[:4]:
-            _push(canonical_stage_id(sid))
-            _push(strip_rerun_suffix(sid))
-            _push(sid)
+        if mapped:
+            # Lock to the top-ranked stage's canonical base so e.g. DS-1 (act56side_01) never silently mixes in act1dp_s01
+            primary_base = canonical_stage_id(mapped[0])
+            _push(primary_base)
+            for sid in mapped:
+                if canonical_stage_id(sid).lower() == primary_base.lower():
+                    _push(strip_rerun_suffix(sid))
+                    _push(sid)
+            if wants_hard:
+                _push(f"{primary_base}#f#")
+        else:
+            _push(canonical_stage_id(cleaned))
+            _push(strip_rerun_suffix(cleaned))
+            _push(cleaned)
 
-        if wants_hard and mapped:
-            base = canonical_stage_id(mapped[0])
-            _push(f"{base}#f#")
+        return ordered[:5]
 
-        _push(canonical_stage_id(cleaned))
-        _push(strip_rerun_suffix(cleaned))
-        _push(cleaned)
-        return ordered[:6]
-
-    def stage_aliases(self, stage: str) -> set[str]:
-        """Return lowercase set of all acceptable stage_name aliases for validation (with/without _rep, #f#, #s)."""
+    def stage_aliases(self, stage: str, activity: str | None = None) -> set[str]:
+        """Return lowercase set of all acceptable stage_name aliases for download validation."""
         aliases: set[str] = set()
-        for cand in self.stage_candidates(stage):
-            aliases.add(cand.lower())
-            aliases.add(strip_rerun_suffix(cand).lower())
-            aliases.add(canonical_stage_id(cand).lower())
+        cleaned, _, _ = _parse_stage_query(stage)
+        mapped = self._lookup_mapped_ids(stage, activity=activity)
+        for sid in mapped:
+            aliases.add(sid.lower())
+            aliases.add(strip_rerun_suffix(sid).lower())
+            aliases.add(canonical_stage_id(sid).lower())
+        for cand in (cleaned, strip_rerun_suffix(cleaned), canonical_stage_id(cleaned)):
+            if cand:
+                aliases.add(cand.lower())
         return {a for a in aliases if a}
 
     async def _get_json(self, path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -448,7 +551,7 @@ class PRTSCopilotClient:
                 parsed = raw_content
 
             stage_name = str(parsed.get("stage_name") or "").strip()
-            # Client-side guard: verify the copilot actually targets this stage (or its canonical base equivalent)
+            # Client-side guard: verify the copilot actually targets this specific stage
             if allowed_aliases and stage_name:
                 sn_lower = stage_name.lower()
                 sn_no_rep = strip_rerun_suffix(stage_name).lower()
@@ -487,7 +590,6 @@ class PRTSCopilotClient:
                 ).to_dict()
             )
 
-        # When caller specifically asks for 突袭, rank 仅突袭 / 普通+突袭 copilots ahead of 仅普通
         if wants_hard and len(matched) > 1:
             def _hard_rank(item: dict[str, Any]) -> int:
                 d = item.get("difficulty")
@@ -507,15 +609,17 @@ class PRTSCopilotClient:
         limit: int = 8,
         order_by: str = "views",
         operator: str | None = None,
+        activity: str | None = None,
     ) -> dict[str, Any]:
         await self._ensure_prts_levels()
-        # If stage isn't found in cached levels yet (e.g. brand-new event launched today), try refreshing once
-        if not self._lookup_mapped_ids(stage):
+        # Refresh once if stage wasn't found OR if user specified an activity that didn't match cached levels
+        mapped_initial = self._lookup_mapped_ids(stage, activity=activity)
+        if not mapped_initial:
             await self._ensure_prts_levels(force_refresh=True)
+            mapped_initial = self._lookup_mapped_ids(stage, activity=activity)
 
         _, wants_hard, _ = _parse_stage_query(stage)
-        candidates = self.stage_candidates(stage)
-        allowed_aliases = self.stage_aliases(stage)
+        candidates = self.stage_candidates(stage, activity=activity)
         tried: list[dict[str, Any]] = []
 
         best_keyword = candidates[0] if candidates else stage
@@ -525,6 +629,12 @@ class PRTSCopilotClient:
         filter_applied = False
 
         for cand in candidates or [stage]:
+            # Strict per-candidate alias set so unrelated activities sharing the same code are NEVER mixed in
+            cand_aliases = {
+                cand.lower(),
+                strip_rerun_suffix(cand).lower(),
+                canonical_stage_id(cand).lower(),
+            }
             params: dict[str, Any] = {
                 "page": 1,
                 "limit": max(1, min(25, int(limit))),
@@ -539,10 +649,10 @@ class PRTSCopilotClient:
             data = payload.get("data") or {}
             items = data.get("data") or []
             total = int(data.get("total") or 0)
-            matched, filtered_out = self._parse_copilot_entries(items, allowed_aliases, wants_hard=wants_hard)
+            matched, filtered_out = self._parse_copilot_entries(items, cand_aliases, wants_hard=wants_hard)
             tried.append({"levelKeyword": cand, "upstream_total": total, "matched": len(matched)})
 
-            # Upstream PRTS silently returns the entire catalog (~45,000+) when levelKeyword is unrecognized.
+            # Recognize valid filtered response (including genuine total == 0 on a newly opened stage)
             looks_filtered = (total < 5000 and len(matched) > 0) or (len(matched) > 0 and filtered_out == 0)
             if looks_filtered:
                 best_keyword = cand
@@ -552,7 +662,13 @@ class PRTSCopilotClient:
                 filter_applied = True
                 break
 
-            if not best_results and matched:
+            if total == 0 and filtered_out == 0 and not filter_applied:
+                best_keyword = cand
+                best_total = 0
+                best_results = []
+                best_filtered_out = 0
+                filter_applied = True
+            elif not best_results and matched:
                 best_keyword = cand
                 best_total = total
                 best_results = matched
@@ -571,6 +687,37 @@ class PRTSCopilotClient:
             "results": best_results,
             "tried_keywords": tried,
         }
+        primary_meta = self._level_meta.get(canonical_stage_id(best_keyword).lower())
+        if primary_meta:
+            if primary_meta.get("cat_two"):
+                out["resolved_activity"] = primary_meta["cat_two"]
+            if primary_meta.get("name"):
+                out["resolved_stage_title"] = primary_meta["name"]
+
+        # Surface any other activities sharing the same display code (e.g. DS-1 -> 星星不愿入睡 vs 逐影集趣)
+        distinct_bases = self._distinct_mapped_bases(mapped_initial)
+        primary_base_low = canonical_stage_id(best_keyword).lower()
+        others: list[dict[str, str]] = []
+        for b in distinct_bases:
+            if b.lower() == primary_base_low:
+                continue
+            m = self._level_meta.get(b.lower()) or {}
+            others.append(
+                {
+                    "stage_id": b,
+                    "activity": m.get("cat_two", ""),
+                    "title": m.get("name", ""),
+                }
+            )
+            if len(others) >= 6:
+                break
+        if others:
+            out["other_matching_stages"] = others
+            out["disambiguation_note"] = (
+                f"代号 '{stage}' 存在多个同名活动关卡，已优先匹配最新/当前活动 '{out.get('resolved_activity', best_keyword)}' ({best_keyword})；"
+                "如需其他活动请传 activity 参数或直接传对应 stage_id。"
+            )
+
         if wants_hard:
             out["mode_hint"] = "突袭（已优先排序支持突袭的作业，请留意 difficulty 字段）"
         if best_filtered_out > 0:
@@ -578,14 +725,19 @@ class PRTSCopilotClient:
         if not filter_applied:
             out["warning"] = (
                 f"PRTS 上游未匹配到关卡 '{stage}'（已尝试 {candidates}，上游返回 total={best_total}），"
-                "已自动过滤不相关作业以免误导。请核对关卡代号或直接传入 PRTS stage_id（如 act46side_ex01）。"
+                "已自动过滤不相关作业以免误导。请核对关卡代号或直接传入 PRTS stage_id（如 act56side_01）。"
             )
         return out
 
-    async def download(self, copilot_id: int, expected_stage: str | None = None) -> dict[str, Any]:
+    async def download(
+        self,
+        copilot_id: int,
+        expected_stage: str | None = None,
+        activity: str | None = None,
+    ) -> dict[str, Any]:
         if expected_stage:
             await self._ensure_prts_levels()
-            if not self._lookup_mapped_ids(expected_stage):
+            if not self._lookup_mapped_ids(expected_stage, activity=activity):
                 await self._ensure_prts_levels(force_refresh=True)
 
         payload = await self._get_json(f"/copilot/get/{int(copilot_id)}")
@@ -610,7 +762,7 @@ class PRTSCopilotClient:
             raise ValueError(f"Copilot #{copilot_id} contains no battle actions.")
 
         if expected_stage:
-            allowed = self.stage_aliases(expected_stage)
+            allowed = self.stage_aliases(expected_stage, activity=activity)
             sn_lower = stage_name.lower()
             sn_no_rep = strip_rerun_suffix(stage_name).lower()
             sn_canon = canonical_stage_id(stage_name).lower()

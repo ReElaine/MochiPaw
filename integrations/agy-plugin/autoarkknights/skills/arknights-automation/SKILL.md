@@ -20,8 +20,9 @@ Follow this general, activity-agnostic procedure whenever the user asks to clear
 5. Never assume fixed menu layouts across events — always reason from the live screenshot.
 
 ## 3. PRTS Copilot Search & Execution
-1. Call `arknights_search_copilot(stage=...)` with the stage code (e.g. `OS-10`, `OS-EX-1`, `OS-EX-8 突袭`, `H12-4`).
-2. Inspect `filter_applied`, `difficulty` (`普通+突袭` / `仅突袭` / `仅普通`), `operators`, `groups`, `rating_level`, and `views`.
+1. If a brand-new event just launched or MAA fails to recognize a new stage/operator, call `arknights_check_maa_update` and `arknights_update_maa(target="auto")` first (when no MAA task or desktop `MAA.exe` is running).
+2. Call `arknights_search_copilot(stage=...)` with the stage code (e.g. `DS-1`, `OS-EX-1`, `OS-EX-8 突袭`, `H12-4`). Pass `activity="..."` if the stage code exists in multiple events and you want a specific one; verify `resolved_activity` matches the active event on screen.
+3. Inspect `filter_applied`, `resolved_activity`, `difficulty` (`普通+突袭` / `仅突袭` / `仅普通`), `operators`, `groups`, `rating_level`, and `views`.
    - For challenge mode (突袭), pick a copilot whose `difficulty` is `普通+突袭` or `仅突袭` and verify the game UI is switched to challenge mode before starting.
 3. Confirm via screenshot that the game is on the target stage's preparation screen (with `开始行动` visible and proxy battle unchecked).
 4. Call `arknights_run_copilot(copilot_id=..., stage_label=...)`.

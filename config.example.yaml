@@ -68,6 +68,8 @@ arknights:
   copilot_cache_dir: "data\\copilots"
   # 是否自动检测桌面版 MAA.exe 运行冲突（防止与 Windows 定时任务抢模拟器）
   guard_maa_gui_process: true
+  # 启动 MCP Server 时是否静默自动热更新 MAA 游戏资源（默认 false，可按需通过 arknights_update_maa 工具触发）
+  auto_update_resource_on_startup: false
 
 runtime:
   data_dir: "data"

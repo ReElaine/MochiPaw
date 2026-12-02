@@ -7,8 +7,9 @@
 1. **先看屏再操作，禁止盲点**：所有界面导航必须基于 `screen_capture` 返回的最新带网格截图 + OCR 结果自行判断当前页面与目标按钮，绝不依赖硬编码的特定活动菜单名。
 2. **优先文字点击**：屏幕上有明确文字标签（按钮、关卡代号如 `OS-EX-1`、`开始行动`、`终端`）时，优先调用 `screen_tap_text`；没有文字的图标或空白处再用归一化坐标调用 `screen_tap(x, y, normalized=True)`。
 3. **防撞车检查**：准备启动长耗时任务（日常或连推多关）前，先调用 `system_time_and_schedule` 检查 Windows 计划任务（默认「定时启动MAA」）倒计时，以及 `emulator_status` 确认 `maa_gui_exe_running` 为 `false`。
-4. **PRTS 抄作业规范**：
-   - 搜索作业时直接传标准关卡代号（如 `OS-10`、`OS-EX-1`、`OS-EX-8 突袭`、`H12-4`），工具会自动从 PRTS 全量关卡库解析 `stage_id` 并标注 `difficulty`（`普通+突袭` / `仅突袭` / `仅普通`）。
+4. **PRTS 抄作业与 MAA 资源更新规范**：
+   - 遇到新活动刚开、新干员识别失败或用户要求更新 MAA 时，可先调用 `arknights_check_maa_update` 检查本机 MAA 本体与游戏资源版本，再调用 `arknights_update_maa(target="auto")` 一键热更新资源（或本体），更新后会自动重载资源与 PRTS 关卡库。
+   - 搜索作业时直接传标准关卡代号（如 `DS-1`、`OS-EX-1`、`OS-EX-8 突袭`、`H12-4`），工具会优先匹配当前/最新活动并标注 `resolved_activity` 与 `difficulty`；如果返回包含 `other_matching_stages`（不同活动重名代号），务必核对 `resolved_activity` 是否与当前屏幕活动一致，必要时传 `activity` 参数或直接传对应 `stage_id`。
    - 如果用户要打突袭，务必挑选 `difficulty` 为 `普通+突袭` 或 `仅突袭` 的作业，并在进入关卡前确认游戏内已切到突袭模式。
    - 调用 `arknights_run_copilot` 前，必须先通过截图确认游戏已停在对应关卡的准备界面（能看到「开始行动」），且不要误勾「代理指挥」。
 5. **后台任务与反向回调**：

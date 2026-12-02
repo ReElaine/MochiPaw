@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from pathlib import Path
 from typing import Any
 
 from autoarkknights.config import AppConfig
@@ -10,6 +11,7 @@ from autoarkknights.core.task_manager import TaskManager, TaskRecord
 from autoarkknights.core.types import ImageAttachment, SessionContext, ToolResult
 from autoarkknights.games.arknights.maa_config import MaaConfigManager
 from autoarkknights.games.arknights.maa_logs import MaaLogReader
+from autoarkknights.games.arknights.maa_updater import MaaUpdater
 from autoarkknights.games.arknights.maacore import MaaCoreEngine, MaaEvent
 from autoarkknights.games.arknights.prts import PRTSCopilotClient
 from autoarkknights.games.base import GamePlugin
@@ -48,6 +50,7 @@ class ArknightsPlugin(GamePlugin):
         maacore: MaaCoreEngine | None = None,
         maa_config: MaaConfigManager | None = None,
         maa_logs: MaaLogReader | None = None,
+        maa_updater: MaaUpdater | None = None,
         prts: PRTSCopilotClient | None = None,
     ) -> None:
         self.config = config
@@ -80,6 +83,11 @@ class ArknightsPlugin(GamePlugin):
             guard_maa_gui_process=config.arknights.guard_maa_gui_process and not mock,
         )
         self.maa_logs = maa_logs or MaaLogReader(maa_dir=config.arknights.maa_dir)
+        self.maa_updater = maa_updater or MaaUpdater(
+            maa_dir=config.arknights.maa_dir,
+            update_cache_dir=Path(config.runtime.data_dir) / "maa_updates",
+            mock_mode=mock,
+        )
         self.prts = prts or PRTSCopilotClient(
             base_url=config.arknights.prts_base_url,
             cache_dir=config.arknights.copilot_cache_dir,
@@ -92,11 +100,29 @@ class ArknightsPlugin(GamePlugin):
 
     @property
     def description(self) -> str:
-        return "明日方舟全自动操控（MuMu 12 / ADB 视觉点击 / MaaCore.dll 日常与抄作业 / PRTS 作业站 / 配置与日志诊断）"
+        return "明日方舟全自动操控（MuMu 12 / ADB 视觉点击 / MaaCore.dll 日常与抄作业 / MAA 自动更新 / PRTS 作业站 / 配置与日志诊断）"
 
     @property
     def system_prompt_addon(self) -> str:
         return ARKNIGHTS_SYSTEM_PROMPT
+
+    async def startup(self) -> None:
+        # Apply any staged MAA binary update BEFORE MaaCore.dll is ever loaded into this process
+        try:
+            pending = self.maa_updater.apply_pending_full_update()
+            if pending and pending.get("applied"):
+                self.prts.invalidate_cache(reset_prts_levels=True)
+        except Exception as exc:
+            logger.warning("Applying pending MAA full update on startup failed: %s", exc)
+
+        if self.config.arknights.auto_update_resource_on_startup and not self.config.arknights.mock_mode:
+            try:
+                res = await self.maa_updater.update(target="resource")
+                if res.get("updated"):
+                    self.prts.invalidate_cache(reset_prts_levels=True)
+                    logger.info("Auto-updated MAA resource on startup: %s", res.get("after"))
+            except Exception as exc:
+                logger.warning("Startup MAA resource auto-update failed: %s", exc)
 
     async def shutdown(self) -> None:
         self.maacore.destroy()
@@ -269,14 +295,57 @@ class ArknightsPlugin(GamePlugin):
                 },
                 handler=self._tool_read_logs,
             ),
-            # --- PRTS Copilot ---
+            # --- MAA Auto Update ---
             ToolSpec(
-                name="arknights_search_copilot",
-                description="在 PRTS 作业站搜索指定关卡的 MAA 自动战斗作业。自动同步 PRTS 全量关卡库，支持全量关卡代号（含 EX/S/H/MO/主线/复刻/突袭，如 OS-10、OS-EX-1、OS-EX-8 突袭、H12-4、1-7）、中文关名或 stage_id（如 act46side_ex01），并标注 difficulty（普通/突袭）。",
+                name="arknights_check_maa_update",
+                description="检查本机 MAA 本体版本与游戏资源（resource/version.json）是否有新版本，返回当前与远程最新活动名、更新时间及可更新项（只读，不改动文件）。",
                 parameters={
                     "type": "object",
                     "properties": {
-                        "stage": {"type": "string", "description": "关卡代号（如 OS-EX-1、OS-EX-8 突袭、H12-4）、中文关名或 stage_id。"},
+                        "channel": {
+                            "type": "string",
+                            "enum": ["stable", "beta", "alpha"],
+                            "description": "MAA 本体发布渠道（默认 stable）。",
+                        },
+                    },
+                    "required": [],
+                },
+                handler=self._tool_check_maa_update,
+            ),
+            ToolSpec(
+                name="arknights_update_maa",
+                description="自动更新本机 MAA 游戏资源（热更新新活动/新干员/新关卡模板，不覆盖 config）或完整更新 MAA 本体。更新完成后自动重载 MAA 资源并刷新 PRTS 关卡缓存。",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "target": {
+                            "type": "string",
+                            "enum": ["auto", "resource", "full"],
+                            "description": "更新范围：auto（默认，本体有新版则更新本体+资源，否则热更新资源）、resource（仅快速热更新资源）、full（完整更新本体与资源）。",
+                        },
+                        "channel": {
+                            "type": "string",
+                            "enum": ["stable", "beta", "alpha"],
+                            "description": "MAA 本体发布渠道（默认 stable）。",
+                        },
+                        "force": {
+                            "type": "boolean",
+                            "description": "是否无视版本比对强制重装（默认 false）。",
+                        },
+                    },
+                    "required": [],
+                },
+                handler=self._tool_update_maa,
+            ),
+            # --- PRTS Copilot ---
+            ToolSpec(
+                name="arknights_search_copilot",
+                description="在 PRTS 作业站搜索指定关卡的 MAA 自动战斗作业。自动同步 PRTS 全量关卡库，支持全量关卡代号（含 EX/S/H/MO/主线/复刻/突袭，如 DS-1、OS-EX-1、OS-EX-8 突袭、H12-4、1-7）、中文关名或 stage_id；遇到不同活动重名代号（如 DS-1、TN-1）自动优先当前/最新活动并返回 other_matching_stages，也可传 activity 显式指定活动名。",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "stage": {"type": "string", "description": "关卡代号（如 DS-1、OS-EX-1、OS-EX-8 突袭、H12-4）、中文关名或 stage_id。"},
+                        "activity": {"type": "string", "description": "可选，活动名称过滤（当不同活动存在同名代号如 DS-1 时用于指定活动，如 '星星不愿入睡'）。"},
                         "limit": {"type": "integer", "description": "最多返回几条作业（默认 8）。"},
                         "order_by": {
                             "type": "string",
@@ -297,6 +366,7 @@ class ArknightsPlugin(GamePlugin):
                     "properties": {
                         "copilot_id": {"type": "integer", "description": "PRTS 作业 ID，例如 73244。"},
                         "expected_stage": {"type": "string", "description": "可选，用于校验作业对应的关卡是否匹配。"},
+                        "activity": {"type": "string", "description": "可选，配合 expected_stage 消歧同名活动关卡。"},
                     },
                     "required": ["copilot_id"],
                 },
@@ -623,12 +693,40 @@ class ArknightsPlugin(GamePlugin):
         )
         return ToolResult(output=res)
 
+    async def _tool_check_maa_update(self, args: dict[str, Any], _ctx: SessionContext) -> ToolResult:
+        channel = str(args.get("channel") or "stable")
+        res = await self.maa_updater.check_updates(channel=channel)
+        return ToolResult(output=res)
+
+    async def _tool_update_maa(self, args: dict[str, Any], _ctx: SessionContext) -> ToolResult:
+        active = self.tasks.active_task()
+        if active is not None:
+            return ToolResult(
+                output={
+                    "error": f"当前有后台 MAA 任务正在运行（[{active.task_id}] {active.name}），请先等待结束或停止后再更新 MAA。"
+                },
+                is_error=True,
+            )
+        target = str(args.get("target") or "auto")
+        channel = str(args.get("channel") or "stable")
+        force = bool(args.get("force", False))
+
+        # Release any existing MaaCore instance handle before replacing resource/binary files
+        self.maacore.destroy()
+        res = await self.maa_updater.update(target=target, channel=channel, force=force)
+        if res.get("updated"):
+            self.maacore.destroy()
+            self.prts.invalidate_cache(reset_prts_levels=True)
+            res["reloaded_caches"] = True
+        return ToolResult(output=res)
+
     async def _tool_search_copilot(self, args: dict[str, Any], _ctx: SessionContext) -> ToolResult:
         res = await self.prts.search(
             stage=str(args["stage"]),
             limit=int(args.get("limit", 8)),
             order_by=str(args.get("order_by", "views")),
             operator=args.get("operator"),
+            activity=args.get("activity"),
         )
         return ToolResult(output=res)
 
@@ -636,6 +734,7 @@ class ArknightsPlugin(GamePlugin):
         res = await self.prts.download(
             copilot_id=int(args["copilot_id"]),
             expected_stage=args.get("expected_stage"),
+            activity=args.get("activity"),
         )
         return ToolResult(output=res)
 
