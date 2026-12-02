@@ -41,9 +41,13 @@ def install_agy_plugin(
     dst_dir = home / ".gemini" / "config" / "plugins" / "autoarkknights"
     dst_dir.parent.mkdir(parents=True, exist_ok=True)
 
-    if dst_dir.exists():
-        shutil.rmtree(dst_dir)
-    shutil.copytree(src_dir, dst_dir)
+    # Copy plugin assets in-place so active AGY file watchers on mcp_config.json never trigger WinError 32
+    shutil.copytree(
+        src_dir,
+        dst_dir,
+        dirs_exist_ok=True,
+        ignore=shutil.ignore_patterns("mcp_config.json"),
+    )
 
     # Generate mcp_config.json matching the chosen transport mode
     if mode == "http":
@@ -71,7 +75,9 @@ def install_agy_plugin(
         raise ValueError(f"Unsupported plugin MCP mode: {mode} (expected 'http' or 'stdio')")
 
     mcp_path = dst_dir / "mcp_config.json"
-    mcp_path.write_text(json.dumps(mcp_cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    mcp_text = json.dumps(mcp_cfg, ensure_ascii=False, indent=2) + "\n"
+    if not mcp_path.is_file() or mcp_path.read_text(encoding="utf-8", errors="replace") != mcp_text:
+        mcp_path.write_text(mcp_text, encoding="utf-8")
 
     result: dict[str, Any] = {
         "plugin_dir": str(dst_dir),
