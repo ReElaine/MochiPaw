@@ -6,13 +6,14 @@ import inspect
 import io
 import json
 import logging
+import re
 import time
 import uuid
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 import httpx
 import websockets
@@ -48,6 +49,180 @@ STREAM_INPUT_STATE_DONE = 10
 STREAM_CONTENT_TYPE_MARKDOWN = "markdown"
 MIN_STREAM_THROTTLE_MS = 300
 MAX_STREAM_FLUSH_RETRIES = 3
+
+# Inbound attachment download allowlist & safety bounds
+DEFAULT_INBOUND_MAX_FILE_BYTES = 10 * 1024 * 1024  # 10 MB
+
+IMAGE_EXTENSIONS: frozenset[str] = frozenset({
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".webp",
+    ".bmp",
+})
+DEFAULT_ALLOWED_FILE_EXTENSIONS: frozenset[str] = frozenset({
+    ".json",
+    ".jsonc",
+    ".txt",
+    ".md",
+    ".markdown",
+    ".yaml",
+    ".yml",
+    ".toml",
+    ".ini",
+    ".cfg",
+    ".conf",
+    ".csv",
+    ".tsv",
+    ".log",
+    ".xml",
+    ".pdf",
+    ".zip",
+})
+IMAGE_MIME_TO_EXT: dict[str, str] = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/gif": ".gif",
+    "image/webp": ".webp",
+    "image/bmp": ".bmp",
+}
+FILE_MIME_TO_EXT: dict[str, str] = {
+    "application/json": ".json",
+    "text/json": ".json",
+    "text/plain": ".txt",
+    "text/markdown": ".md",
+    "text/x-markdown": ".md",
+    "application/yaml": ".yaml",
+    "application/x-yaml": ".yaml",
+    "text/yaml": ".yaml",
+    "text/x-yaml": ".yaml",
+    "application/toml": ".toml",
+    "text/toml": ".toml",
+    "text/csv": ".csv",
+    "text/tab-separated-values": ".tsv",
+    "application/xml": ".xml",
+    "text/xml": ".xml",
+    "application/pdf": ".pdf",
+    "application/zip": ".zip",
+    "application/x-zip-compressed": ".zip",
+}
+_GENERIC_CONTENT_TYPES: frozenset[str] = frozenset({
+    "",
+    "file",
+    "application/octet-stream",
+    "binary/octet-stream",
+})
+_WINDOWS_RESERVED_STEMS: frozenset[str] = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
+)
+_INVALID_FILENAME_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f]+')
+_VALID_EXT_RE = re.compile(r"^\.[a-z0-9]{1,12}$")
+
+
+def normalize_content_type(raw_ctype: str) -> str:
+    return (raw_ctype or "").split(";", 1)[0].strip().lower()
+
+
+def format_file_size(size_bytes: int) -> str:
+    size = max(0, int(size_bytes))
+    if size < 1024:
+        return f"{size} B"
+    if size < 1024 * 1024:
+        return f"{size / 1024:.1f} KB"
+    return f"{size / (1024 * 1024):.2f} MB"
+
+
+def extract_content_disposition_filename(header_value: str) -> str:
+    """Extract filename from HTTP Content-Disposition (supports RFC 5987 filename* and filename)."""
+    raw = (header_value or "").strip()
+    if not raw:
+        return ""
+    m_star = re.search(r"filename\*\s*=\s*(?:utf-8|UTF-8)''([^;\r\n]+)", raw)
+    if m_star:
+        return unquote(m_star.group(1).strip().strip('"'))
+    m_quoted = re.search(r'filename\s*=\s*"([^"]+)"', raw, flags=re.IGNORECASE)
+    if m_quoted:
+        return m_quoted.group(1).strip()
+    m_bare = re.search(r"filename\s*=\s*([^;\r\n]+)", raw, flags=re.IGNORECASE)
+    if m_bare:
+        return m_bare.group(1).strip().strip("'\"")
+    return ""
+
+
+def sanitize_inbound_filename(raw_name: str, *, fallback_stem: str = "") -> tuple[str, str]:
+    """Sanitize an untrusted inbound filename against path traversal and Windows reserved chars/names.
+
+    Returns `(safe_stem, normalized_ext)` where `normalized_ext` is lowercased with leading dot or `""`.
+    """
+    text = (raw_name or "").replace("\x00", "").strip()
+    if not text:
+        return fallback_stem, ""
+
+    # Strip any POSIX/Windows directory prefixes; reject pure "." / ".." traversal tokens.
+    parts = [seg for seg in re.split(r"[/\\]+", text) if seg]
+    leaf = parts[-1].strip() if parts else ""
+    if not leaf or leaf in (".", ".."):
+        return fallback_stem, ""
+
+    cleaned = _INVALID_FILENAME_CHARS_RE.sub("_", leaf).strip()
+    # Avoid dotfiles like ".env" being misinterpreted as an extension-only name
+    cleaned = cleaned.lstrip(".")
+    if not cleaned:
+        return fallback_stem, ""
+
+    p = Path(cleaned)
+    raw_ext = p.suffix.lower()
+    if raw_ext and _VALID_EXT_RE.match(raw_ext):
+        stem = p.stem
+        ext = raw_ext
+    else:
+        stem = cleaned
+        ext = ""
+
+    stem = re.sub(r"\s+", " ", stem).strip(" .")
+    stem = re.sub(r"_+", "_", stem).strip("_ .")
+    if len(stem) > 80:
+        stem = stem[:80].rstrip(" ._")
+    if not stem:
+        stem = fallback_stem
+    if stem and stem.upper() in _WINDOWS_RESERVED_STEMS:
+        stem = f"_{stem}"
+    return stem, ext
+
+
+def classify_inbound_attachment(
+    ext: str,
+    content_type: str,
+    allowed_file_exts: frozenset[str] = DEFAULT_ALLOWED_FILE_EXTENSIONS,
+) -> tuple[str | None, str]:
+    """Classify an inbound attachment as `('image', ext)`, `('file', ext)`, or `(None, ext)`.
+
+    When an explicit file extension is present, it is always checked against the allowlists so
+    disallowed executables/binaries cannot bypass validation via spoofed MIME types.
+    """
+    ctype = normalize_content_type(content_type)
+    norm_ext = ext.lower() if ext else ""
+
+    if norm_ext:
+        if norm_ext in IMAGE_EXTENSIONS:
+            return "image", norm_ext
+        if norm_ext in allowed_file_exts:
+            return "file", norm_ext
+        return None, norm_ext
+
+    if ctype in IMAGE_MIME_TO_EXT:
+        return "image", IMAGE_MIME_TO_EXT[ctype]
+    if ctype.startswith("image/"):
+        return "image", ".jpg"
+    if ctype in FILE_MIME_TO_EXT:
+        inferred = FILE_MIME_TO_EXT[ctype]
+        if inferred in allowed_file_exts:
+            return "file", inferred
+    return None, ""
 
 
 def _is_loopback_url(url: str) -> bool:
@@ -94,6 +269,15 @@ def _ensure_qq_image_size(image_bytes: bytes, max_bytes: int = 4_200_000) -> tup
 
 
 @dataclass
+class InboundAttachment:
+    path: str
+    kind: str  # "image" | "file"
+    filename: str
+    content_type: str = ""
+    size_bytes: int = 0
+
+
+@dataclass
 class OfficialQQMessage:
     msg_id: str
     user_openid: str
@@ -102,6 +286,8 @@ class OfficialQQMessage:
     chat_type: str = "c2c"  # "c2c" or "group"
     group_openid: str | None = None
     attachment_paths: list[str] = field(default_factory=list)
+    attachments: list[InboundAttachment] = field(default_factory=list)
+    skipped_attachments: list[str] = field(default_factory=list)
     raw_attachments: list[dict[str, Any]] = field(default_factory=list)
     received_at: float = field(default_factory=time.monotonic)
 
@@ -748,13 +934,45 @@ class QQOfficialBotClient:
             reply_msg_id=reply_msg_id,
         )
 
-    async def _download_inbound_attachments(self, attachments: list[dict[str, Any]]) -> list[str]:
+    def _effective_allowed_file_extensions(self) -> frozenset[str]:
+        custom = getattr(self.config, "inbound_allowed_extensions", None) or []
+        if not custom:
+            return DEFAULT_ALLOWED_FILE_EXTENSIONS
+        normalized: set[str] = set()
+        for raw in custom:
+            ext = str(raw or "").strip().lower()
+            if not ext:
+                continue
+            if not ext.startswith("."):
+                ext = "." + ext
+            if _VALID_EXT_RE.match(ext):
+                normalized.add(ext)
+        return frozenset(normalized) if normalized else DEFAULT_ALLOWED_FILE_EXTENSIONS
+
+    def _effective_inbound_max_bytes(self) -> int:
+        raw = getattr(self.config, "inbound_max_file_bytes", None)
+        try:
+            val = int(raw) if raw else DEFAULT_INBOUND_MAX_FILE_BYTES
+        except (TypeError, ValueError):
+            val = DEFAULT_INBOUND_MAX_FILE_BYTES
+        return max(1024, val)
+
+    async def _download_inbound_attachments(
+        self,
+        attachments: list[dict[str, Any]],
+    ) -> tuple[list[InboundAttachment], list[str]]:
         if not attachments:
-            return []
+            return [], []
         save_dir = Path(self.config.inbound_media_dir)
         save_dir.mkdir(parents=True, exist_ok=True)
+        save_dir_resolved = save_dir.resolve()
         client = self._get_http()
-        saved: list[str] = []
+        allowed_file_exts = self._effective_allowed_file_extensions()
+        max_bytes = self._effective_inbound_max_bytes()
+
+        saved: list[InboundAttachment] = []
+        skipped: list[str] = []
+
         for att in attachments:
             if not isinstance(att, dict):
                 continue
@@ -763,20 +981,115 @@ class QQOfficialBotClient:
                 continue
             if url.startswith("//"):
                 url = "https:" + url
-            ctype = str(att.get("content_type") or "").lower()
-            if ctype and not ctype.startswith("image/"):
+            parsed_url = urlsplit(url)
+            if parsed_url.scheme.lower() not in ("http", "https"):
+                logger.warning("Skipping QQ inbound attachment with unsupported URL scheme: %s", parsed_url.scheme)
                 continue
-            ext = ".png" if "png" in ctype else ".jpg"
-            fname = f"qq_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}{ext}"
-            out_path = save_dir / fname
+
+            raw_name = str(att.get("filename") or "").strip()
+            if not raw_name:
+                url_leaf = unquote(Path(parsed_url.path).name)
+                if "." in url_leaf:
+                    raw_name = url_leaf
+
+            stem, ext = sanitize_inbound_filename(raw_name, fallback_stem="")
+            ctype = normalize_content_type(str(att.get("content_type") or ""))
+            display_label = f"{stem}{ext}" if stem else (f"attachment{ext}" if ext else "未命名附件")
+
+            declared_size = 0
             try:
-                resp = await client.get(url)
-                resp.raise_for_status()
-                out_path.write_bytes(resp.content)
-                saved.append(str(out_path.resolve()))
+                declared_size = int(att.get("size") or 0)
+            except (TypeError, ValueError):
+                declared_size = 0
+            if declared_size > max_bytes:
+                reason = f"{display_label}（大小 {format_file_size(declared_size)} 超过上限 {format_file_size(max_bytes)}）"
+                logger.warning("Skipped oversized QQ inbound attachment: %s", reason)
+                skipped.append(reason)
+                continue
+
+            kind, resolved_ext = classify_inbound_attachment(ext, ctype, allowed_file_exts)
+            if kind is None and (ext or ctype not in _GENERIC_CONTENT_TYPES):
+                type_desc = ext or ctype
+                reason = f"{display_label}（不支持的文件类型 {type_desc}）"
+                logger.info("Skipped unsupported QQ inbound attachment: %s", reason)
+                skipped.append(reason)
+                continue
+
+            try:
+                async with client.stream("GET", url) as resp:
+                    resp.raise_for_status()
+                    clen_hdr = resp.headers.get("content-length")
+                    if clen_hdr:
+                        try:
+                            clen_val = int(clen_hdr)
+                        except ValueError:
+                            clen_val = 0
+                        if clen_val > max_bytes:
+                            reason = f"{display_label}（大小 {format_file_size(clen_val)} 超过上限 {format_file_size(max_bytes)}）"
+                            logger.warning("Skipped oversized QQ inbound attachment via Content-Length: %s", reason)
+                            skipped.append(reason)
+                            continue
+
+                    resp_ctype = normalize_content_type(resp.headers.get("content-type") or "")
+                    cd_ext_applied = False
+                    if not stem or not ext:
+                        cd_name = extract_content_disposition_filename(resp.headers.get("content-disposition") or "")
+                        if cd_name:
+                            cd_stem, cd_ext = sanitize_inbound_filename(cd_name, fallback_stem="")
+                            if not stem and cd_stem:
+                                stem = cd_stem
+                            if not ext and cd_ext:
+                                ext = cd_ext
+                                cd_ext_applied = True
+                            display_label = f"{stem}{ext}" if stem else (f"attachment{ext}" if ext else display_label)
+
+                    if kind is None or cd_ext_applied:
+                        kind, resolved_ext = classify_inbound_attachment(ext, resp_ctype or ctype, allowed_file_exts)
+                        if kind is None:
+                            type_desc = ext or resp_ctype or ctype or "未知"
+                            reason = f"{display_label}（不支持的文件类型 {type_desc}）"
+                            logger.info("Skipped unsupported QQ inbound attachment after response headers: %s", reason)
+                            skipped.append(reason)
+                            continue
+
+                    buf = bytearray()
+                    oversized = False
+                    async for chunk in resp.aiter_bytes():
+                        if not chunk:
+                            continue
+                        buf.extend(chunk)
+                        if len(buf) > max_bytes:
+                            oversized = True
+                            break
+                    if oversized:
+                        reason = f"{display_label}（大小超过上限 {format_file_size(max_bytes)}）"
+                        logger.warning("Aborted oversized QQ inbound attachment stream: %s", reason)
+                        skipped.append(reason)
+                        continue
+
+                safe_stem = stem or ("image" if kind == "image" else "file")
+                display_filename = f"{safe_stem}{resolved_ext}"
+                ts_tag = f"qq_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+                disk_name = f"{ts_tag}_{safe_stem}{resolved_ext}" if stem else f"{ts_tag}{resolved_ext}"
+                out_path = (save_dir_resolved / disk_name).resolve()
+                # Defense-in-depth: guarantee final write stays strictly inside inbound_media_dir
+                out_path.relative_to(save_dir_resolved)
+                out_path.write_bytes(bytes(buf))
+
+                effective_ctype = ctype if ctype not in _GENERIC_CONTENT_TYPES else (resp_ctype or ctype)
+                saved.append(
+                    InboundAttachment(
+                        path=str(out_path),
+                        kind=kind,
+                        filename=display_filename,
+                        content_type=effective_ctype,
+                        size_bytes=len(buf),
+                    )
+                )
             except Exception as exc:
-                logger.warning("Failed to download QQ inbound attachment %s: %s", url, exc)
-        return saved
+                logger.warning("Failed to download QQ inbound attachment %s (%s): %s", display_label, url, exc)
+                skipped.append(f"{display_label}（下载失败）")
+        return saved, skipped
 
     def _is_duplicate_msg(self, msg_id: str) -> bool:
         if not msg_id:
@@ -825,7 +1138,7 @@ class QQOfficialBotClient:
 
         text = str(data.get("content") or "").strip()
         raw_atts = [a for a in (data.get("attachments") or []) if isinstance(a, dict)]
-        att_paths = await self._download_inbound_attachments(raw_atts)
+        downloaded_atts, skipped_atts = await self._download_inbound_attachments(raw_atts)
 
         msg = OfficialQQMessage(
             msg_id=msg_id,
@@ -833,7 +1146,9 @@ class QQOfficialBotClient:
             text=text,
             event_id=event_id or msg_id,
             chat_type="c2c",
-            attachment_paths=att_paths,
+            attachment_paths=[a.path for a in downloaded_atts],
+            attachments=downloaded_atts,
+            skipped_attachments=skipped_atts,
             raw_attachments=raw_atts,
         )
         asyncio.create_task(self._dispatch_user_message(msg), name=f"qq:c2c:{msg_id[:8]}")

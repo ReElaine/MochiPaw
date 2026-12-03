@@ -7,7 +7,13 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from mochipaw import __version__
-from mochipaw.bot.qq_official import OfficialQQMessage, QQOfficialBotClient
+from mochipaw.bot.qq_official import (
+    IMAGE_EXTENSIONS,
+    InboundAttachment,
+    OfficialQQMessage,
+    QQOfficialBotClient,
+    format_file_size,
+)
 from mochipaw.bridge.agy_runner import AgyRunner
 from mochipaw.bridge.lifecycle import (
     GitUpdateResult,
@@ -30,6 +36,49 @@ from mochipaw.games.emulator.mumu import is_windows_process_running
 from mochipaw.mcp.server import MCPProtocolHandler, StreamableHTTPMCPServer
 
 logger = logging.getLogger(__name__)
+
+
+def format_inbound_attachment_notes(msg: OfficialQQMessage) -> list[str]:
+    """Format downloaded QQ attachments into clear prompt hints distinguishing images vs files."""
+    notes: list[str] = []
+    if msg.attachments:
+        items = msg.attachments
+    else:
+        # Backwards compatibility for callers constructing OfficialQQMessage with attachment_paths only
+        items = []
+        for raw_path in msg.attachment_paths:
+            p = Path(raw_path)
+            ext = p.suffix.lower()
+            kind = "image" if (not ext or ext in IMAGE_EXTENSIONS) else "file"
+            size_bytes = p.stat().st_size if p.is_file() else 0
+            items.append(
+                InboundAttachment(
+                    path=raw_path,
+                    kind=kind,
+                    filename=p.name or raw_path,
+                    size_bytes=size_bytes,
+                )
+            )
+
+    for att in items:
+        if att.kind == "image":
+            notes.append(f"[用户附带图片文件: {att.path}（文件名: {att.filename}），请用 read_file 查看图片内容]")
+        else:
+            ext = Path(att.filename).suffix.lower() or Path(att.path).suffix.lower()
+            meta_parts: list[str] = [f"文件名: {att.filename}"]
+            if ext:
+                meta_parts.append(f"类型: {ext}")
+            elif att.content_type:
+                meta_parts.append(f"类型: {att.content_type}")
+            if att.size_bytes > 0:
+                meta_parts.append(f"大小: {format_file_size(att.size_bytes)}")
+            meta_str = "，".join(meta_parts)
+            action_hint = "如需查看内容请先检查压缩包内文件" if ext == ".zip" else "请用 read_file 读取文件内容"
+            notes.append(f"[用户附带普通文件: {att.path}（{meta_str}），{action_hint}]")
+
+    for skipped in msg.skipped_attachments:
+        notes.append(f"[注：用户附带的另一个附件未能接收: {skipped}]")
+    return notes
 
 
 class AgyQQBridgeService:
@@ -664,11 +713,19 @@ class AgyQQBridgeService:
         # Every fresh user message resets the auto-callback circuit breaker
         self._auto_callback_counts[msg.user_openid] = 0
 
+        # If the user sent only rejected attachments (no text and no valid attachments),
+        # reply directly with the reason instead of silently dropping or wasting an AI turn.
+        if not msg.text and not msg.attachments and not msg.attachment_paths and msg.skipped_attachments:
+            lines = ["⚠️ 收到你发送的附件，但未能接收："]
+            for item in msg.skipped_attachments:
+                lines.append(f"• {item}")
+            await self.qq.send_c2c_text(msg.user_openid, "\n".join(lines), reply_msg_id=msg.msg_id)
+            return
+
         prompt_parts: list[str] = []
         if msg.text:
             prompt_parts.append(msg.text)
-        for att_path in msg.attachment_paths:
-            prompt_parts.append(f"[用户附带图片文件: {att_path}，请用 read_file 查看图片内容]")
+        prompt_parts.extend(format_inbound_attachment_notes(msg))
         prompt = "\n".join(prompt_parts).strip()
         if not prompt:
             return

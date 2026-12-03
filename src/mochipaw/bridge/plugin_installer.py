@@ -118,7 +118,13 @@ def install_agy_plugin(
 
         data_dir_abs = Path(config.runtime.data_dir)
         if not data_dir_abs.is_absolute():
-            data_dir_abs = (Path(config_path).resolve().parent / data_dir_abs).resolve()
+            data_dir_abs = Path(config_path).resolve().parent / data_dir_abs
+        data_dir_abs = data_dir_abs.resolve()
+
+        inbound_dir_abs = Path(config.qq_official.inbound_media_dir)
+        if not inbound_dir_abs.is_absolute():
+            inbound_dir_abs = Path(config_path).resolve().parent / inbound_dir_abs
+        inbound_dir_abs = inbound_dir_abs.resolve()
 
         legacy_rules = {
             "mcp(autoarkknights_autoarkknights/*)",
@@ -131,6 +137,8 @@ def install_agy_plugin(
             "mcp(mochipaw/*)",
             f"read_file({_norm_perm_path(data_dir_abs)})",
         ]
+        if not inbound_dir_abs.is_relative_to(data_dir_abs):
+            desired.append(f"read_file({_norm_perm_path(inbound_dir_abs)})")
         added: list[str] = []
         for rule in desired:
             if rule not in allow:
