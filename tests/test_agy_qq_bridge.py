@@ -11,13 +11,13 @@ from urllib.parse import urlsplit
 
 import websockets
 
-from autoarkknights.bot.qq_official import INTENT_GROUP_AND_C2C_EVENT, OP_DISPATCH, OP_HELLO, OP_IDENTIFY
-from autoarkknights.bridge.agy_runner import AgyRunner, build_agy_subprocess_env, parse_windows_proxy_server
-from autoarkknights.bridge.plugin_installer import install_agy_plugin
-from autoarkknights.bridge.service import AgyQQBridgeService
-from autoarkknights.config import AgyBridgeConfig, AppConfig, ArknightsConfig, QQOfficialConfig, RuntimeConfig
-from autoarkknights.core.task_manager import TaskRecord
-from autoarkknights.core.types import SessionContext
+from mochipaw.bot.qq_official import INTENT_GROUP_AND_C2C_EVENT, OP_DISPATCH, OP_HELLO, OP_IDENTIFY
+from mochipaw.bridge.agy_runner import AgyRunner, build_agy_subprocess_env, parse_windows_proxy_server
+from mochipaw.bridge.plugin_installer import install_agy_plugin
+from mochipaw.bridge.service import AgyQQBridgeService
+from mochipaw.config import AgyBridgeConfig, AppConfig, ArknightsConfig, QQOfficialConfig, RuntimeConfig
+from mochipaw.core.task_manager import TaskRecord
+from mochipaw.core.types import SessionContext
 
 
 MOCK_AGY_SCRIPT = r"""
@@ -156,7 +156,7 @@ class _MockQQPlatform:
                                 "op": OP_DISPATCH,
                                 "s": 1,
                                 "t": "READY",
-                                "d": {"session_id": "mock-sess-1", "user": {"username": "AutoArkTestBot"}},
+                                "d": {"session_id": "mock-sess-1", "user": {"username": "MochiPawTestBot"}},
                             }
                         )
                     )
@@ -291,13 +291,13 @@ class AgyQQBridgeTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue((pdir / "skills" / "arknights-automation" / "SKILL.md").is_file())
 
             mcp_json = json.loads((pdir / "mcp_config.json").read_text(encoding="utf-8"))
-            self.assertEqual(mcp_json["mcpServers"]["autoarkknights"]["url"], "http://127.0.0.1:8799/mcp")
+            self.assertEqual(mcp_json["mcpServers"]["mochipaw"]["url"], "http://127.0.0.1:8799/mcp")
 
             settings = json.loads((cli_dir / "settings.json").read_text(encoding="utf-8"))
             self.assertEqual(settings["theme"], "dark")
             self.assertIn("command(git status)", settings["permissions"]["allow"])
-            self.assertIn("mcp(autoarkknights_autoarkknights/*)", settings["permissions"]["allow"])
-            self.assertIn("mcp(autoarkknights/*)", settings["permissions"]["allow"])
+            self.assertIn("mcp(mochipaw_mochipaw/*)", settings["permissions"]["allow"])
+            self.assertIn("mcp(mochipaw/*)", settings["permissions"]["allow"])
             # Idempotent on second install
             info2 = install_agy_plugin(cfg, config_path=root / "config.yaml", mode="http", home_dir=home)
             self.assertEqual(info2["added_permissions"], [])
@@ -1234,8 +1234,8 @@ for raw in sys.stdin:
                 await platform.stop()
 
     async def test_restart_and_update_commands_permissions_busy_guard_and_ready_notice(self) -> None:
-        from autoarkknights.bot.qq_official import OfficialQQMessage
-        from autoarkknights.bridge.lifecycle import GitUpdateResult
+        from mochipaw.bot.qq_official import OfficialQQMessage
+        from mochipaw.bridge.lifecycle import GitUpdateResult
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -1298,7 +1298,7 @@ for raw in sys.stdin:
                         old_commit="aaaa111",
                         new_commit="bbbb222",
                         new_oneline="bbbb222 add cool feature",
-                        changed_files=["pyproject.toml", "src/autoarkknights/main.py"],
+                        changed_files=["pyproject.toml", "src/mochipaw/main.py"],
                         commits_summary="bbbb222 add cool feature",
                         deps_changed=True,
                     )
@@ -1436,7 +1436,7 @@ for raw in sys.stdin:
 
     async def test_git_pull_ff_only_aborts_on_dirty_repo_and_pulls_clean_ff(self) -> None:
         import subprocess
-        from autoarkknights.bridge.lifecycle import run_git_pull_ff_only
+        from mochipaw.bridge.lifecycle import run_git_pull_ff_only
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

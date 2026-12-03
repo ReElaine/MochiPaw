@@ -1,6 +1,6 @@
-# AutoArkKnights 操作指南（可加入 DSH 的 System Prompt / AGENTS.md / Skill）
+# MochiPaw 操作指南（可加入 DSH 的 System Prompt / AGENTS.md / Skill）
 
-你可以通过 `autoarkknights` MCP Server 操控《明日方舟》模拟器与 MAA，全部工具前缀为 `mcp__autoarkknights__`（具体名称取决于你在 DSH 中配置的 `serverName`）。
+你可以通过 `mochipaw` MCP Server 操控《明日方舟》模拟器与 MAA，全部工具前缀为 `mcp__mochipaw__`（具体名称取决于你在 DSH 中配置的 `serverName`）。
 
 ## 1. 先查状态再操作
 - 动手前先调 `emulator_status` 和 `system_time_and_schedule`：

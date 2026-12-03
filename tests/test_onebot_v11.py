@@ -8,16 +8,16 @@ from pathlib import Path
 
 import httpx
 
-from autoarkknights.bot.onebot_v11 import IncomingQQMessage, OneBotV11Server, parse_onebot_message
-from autoarkknights.bot.router import MessageRouter
-from autoarkknights.bot.ws_transport import open_ws_client
-from autoarkknights.config import AppConfig
-from autoarkknights.core.agent import GameAgent
-from autoarkknights.core.registry import ToolRegistry
-from autoarkknights.core.task_manager import TaskManager
-from autoarkknights.core.types import SessionContext
-from autoarkknights.games.arknights.plugin import ArknightsPlugin
-from autoarkknights.llm.openai_client import OpenAICompatClient
+from mochipaw.bot.onebot_v11 import IncomingQQMessage, OneBotV11Server, parse_onebot_message
+from mochipaw.bot.router import MessageRouter
+from mochipaw.bot.ws_transport import open_ws_client
+from mochipaw.config import AppConfig
+from mochipaw.core.agent import GameAgent
+from mochipaw.core.registry import ToolRegistry
+from mochipaw.core.task_manager import TaskManager
+from mochipaw.core.types import SessionContext
+from mochipaw.games.arknights.plugin import ArknightsPlugin
+from mochipaw.llm.openai_client import OpenAICompatClient
 
 
 class OneBotV11IntegrationTests(unittest.IsolatedAsyncioTestCase):

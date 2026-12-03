@@ -7,7 +7,7 @@ from pathlib import Path
 
 import httpx
 
-from autoarkknights.games.arknights.prts import PRTSCopilotClient
+from mochipaw.games.arknights.prts import PRTSCopilotClient
 
 
 class PRTSClientTests(unittest.IsolatedAsyncioTestCase):

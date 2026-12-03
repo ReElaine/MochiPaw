@@ -3,9 +3,9 @@ requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "autoarkknights"
-version = "0.1.0"
-description = "AI-powered game automation agent for Arknights (MAA + ADB + PRTS) with OneBot v11 QQ integration"
+name = "mochipaw"
+version = "0.2.0"
+description = "MochiPaw — AI-powered multi-game automation MCP server & Antigravity (agy) × QQ Bot bridge"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -22,7 +22,7 @@ dev = [
 ]
 
 [project.scripts]
-autoarkknights = "autoarkknights.main:main"
+mochipaw = "mochipaw.main:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

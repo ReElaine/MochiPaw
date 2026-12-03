@@ -9,15 +9,15 @@ from typing import Any
 
 import httpx
 
-from autoarkknights.config import AppConfig
-from autoarkknights.core.agent import GameAgent
-from autoarkknights.core.registry import ToolRegistry
-from autoarkknights.core.session import ConversationSession
-from autoarkknights.core.task_manager import TaskManager, TaskStatus
-from autoarkknights.core.types import ImageAttachment, SessionContext
-from autoarkknights.games.arknights.plugin import ArknightsPlugin
-from autoarkknights.games.arknights.prts import PRTSCopilotClient
-from autoarkknights.llm.openai_client import OpenAICompatClient
+from mochipaw.config import AppConfig
+from mochipaw.core.agent import GameAgent
+from mochipaw.core.registry import ToolRegistry
+from mochipaw.core.session import ConversationSession
+from mochipaw.core.task_manager import TaskManager, TaskStatus
+from mochipaw.core.types import ImageAttachment, SessionContext
+from mochipaw.games.arknights.plugin import ArknightsPlugin
+from mochipaw.games.arknights.prts import PRTSCopilotClient
+from mochipaw.llm.openai_client import OpenAICompatClient
 
 
 class AgentAndTaskTests(unittest.IsolatedAsyncioTestCase):

@@ -8,14 +8,14 @@ import unittest
 from datetime import datetime
 from pathlib import Path
 
-from autoarkknights.config import AppConfig
-from autoarkknights.core.registry import ToolRegistry
-from autoarkknights.core.task_manager import TaskManager, TaskStatus
-from autoarkknights.core.types import SessionContext
-from autoarkknights.games.arknights.maa_config import MaaConfigManager
-from autoarkknights.games.arknights.maa_logs import MaaLogReader
-from autoarkknights.games.arknights.maacore import _load_maa_resources_native
-from autoarkknights.games.arknights.plugin import ArknightsPlugin
+from mochipaw.config import AppConfig
+from mochipaw.core.registry import ToolRegistry
+from mochipaw.core.task_manager import TaskManager, TaskStatus
+from mochipaw.core.types import SessionContext
+from mochipaw.games.arknights.maa_config import MaaConfigManager
+from mochipaw.games.arknights.maa_logs import MaaLogReader
+from mochipaw.games.arknights.maacore import _load_maa_resources_native
+from mochipaw.games.arknights.plugin import ArknightsPlugin
 
 
 SAMPLE_GUI_NEW_JSON = {

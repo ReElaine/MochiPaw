@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from autoarkknights.config import load_config
+from mochipaw.config import load_config
 
 
 class ConfigTests(unittest.TestCase):

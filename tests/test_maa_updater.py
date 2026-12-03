@@ -10,7 +10,7 @@ from unittest import mock
 
 import httpx
 
-from autoarkknights.games.arknights.maa_updater import MaaUpdater, parse_maa_version
+from mochipaw.games.arknights.maa_updater import MaaUpdater, parse_maa_version
 
 
 def _make_zip_bytes(files: dict[str, bytes | str]) -> bytes:
@@ -156,8 +156,8 @@ class MaaUpdaterTests(unittest.IsolatedAsyncioTestCase):
                 )
 
                 # Simulate MaaCore.dll locked in-process: resource updates immediately, binary stages for startup!
-                with mock.patch("autoarkknights.games.arknights.maa_updater.is_windows_process_running", return_value=False), \
-                     mock.patch("autoarkknights.games.arknights.maa_updater.is_file_locked", return_value=True):
+                with mock.patch("mochipaw.games.arknights.maa_updater.is_windows_process_running", return_value=False), \
+                     mock.patch("mochipaw.games.arknights.maa_updater.is_file_locked", return_value=True):
                     res_staged = await updater.update(target="auto")
                     self.assertTrue(res_staged["updated"])
                     self.assertTrue(res_staged["binary_staged_for_restart"])
@@ -165,8 +165,8 @@ class MaaUpdaterTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("星星不愿入睡", (maa_dir / "resource" / "version.json").read_text(encoding="utf-8"))
 
                 # Simulate next startup (DLL unlocked): pending update applies cleanly while preserving config/ and adb/!
-                with mock.patch("autoarkknights.games.arknights.maa_updater.is_windows_process_running", return_value=False), \
-                     mock.patch("autoarkknights.games.arknights.maa_updater.is_file_locked", return_value=False):
+                with mock.patch("mochipaw.games.arknights.maa_updater.is_windows_process_running", return_value=False), \
+                     mock.patch("mochipaw.games.arknights.maa_updater.is_file_locked", return_value=False):
                     applied = updater.apply_pending_full_update()
                     self.assertIsNotNone(applied)
                     self.assertTrue(applied["applied"])
@@ -216,15 +216,15 @@ class MaaUpdaterTests(unittest.IsolatedAsyncioTestCase):
                     http_client=http_client,
                     mock_mode=False,
                 )
-                with mock.patch("autoarkknights.games.arknights.maa_updater.is_windows_process_running", return_value=False), \
-                     mock.patch("autoarkknights.games.arknights.maa_updater.is_file_locked", return_value=True):
+                with mock.patch("mochipaw.games.arknights.maa_updater.is_windows_process_running", return_value=False), \
+                     mock.patch("mochipaw.games.arknights.maa_updater.is_file_locked", return_value=True):
                     res1 = await updater.update(target="binary")
                     self.assertTrue(res1["binary_staged_for_restart"])
                     self.assertEqual(dl_calls, 1)
 
                 # Once worker exits and DLL unlocks, calling target="binary" applies staged zip directly with 0 redownload!
-                with mock.patch("autoarkknights.games.arknights.maa_updater.is_windows_process_running", return_value=False), \
-                     mock.patch("autoarkknights.games.arknights.maa_updater.is_file_locked", return_value=False):
+                with mock.patch("mochipaw.games.arknights.maa_updater.is_windows_process_running", return_value=False), \
+                     mock.patch("mochipaw.games.arknights.maa_updater.is_file_locked", return_value=False):
                     res2 = await updater.update(target="binary")
                     self.assertTrue(res2["updated"])
                     self.assertEqual(res2["mode"], "full_from_staged")
@@ -235,7 +235,7 @@ class MaaUpdaterTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_maacore_isolated_worker_subprocess_events_and_cancel(self) -> None:
         import asyncio
-        from autoarkknights.games.arknights.maacore import MaaCoreEngine
+        from mochipaw.games.arknights.maacore import MaaCoreEngine
 
         with tempfile.TemporaryDirectory() as td:
             engine = MaaCoreEngine(

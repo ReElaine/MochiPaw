@@ -1,4 +1,4 @@
-# AutoArkKnights 配置文件模板
+# MochiPaw 配置文件模板
 # 请复制为 config.yaml 并按你的挂机物理机环境修改路径与密钥。
 # 支持使用 ${ENV_NAME} 或 ${ENV_NAME:-default} 从环境变量（或 .env 文件）注入敏感配置。
 
@@ -76,7 +76,7 @@ runtime:
   screenshot_dir: "data\\screenshots"
   log_level: "INFO"
 
-# 官方 QQ 机器人（WebSocket 私聊 C2C 模式，配合 autoarkknights agy-qq 使用）
+# 官方 QQ 机器人（WebSocket 私聊 C2C 模式，配合 mochipaw agy-qq 使用）
 qq_official:
   # 在 QQ 开放平台 -> 开发管理中获取（也可用环境变量 QQ_BOT_APP_ID / QQ_BOT_CLIENT_SECRET）
   app_id: "${QQ_BOT_APP_ID:-}"
@@ -106,7 +106,7 @@ agy_bridge:
   agy_bin: "agy"
   # 通信协议："acp"（默认，支持随时中途插话引导、不重启热切模型与快速取消）或 "stream-json"
   protocol: "acp"
-  # agy 启动时的工作目录（建议设为 AutoArkKnights 项目根目录）
+  # agy 启动时的工作目录（建议设为 MochiPaw 项目根目录）
   workdir: "."
   # 代理配置："auto" 自动读取 Windows 系统代理（同时保证 127.0.0.1 本地 MCP 不走代理）；也可手填 "http://127.0.0.1:7897" 或 "none"
   proxy_url: "auto"
@@ -114,7 +114,7 @@ agy_bridge:
   model: ""
   # 可选：推理深度（low / medium / high / xhigh / max）
   effort: ""
-  # agy 执行模式（推荐 auto，配合 install-agy-plugin 自动写入 mcp(autoarkknights/*) 白名单）
+  # agy 执行模式（推荐 auto，配合 install-agy-plugin 自动写入 mcp(mochipaw/*) 白名单）
   mode: "auto"
   # 是否跳过所有权限检查（不推荐，默认 false；建议仅用 permissions.allow 白名单）
   dangerously_skip_permissions: false

@@ -12,11 +12,11 @@ from typing import Any
 
 import httpx
 
-from autoarkknights.config import AppConfig
-from autoarkknights.core.registry import ToolRegistry
-from autoarkknights.core.task_manager import TaskManager
-from autoarkknights.games.arknights.plugin import ArknightsPlugin
-from autoarkknights.mcp.server import MCPProtocolHandler, StreamableHTTPMCPServer
+from mochipaw.config import AppConfig
+from mochipaw.core.registry import ToolRegistry
+from mochipaw.core.task_manager import TaskManager
+from mochipaw.games.arknights.plugin import ArknightsPlugin
+from mochipaw.mcp.server import MCPProtocolHandler, StreamableHTTPMCPServer
 
 
 class MCPServerTests(unittest.IsolatedAsyncioTestCase):
@@ -45,7 +45,7 @@ runtime:
             proc = await asyncio.create_subprocess_exec(
                 sys.executable,
                 "-m",
-                "autoarkknights",
+                "mochipaw",
                 "mcp",
                 "-c",
                 str(cfg_file),
@@ -79,7 +79,7 @@ runtime:
                     }
                 )
                 self.assertEqual(init_resp["result"]["protocolVersion"], "2025-03-26")
-                self.assertEqual(init_resp["result"]["serverInfo"]["name"], "autoarkknights")
+                self.assertEqual(init_resp["result"]["serverInfo"]["name"], "mochipaw")
                 self.assertIn("instructions", init_resp["result"])
 
                 # 2. notifications/initialized (must not emit any response)

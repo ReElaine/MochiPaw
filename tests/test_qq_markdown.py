@@ -9,14 +9,14 @@ from threading import Thread
 
 from PIL import Image
 
-from autoarkknights.bot.qq_markdown import (
+from mochipaw.bot.qq_markdown import (
     has_rich_markdown,
     markdown_to_clean_text,
     render_markdown_card_png,
     sanitize_for_qq_markdown,
 )
-from autoarkknights.bot.qq_official import QQOfficialBotClient
-from autoarkknights.config import QQOfficialConfig
+from mochipaw.bot.qq_official import QQOfficialBotClient
+from mochipaw.config import QQOfficialConfig
 
 
 class _MockQQMdServer:
