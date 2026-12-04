@@ -18,7 +18,10 @@
   - 抄作业结算截图内置前置缓冲 + **帧间稳定检测**，确保三星与掉落栏动画完全展开后再落盘推送。
 - **日常与抄作业各司其职**：
   - **日常任务（`arknights_run_daily`）**：直接原生拉起本机 `MAA.exe`，完整复用 MAA 6.x 周计划、备选关卡筛选、干员培养及完成后自动退模拟器/退自身，退出后自动增量解析 `debug/gui.log` 回调汇报；
-  - **PRTS 抄作业（`arknights_run_copilot`）**：在独立隔离的子进程中运行 `MaaCore.dll`（自动补载 `cache/resource` 热更资源），跑完立刻释放 DLL 句柄，支持**不重启服务直接在线更新 MAA 本体与资源**。
+  - **PRTS 抄作业（`arknights_copilot`）**：在独立隔离的子进程中运行 `MaaCore.dll`（自动补载 `cache/resource` 热更资源），跑完立刻释放 DLL 句柄，支持**不重启服务直接在线更新 MAA 本体与资源**。
+- **全流程干员培养规划闭环（纯 Python 确定性计算，零幻觉）**：
+  - **练度同步 + 作业边际收益（`arknights_training_recommend`）**：直连森空岛官方接口（支持 `cred,token` 与鹰角通行证 OAuth 自动换票，兼容官服/B 服）获取实时全 Box，叠加 PRTS 作业站（默认萨拉托加 `7661`，支持任意作者，快照 + 增量拉取）计算边际解锁作业收益，推荐最优先培养干员与未拥有高频干员；
+  - **5 段增量算料 + 每晚全自动盘点 + 企鹅物流全局求解（`arknights_farming_plan` / `arknights_scan_depot`）**：缓存国服一手解包表（`Kengxxiao/ArknightsGameData` 多镜像兜底）精确累加 5 段养成消耗，配合每晚定时（默认 18:30）全自动 `MaaCore StartUp + Depot` 仓库盘点（支持口头覆盖与 QQ 发送 JSON 导入），原始库存直喂企鹅物流全局 LP 求解最优合成 + 刷图方案与预计自然回体天数，并支持一键将优先关卡写入 MAA `Fight` 作战计划。
 - **内置外层守护与 QQ 一键热更新**：
   - `mochipaw agy-qq` 自带外层重启守护循环，支持白名单管理员在 QQ 内发送 `/restart` 与 `/update`（自动 `git pull --ff-only` + 同步 AGY 插件 + 依赖变更检查 + 优雅自重启 + 就绪主动通知）。
 
@@ -60,17 +63,16 @@ flowchart LR
 
 ---
 
-## 内置 MCP 工具一览
+## 内置 MCP 工具一览（精简合并后共 15 核心 + 1 QQ 专属）
 
 | 分类 | 工具名 | 核心能力 |
 |---|---|---|
-| **模拟器与画面** | `emulator_status` / `emulator_start` | 检查与拉起 MuMu 12、ADB 状态、前台包名与 `MAA.exe` 占用 |
-| **OCR-first 操控** | `screen_capture` / `screen_tap` / `screen_tap_text` / `screen_swipe` / `screen_keyevent` | 默认纯紧凑 WinRT OCR 坐标返回（`include_image=True` 按需看图）、支持 `send_to_qq=True` 直推 QQ |
-| **MAA 配置与日志** | `arknights_get_config` / `arknights_update_tasks` / `arknights_read_logs` | 只读摘要与原子开关 `gui.new.json`（自动 `.bak` 备份）、诊断 `gui.log`/`asst.log` |
-| **MAA 自动更新** | `arknights_check_maa_update` / `arknights_update_maa` | 检查并一键更新 MAA 本体与热更游戏资源，自动刷新 PRTS 关卡库 |
-| **PRTS 作业站** | `arknights_search_copilot` / `arknights_download_copilot` | 全量 PRTS 关卡库映射（支持 EX/S/H/突袭与同名活动消歧）、UTF-8 无 BOM 校验缓存 |
-| **日常与抄作业** | `arknights_run_daily` / `arknights_run_copilot` | 原生 `MAA.exe` 日常监控 + 独立进程 `MaaCore.dll` 后台抄作业（均支持后台完成回调） |
-| **任务与系统** | `task_status` / `task_wait` / `task_stop` / `system_time_and_schedule` / `qq_send_image` | 后台任务控制、Windows 计划任务避让检查、定向推送本机截图到 QQ |
+| **模拟器与系统调度** | `emulator_control` | `status`（一步获取 MuMu 12 / ADB / `MAA.exe` 占用 + 本机时间与「定时启动MAA」倒计时）、`start`（幂等拉起）、`stop`（安全关闭） |
+| **OCR-first 操控** | `screen_capture` / `screen_act` | 默认纯紧凑 WinRT OCR 坐标返回（`include_image=True` 按需看图、`send_to_qq=True` 直推 QQ）；`screen_act` 统一支持 `tap_text` / `tap` / `swipe` / `key` |
+| **PRTS 抄作业与日常** | `arknights_copilot` / `arknights_run_daily` | `arknights_copilot` 三合一支持 `search` / `download` / `run`（独立进程 `MaaCore.dll` + 稳定结算帧）；`arknights_run_daily` 原生拉起 `MAA.exe` 并解析 `gui.log` |
+| **MAA 运维** | `arknights_maa_config` / `arknights_read_logs` / `arknights_maa_update` | 读/改 `gui.new.json`（开关与 `Fight` 刷图关卡，自动 `.bak` 备份）、诊断 `gui.log`/`asst.log`、检查并热更 MAA 本体与资源 |
+| **干员培养规划** | `arknights_training_recommend` / `arknights_farming_plan` / `arknights_get_operator_status` / `arknights_plan_manage` / `arknights_scan_depot` / `arknights_update_gamedata` | 森空岛 Box 同步、PRTS 作业边际收益推荐、国服解包 5 段算料、全自动 `MaaCore Depot` 盘点、企鹅物流全局合成与刷图求解 |
+| **任务与推送** | `task_manage` / `qq_send_image` | `task_manage` 统一管理后台任务 `status` / `stop` / `wait`；`qq_send_image`（仅 `agy-qq` 模式）定向推送本机截图到 QQ |
 
 ---
 

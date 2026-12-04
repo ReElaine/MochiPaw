@@ -13,11 +13,20 @@ from mochipaw.config import AppConfig
 from mochipaw.core.registry import ToolRegistry, ToolSpec
 from mochipaw.core.task_manager import TaskManager, TaskRecord
 from mochipaw.core.types import ImageAttachment, SessionContext, ToolResult
+from mochipaw.games.arknights.depot import DepotManager, NightlyDepotScheduler
+from mochipaw.games.arknights.gamedata import ArknightsGameData
 from mochipaw.games.arknights.maa_config import MaaConfigManager
 from mochipaw.games.arknights.maa_logs import MaaLogReader
 from mochipaw.games.arknights.maa_updater import MaaUpdater
 from mochipaw.games.arknights.maacore import MaaCoreEngine, MaaEvent
+from mochipaw.games.arknights.planner import (
+    PRTSAssignmentRepository,
+    PenguinPlannerClient,
+    TrainingPlanStore,
+    analyze_training_priority,
+)
 from mochipaw.games.arknights.prts import PRTSCopilotClient
+from mochipaw.games.arknights.skland import SklandClient
 from mochipaw.games.base import GamePlugin
 from mochipaw.games.emulator.adb import ADBController
 from mochipaw.games.emulator.mumu import MuMuController, is_windows_process_running
@@ -26,21 +35,25 @@ from mochipaw.games.emulator.system_info import get_system_time_and_schedule
 
 logger = logging.getLogger(__name__)
 
-ARKNIGHTS_SYSTEM_PROMPT = """【明日方舟（MAA + ADB + PRTS）操作指南】
-1. 动手前先查状态与时间：
-   - 先调用 `emulator_status` 和 `system_time_and_schedule`，确认 MuMu 12 / ADB 状态、桌面版 `MAA.exe` 未占用，以及距离下一次 Windows 定时任务「定时启动MAA」的倒计时；若临近定时触发（如不足 5 分钟），先避让日常跑完再开活动作业。
+ARKNIGHTS_SYSTEM_PROMPT = """【明日方舟（MAA + ADB + PRTS + 干员培养）操作指南】
+1. 动手前 1 步查全貌：
+   - 调用 `emulator_control(action="status")` 一次即可同时拿到 MuMu 12 / ADB / 前台包名 / 桌面版 `MAA.exe` 占用状态，以及挂机机当前时间与 Windows 计划任务「定时启动MAA」倒计时；若临近定时触发（如不足 5 分钟），先避让日常跑完再开活动作业；模拟器未开时调 `emulator_control(action="start")`，结束可按需 `action="stop"`。
 2. OCR 优先导航 + 按需看图（避免上下文被旧截图撑爆）：
-   - `screen_capture`、`screen_tap`、`screen_tap_text` 默认**只返回紧凑 OCR 文字与 0~1000 中心坐标，不回传图片给 AI**；绝大多数界面跳转与按钮点击直接基于 OCR 文字坐标即可完成；
-   - 凡是带有明确文字的按钮（如“开始行动”、“终端”、“确认”、“DS-1”、“跳过”），**优先直接调用 `screen_tap_text(text=...)`**；点击后默认自动回传最新 OCR 列表，无需再多调一轮 `screen_capture`；
+   - `screen_capture` 与 `screen_act` 默认**只返回紧凑 OCR 文字与 0~1000 中心坐标，不回传图片给 AI**；绝大多数界面跳转与按钮点击直接基于 OCR 文字坐标即可完成；
+   - 凡是带有明确文字的按钮（如“开始行动”、“终端”、“确认”、“DS-1”、“跳过”），**优先直接调用 `screen_act(action="tap_text", text=...)`**；无文字点选/滑动/按键分别用 `action="tap" | "swipe" | "key"`；
    - **仅在确实看不清画面时**（例如纯图标无文字按钮 `×`/返回箭头、异常弹窗卡住、或需要核验战斗结算星级）才显式传 `include_image=True`（或按需对 `saved_path` 调 `read_file`）。
 3. 抄作业全自动闭环流程（默认直接走抄作业，无需检查代理指挥勾选状态）：
-   - 用 `arknights_search_copilot` 搜索关卡作业（支持 `DS-1`、`OS-EX-1`、`1-7` 等代号自动映射到 stage_id），挑选干员匹配、评分/浏览高的作业。
-   - 执行 `arknights_run_copilot` 前，通过 OCR 确认已位于目标关卡准备界面（能看到「开始行动」与目标关卡代号）即可直接启动抄作业。
-   - QQ 模式下启动 `arknights_run_copilot` 或 `arknights_run_daily` 后立刻回复用户，等待系统后台完成回调唤醒，不要调用 `task_wait` 阻塞；仅在无回调的交互式终端中才使用 `task_wait`。
-4. 日常挂机与配置排查：
-   - 查报错用 `arknights_read_logs(only_errors=True)`；看/改 MAA 配置开关用 `arknights_get_config` / `arknights_update_tasks`（直接改 `gui.new.json`，自动备份与原子回读校验，下次 `MAA.exe` 启动即生效）；
-   - 跑日常直接调 `arknights_run_daily`，它会原生拉起本机 `MAA.exe` 执行你在 MAA 中配好的周计划、备选关卡筛选、干员培养及完成后自动退模拟器/退自身，退出后自动解析 `gui.log` 新增日志并回调汇报。
-5. 发图给用户：工具返回 JSON 中的 `saved_path` / `screenshot_path` 为干净无网格原图路径，可用 `qq_send_image` 或 `screen_capture(send_to_qq=True)` 直接发给 QQ 用户（`send_to_qq=True` 默认不会把图塞进 AI 上下文）。"""
+   - 用 `arknights_copilot(action="search", stage=...)` 搜索关卡作业（支持 `DS-1`、`OS-EX-1`、`1-7` 等代号自动映射与同名活动消歧），挑选干员匹配、评分/浏览高的作业。
+   - 执行 `arknights_copilot(action="run", copilot_id=...)` 前，通过 OCR 确认已位于目标关卡准备界面（能看到「开始行动」与目标关卡代号）即可直接启动抄作业。
+   - QQ 模式下启动后台抄作业或 `arknights_run_daily` 后立刻回复用户，等待系统后台完成回调唤醒，不要调用 `task_manage(action="wait")` 阻塞；仅在无回调的交互式终端中才使用 `wait`。
+4. 日常挂机、配置与更新：
+   - 查报错用 `arknights_read_logs(only_errors=True)`；看/改 MAA 配置开关与 `Fight` 刷图关卡用 `arknights_maa_config(action="get" | "update")`（直接改 `gui.new.json`，自动备份与原子回读校验）；检查/热更 MAA 本体与资源用 `arknights_maa_update(action="check" | "update")`；
+   - 跑日常直接调 `arknights_run_daily`，原生拉起本机 `MAA.exe` 执行日常，退出后自动解析 `gui.log` 新增日志并回调汇报。
+5. 发图给用户：工具返回 JSON 中的 `saved_path` / `screenshot_path` 为干净无网格原图路径，可用 `qq_send_image` 或 `screen_capture(send_to_qq=True)` 直接发给 QQ 用户（`send_to_qq=True` 默认不会把图塞进 AI 上下文）。
+6. 干员培养规划闭环（纯确定性计算，零幻觉）：
+   - 第一段拍板：`arknights_training_recommend`（拉森空岛实时 Box × PRTS 作业站默认萨拉托加 `7661` 边际收益分析），返回优先练谁与未拥有高频干员；支持用 `arknights_plan_manage` 维护长期培养清单、用 `arknights_get_operator_status` 单查练度。
+   - 第二段算料刷图：`arknights_farming_plan`（国服解包表 5 段增量材料 + 仓库盘点缓存直喂企鹅物流全局求解），输出加工站合成清单、刷图关卡与预计自然回体天数；用户确认后可用 `arknights_maa_config(action="update", fight_stages=[...])` 将优先关卡写入 MAA `Fight` 作战计划。
+   - 仓库库存：每晚按配置定时全自动 `MaaCore StartUp+Depot` 盘点，也可随时用 `arknights_scan_depot` 即时盘点、口头覆盖龙门币（`mode="override"`）或导入用户 QQ 发来的仓库 JSON 文件（`mode="import"`）；若新干员未收录，调 `arknights_update_gamedata` 刷新国服解包缓存。"""
 
 
 class ArknightsPlugin(GamePlugin):
@@ -57,6 +70,12 @@ class ArknightsPlugin(GamePlugin):
         maa_logs: MaaLogReader | None = None,
         maa_updater: MaaUpdater | None = None,
         prts: PRTSCopilotClient | None = None,
+        skland: SklandClient | None = None,
+        gamedata: ArknightsGameData | None = None,
+        assignments: PRTSAssignmentRepository | None = None,
+        plan_store: TrainingPlanStore | None = None,
+        depot: DepotManager | None = None,
+        penguin: PenguinPlannerClient | None = None,
         maa_exe_command_override: list[str] | None = None,
     ) -> None:
         self.config = config
@@ -100,6 +119,45 @@ class ArknightsPlugin(GamePlugin):
             cache_dir=config.arknights.copilot_cache_dir,
             maa_dir=config.arknights.maa_dir,
         )
+        self.skland = skland or SklandClient(
+            cred=config.arknights.skland_cred,
+            sign_token=config.arknights.skland_sign_token,
+            hg_token=config.arknights.skland_hg_token,
+            uid=config.arknights.skland_uid,
+            channel=config.arknights.skland_channel,
+            arknights_package=config.emulator.arknights_package,
+            mock_mode=mock,
+        )
+        self.gamedata = gamedata or ArknightsGameData(
+            cache_dir=config.arknights.gamedata_dir,
+            mock_mode=mock,
+        )
+        self.assignments = assignments or PRTSAssignmentRepository(
+            cache_dir=config.arknights.gamedata_dir,
+            prts_base_url=config.arknights.prts_base_url,
+            default_uploader_id=config.arknights.default_uploader_id,
+            mock_mode=mock,
+        )
+        self.plan_store = plan_store or TrainingPlanStore(
+            plans_file=config.arknights.plans_file,
+            gamedata=self.gamedata,
+        )
+        self.depot = depot or DepotManager(
+            cache_file=config.arknights.depot_cache_file,
+            mumu=self.mumu,
+            adb=self.adb,
+            maacore=self.maacore,
+            arknights_package=config.emulator.arknights_package,
+            close_emulator_if_launched=config.arknights.depot_scan_close_emulator_if_launched,
+            mock_mode=mock,
+        )
+        self.penguin = penguin or PenguinPlannerClient(
+            cache_dir=config.arknights.gamedata_dir,
+            planner_url=config.arknights.penguin_planner_url,
+            api_base=config.arknights.penguin_api_base,
+            mock_mode=mock,
+        )
+        self.depot_scheduler: NightlyDepotScheduler | None = None
 
     @property
     def name(self) -> str:
@@ -107,7 +165,7 @@ class ArknightsPlugin(GamePlugin):
 
     @property
     def description(self) -> str:
-        return "明日方舟全自动操控（MuMu 12 / ADB 视觉点击 / MaaCore.dll 日常与抄作业 / MAA 自动更新 / PRTS 作业站 / 配置与日志诊断）"
+        return "明日方舟全自动操控与干员培养规划（MuMu 12 / ADB 视觉点击 / MaaCore.dll 日常·抄作业·仓库盘点 / 森空岛练度 / PRTS 边际收益 / 企鹅物流刷图规划）"
 
     @property
     def system_prompt_addon(self) -> str:
@@ -131,37 +189,59 @@ class ArknightsPlugin(GamePlugin):
             except Exception as exc:
                 logger.warning("Startup MAA resource auto-update failed: %s", exc)
 
+        if self.config.arknights.depot_scan_enabled and not self.config.arknights.mock_mode:
+            try:
+                self.depot_scheduler = NightlyDepotScheduler(
+                    depot=self.depot,
+                    task_manager=self.tasks,
+                    scan_time=self.config.arknights.depot_scan_time,
+                )
+                self.depot_scheduler.start()
+            except Exception as exc:
+                logger.warning("Failed to start nightly Depot scheduler: %s", exc)
+
     async def shutdown(self) -> None:
+        if self.depot_scheduler is not None:
+            await self.depot_scheduler.stop()
+            self.depot_scheduler = None
         self.maacore.destroy()
 
     def register_tools(self, registry: ToolRegistry) -> None:
         specs = [
-            # --- Emulator & Screen ---
+            # --- Emulator & System Schedule (1 consolidated tool) ---
             ToolSpec(
-                name="emulator_status",
-                description="检查 MuMu 12 模拟器运行状态、ADB 连接状态、前台游戏包名以及桌面版 MAA.exe 是否正在占用。",
-                parameters={"type": "object", "properties": {}, "required": []},
-                handler=self._tool_emulator_status,
-            ),
-            ToolSpec(
-                name="emulator_start",
-                description="启动 MuMu 12 模拟器，并可选直接拉起明日方舟游戏，然后尝试等待 ADB 连接就绪。",
+                name="emulator_control",
+                description="统一查询与控制 MuMu 12 模拟器：action='status'（默认只读，一次返回模拟器/ADB/前台应用/MAA.exe 占用状态，并同步返回本机精确时间与 Windows 计划任务「定时启动MAA」倒计时）；action='start' 拉起模拟器与游戏并等 ADB 就绪；action='stop' 安全关闭模拟器。",
                 parameters={
                     "type": "object",
                     "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["status", "start", "stop"],
+                            "description": "操作类型：status（默认只读巡检+看表）、start（拉起模拟器/游戏）、stop（关闭模拟器）。",
+                        },
                         "launch_game": {
                             "type": "boolean",
-                            "description": "是否同时启动明日方舟客户端（默认 true）。",
+                            "description": "action='start' 时是否同时拉起明日方舟客户端（默认 true）。",
                         },
                         "wait_seconds": {
                             "type": "integer",
-                            "description": "启动后等待 ADB 就绪的最长秒数（默认 30）。",
+                            "description": "action='start' 时等待 ADB 就绪的最长秒数（默认 30，最大 120）。",
+                        },
+                        "scheduled_task_name": {
+                            "type": "string",
+                            "description": "action='status' 时一并查询的 Windows 计划任务名（默认 '定时启动MAA'；传空字符串跳过计划任务查询）。",
+                        },
+                        "force": {
+                            "type": "boolean",
+                            "description": "action='stop' 时是否忽略活动任务检测强制关闭模拟器（默认 false）。",
                         },
                     },
                     "required": [],
                 },
-                handler=self._tool_emulator_start,
+                handler=self._tool_emulator_control,
             ),
+            # --- Screen OCR & ADB Interaction (2 consolidated tools) ---
             ToolSpec(
                 name="screen_capture",
                 description="截取当前模拟器游戏画面。默认只返回紧凑的 Windows 原生 OCR 文字及 0~1000 中心坐标与本地截图路径（不向 AI 上下文塞图片以保持高速响应）；仅在需要看无文字图标、异常弹窗或星级时传 include_image=true。",
@@ -190,104 +270,126 @@ class ArknightsPlugin(GamePlugin):
                 handler=self._tool_screen_capture,
             ),
             ToolSpec(
-                name="screen_tap",
-                description="通过 ADB 点击模拟器屏幕坐标（默认使用 0~1000 归一化坐标，已自动适配横竖屏逻辑分辨率）。默认点击后自动等待并返回最新 OCR 文字坐标（不附带图片，需看图时传 include_image=true）。",
+                name="screen_act",
+                description="通过 ADB 操控模拟器屏幕（支持 4 种动作，可省略 action 按参数自动推断）：tap_text 按 OCR 按钮文字精准点击（优先推荐，如“开始行动”“终端”“DS-1”）；tap 点击 0~1000 归一化坐标；swipe 滑动（x,y → x2,y2）；key 发送系统按键（BACK/HOME/ENTER）。点击后默认返回最新 OCR 文字坐标不塞图。",
                 parameters={
                     "type": "object",
                     "properties": {
-                        "x": {"type": "number", "description": "横坐标（normalized=true 时范围 0~1000）。"},
-                        "y": {"type": "number", "description": "纵坐标（normalized=true 时范围 0~1000）。"},
-                        "normalized": {"type": "boolean", "description": "是否使用 0~1000 归一化坐标（默认 true）。"},
-                        "wait_after_ms": {"type": "integer", "description": "点击后等待画面响应的毫秒数（默认 900）。"},
-                        "capture_after": {"type": "boolean", "description": "点击等待后是否自动回传最新 OCR 文字坐标（默认 true）。"},
+                        "action": {
+                            "type": "string",
+                            "enum": ["tap_text", "tap", "swipe", "key"],
+                            "description": "动作类型：tap_text（按文字点）、tap（按坐标点）、swipe（滑动）、key（系统按键）。省略时按入参自动推断。",
+                        },
+                        "text": {"type": "string", "description": "tap_text：要点击的目标按钮文字（忽略空格与大小写，支持子串匹配）。"},
+                        "exact": {"type": "boolean", "description": "tap_text：是否严格完全匹配文字（默认 false）。"},
+                        "occurrence": {"type": "integer", "description": "tap_text：有多个匹配项时点第几个（从 1 开始，默认 1）。"},
+                        "offset_x": {"type": "number", "description": "tap_text：识别中心 X 的 0~1000 归一化偏移量（默认 0）。"},
+                        "offset_y": {"type": "number", "description": "tap_text：识别中心 Y 的 0~1000 归一化偏移量（默认 0）。"},
+                        "x": {"type": "number", "description": "tap 坐标 X 或 swipe 起点 X（normalized=true 时范围 0~1000；swipe 也兼容 x1）。"},
+                        "y": {"type": "number", "description": "tap 坐标 Y 或 swipe 起点 Y（normalized=true 时范围 0~1000；swipe 也兼容 y1）。"},
+                        "x1": {"type": "number", "description": "swipe 起点 X 别名（等价于 x）。"},
+                        "y1": {"type": "number", "description": "swipe 起点 Y 别名（等价于 y）。"},
+                        "x2": {"type": "number", "description": "swipe 终点 X。"},
+                        "y2": {"type": "number", "description": "swipe 终点 Y。"},
+                        "duration_ms": {"type": "integer", "description": "swipe 滑动持续毫秒数（默认 350）。"},
+                        "key": {"type": "string", "description": "key：Android 按键名（BACK/HOME/ENTER）或数字 keycode。"},
+                        "normalized": {"type": "boolean", "description": "tap/swipe 是否使用 0~1000 归一化坐标（默认 true）。"},
+                        "wait_after_ms": {"type": "integer", "description": "tap/tap_text 点击后等待画面响应的毫秒数（默认 900）。"},
+                        "capture_after": {"type": "boolean", "description": "tap/tap_text 点击后是否自动回传最新 OCR 文字坐标（默认 true）。"},
                         "include_image": {"type": "boolean", "description": "capture_after=true 时是否一并把截图图片回传给 AI（默认 false）。"},
-                    },
-                    "required": ["x", "y"],
-                },
-                handler=self._tool_screen_tap,
-            ),
-            ToolSpec(
-                name="screen_tap_text",
-                description="通过 OCR 按按钮文字直接精准点击（推荐优先用于所有带文字按钮，如“开始行动”“终端”“DS-1”“确认”）。内部自动截屏、OCR 定位文字中心、点击并默认回传点击后的最新 OCR 文字坐标（不回传图片以节省上下文）。",
-                parameters={
-                    "type": "object",
-                    "properties": {
-                        "text": {"type": "string", "description": "要点击的目标文字（自动忽略空格和大小写，支持子串匹配）。"},
-                        "exact": {"type": "boolean", "description": "是否严格完全匹配文字（默认 false，子串匹配）。"},
-                        "occurrence": {"type": "integer", "description": "有多个匹配项时点击第几个（从 1 开始，默认 1）。"},
-                        "offset_x": {"type": "number", "description": "在识别中心 X 上的 0~1000 归一化偏移量（默认 0）。"},
-                        "offset_y": {"type": "number", "description": "在识别中心 Y 上的 0~1000 归一化偏移量（默认 0）。"},
-                        "wait_after_ms": {"type": "integer", "description": "点击后等待画面响应的毫秒数（默认 900）。"},
-                        "capture_after": {"type": "boolean", "description": "点击等待后是否自动回传最新 OCR 文字坐标（默认 true）。"},
-                        "include_image": {"type": "boolean", "description": "是否把截图图片回传给 AI 上下文（默认 false，仅使用并返回 OCR 坐标）。"},
-                    },
-                    "required": ["text"],
-                },
-                handler=self._tool_screen_tap_text,
-            ),
-            ToolSpec(
-                name="screen_swipe",
-                description="通过 ADB 滑动模拟器屏幕（例如拖动活动关卡地图或列表）。默认使用 0~1000 归一化坐标。",
-                parameters={
-                    "type": "object",
-                    "properties": {
-                        "x1": {"type": "number", "description": "起点横坐标。"},
-                        "y1": {"type": "number", "description": "起点纵坐标。"},
-                        "x2": {"type": "number", "description": "终点横坐标。"},
-                        "y2": {"type": "number", "description": "终点纵坐标。"},
-                        "duration_ms": {"type": "integer", "description": "滑动持续毫秒数（默认 350）。"},
-                        "normalized": {"type": "boolean", "description": "是否使用 0~1000 归一化坐标（默认 true）。"},
-                    },
-                    "required": ["x1", "y1", "x2", "y2"],
-                },
-                handler=self._tool_screen_swipe,
-            ),
-            ToolSpec(
-                name="screen_keyevent",
-                description="发送 Android 系统按键，例如 BACK（返回上一页）、HOME、ENTER。",
-                parameters={
-                    "type": "object",
-                    "properties": {
-                        "key": {"type": "string", "description": "按键名称（BACK/HOME/ENTER）或数字 keycode。"},
-                    },
-                    "required": ["key"],
-                },
-                handler=self._tool_screen_keyevent,
-            ),
-            # --- MAA Config & Logs ---
-            ToolSpec(
-                name="arknights_get_config",
-                description="读取 MAA 配置文件（gui.new.json）摘要，包括各任务队列的勾选状态、主要参数、连接预设和内置定时器。",
-                parameters={
-                    "type": "object",
-                    "properties": {
-                        "profile": {"type": "string", "description": "可选，指定配置方案名（留空则读取当前 Current 方案）。"},
                     },
                     "required": [],
                 },
-                handler=self._tool_get_config,
+                handler=self._tool_screen_act,
             ),
+            # --- PRTS Copilot & Native Daily (2 tools) ---
             ToolSpec(
-                name="arknights_update_tasks",
-                description="安全修改 MAA gui.new.json 中各任务的启用状态（自动备份 + 原子写入 + 回读验证）。",
+                name="arknights_copilot",
+                description="PRTS 作业站搜作业、下载详情与后台自动抄作业三合一：action='search' 按关卡代号（含 EX/S/H/突袭与同名活动消歧）搜索作业；action='download' 按 copilot_id 下载缓存并查看干员需求；action='run' 在后台独立进程启动 MaaCore 抄作业并在结束后稳定抓拍结算截图回调汇报。",
                 parameters={
                     "type": "object",
                     "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["search", "download", "run"],
+                            "description": "操作类型：search（搜作业）、download（仅下载查详情）、run（后台抄作业）。省略时传 stage 默认 search，传 copilot_id 默认 run。",
+                        },
+                        "stage": {"type": "string", "description": "search：关卡代号（如 DS-1、OS-EX-8 突袭、H12-4）、中文关名或 stage_id。"},
+                        "activity": {"type": "string", "description": "search/download：活动名过滤，用于同名代号消歧（如 '星星不愿入睡'）。"},
+                        "limit": {"type": "integer", "description": "search：最多返回几条作业（默认 8）。"},
+                        "order_by": {
+                            "type": "string",
+                            "enum": ["views", "hot", "id"],
+                            "description": "search：排序方式（默认 views）。",
+                        },
+                        "operator": {"type": "string", "description": "search：可选，按干员名称筛选。"},
+                        "copilot_id": {"type": "integer", "description": "download/run：PRTS 作业 ID（例如 73244）。"},
+                        "expected_stage": {"type": "string", "description": "download：可选，校验作业对应关卡是否匹配。"},
+                        "stage_label": {"type": "string", "description": "run：关卡展示名（如 OS-10），用于通知汇报。"},
+                        "formation": {"type": "boolean", "description": "run：是否让 MAA 自动编队（默认 true；教学关常为 false）。"},
+                        "formation_index": {"type": "integer", "description": "run：编队槽位 1~4（默认 1）。"},
+                        "support_unit_usage": {
+                            "type": "integer",
+                            "description": "run：助战策略：0 不使用，1 按作业需要，2 强制使用（默认 1）。",
+                        },
+                        "loop_times": {"type": "integer", "description": "run：循环次数（默认 1）。"},
+                        "use_sanity_potion": {"type": "boolean", "description": "run：是否允许吃理智药（默认 false）。"},
+                    },
+                    "required": [],
+                },
+                handler=self._tool_arknights_copilot,
+            ),
+            ToolSpec(
+                name="arknights_run_daily",
+                description="在后台直接原生拉起本机 MAA.exe 执行日常任务链（完全复用 MAA 桌面版已配置的周计划、备选关卡筛选、干员培养及自动退模拟器/退自身设置），退出后自动解析 debug/gui.log 新增日志并通过回调汇报摘要。如需临时开关某项任务请先调用 arknights_maa_config。",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "timeout_minutes": {
+                            "type": "number",
+                            "description": "超时保护分钟数（默认 45，范围 0.1~180；超时会自动终止 MAA.exe 并汇报异常）。",
+                        },
+                    },
+                    "required": [],
+                },
+                handler=self._tool_run_daily,
+            ),
+            # --- MAA Maintenance: Config / Logs / Update (3 tools) ---
+            ToolSpec(
+                name="arknights_maa_config",
+                description="读取或安全修改 MAA 配置文件（gui.new.json）：action='get' 返回当前任务队列勾选状态、Fight 关卡计划、连接预设与定时器摘要；action='update' 原子修改任务启用开关或将推荐关卡写入 Fight StagePlan（自动 .bak 备份 + 回读验证）。",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["get", "update"],
+                            "description": "操作类型：get（默认只读摘要）、update（修改开关或 Fight 关卡）。省略时如传入修改参数则自动执行 update。",
+                        },
+                        "profile": {"type": "string", "description": "可选，指定配置方案名（留空用 Current 方案）。"},
                         "by_type": {
                             "type": "object",
-                            "description": "按 TaskType 批量设置开关，例如 {\"Roguelike\": false, \"StartUp\": true, \"Fight\": true}。",
+                            "description": "update：按 TaskType 批量设置开关，如 {\"Roguelike\": false, \"Fight\": true}。",
                             "additionalProperties": {"type": "boolean"},
                         },
                         "by_index": {
                             "type": "object",
-                            "description": "按 TaskQueue 索引精确设置开关（键为字符串数字，如 {\"3\": true}）。",
+                            "description": "update：按 TaskQueue 索引精确设置开关，如 {\"3\": true}。",
                             "additionalProperties": {"type": "boolean"},
                         },
-                        "profile": {"type": "string", "description": "可选，配置方案名。"},
+                        "fight_stages": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "update：将优先刷取的关卡列表写入 MAA Fight 任务的 StagePlan（如 [\"DS-8\", \"1-7\", \"CE-6\"]）。",
+                        },
+                        "fight_index": {
+                            "type": "integer",
+                            "description": "update：配合 fight_stages 指定要修改的 Fight 任务在 TaskQueue 中的索引（留空默认取首个启用或首个 Fight）。",
+                        },
                     },
                     "required": [],
                 },
-                handler=self._tool_update_tasks,
+                handler=self._tool_maa_config,
             ),
             ToolSpec(
                 name="arknights_read_logs",
@@ -308,186 +410,294 @@ class ArknightsPlugin(GamePlugin):
                 },
                 handler=self._tool_read_logs,
             ),
-            # --- MAA Auto Update ---
             ToolSpec(
-                name="arknights_check_maa_update",
-                description="检查本机 MAA 本体版本与游戏资源（resource/version.json）是否有新版本，返回当前与远程最新活动名、更新时间及可更新项（只读，不改动文件）。",
+                name="arknights_maa_update",
+                description="检查或在线更新本机 MAA 本体与游戏资源：action='check' 只读比对当前与远程最新活动及版本；action='update' 自动热更游戏资源或完整更新 MAA 本体并重载缓存。",
                 parameters={
                     "type": "object",
                     "properties": {
-                        "channel": {
+                        "action": {
                             "type": "string",
-                            "enum": ["stable", "beta", "alpha"],
-                            "description": "MAA 本体发布渠道（默认 stable）。",
+                            "enum": ["check", "update"],
+                            "description": "操作类型：check（默认只读检查）、update（执行更新）。",
                         },
-                    },
-                    "required": [],
-                },
-                handler=self._tool_check_maa_update,
-            ),
-            ToolSpec(
-                name="arknights_update_maa",
-                description="自动更新本机 MAA 游戏资源（热更新新活动/新干员/新关卡模板，不覆盖 config）或完整更新 MAA 本体。更新完成后自动重载 MAA 资源并刷新 PRTS 关卡缓存。",
-                parameters={
-                    "type": "object",
-                    "properties": {
                         "target": {
                             "type": "string",
                             "enum": ["auto", "resource", "full", "binary"],
-                            "description": "更新范围：auto（默认，本体有新版则更新本体+资源，否则热更新资源）、resource（仅快速热更新资源）、full/binary（完整更新本体与资源；空闲时独立 MAA Worker 已释放 DLL，可直接覆盖无需重启 agy-qq）。",
+                            "description": "update：更新范围（默认 auto，本体有新版则更本体+资源，否则仅热更资源）。",
                         },
                         "channel": {
                             "type": "string",
                             "enum": ["stable", "beta", "alpha"],
-                            "description": "MAA 本体发布渠道（默认 stable）。",
+                            "description": "MAA 发布渠道（默认 stable）。",
                         },
                         "force": {
                             "type": "boolean",
-                            "description": "是否无视版本比对强制重装（默认 false）。",
+                            "description": "update：是否无视版本比对强制重装（默认 false）。",
                         },
                     },
                     "required": [],
                 },
-                handler=self._tool_update_maa,
+                handler=self._tool_maa_update,
             ),
-            # --- PRTS Copilot ---
+            # --- Background Task Management (1 consolidated tool) ---
             ToolSpec(
-                name="arknights_search_copilot",
-                description="在 PRTS 作业站搜索指定关卡的 MAA 自动战斗作业。自动同步 PRTS 全量关卡库，支持全量关卡代号（含 EX/S/H/MO/主线/复刻/突袭，如 DS-1、OS-EX-1、OS-EX-8 突袭、H12-4、1-7）、中文关名或 stage_id；遇到不同活动重名代号（如 DS-1、TN-1）自动优先当前/最新活动并返回 other_matching_stages，也可传 activity 显式指定活动名。",
+                name="task_manage",
+                description="管理后台游戏任务（抄作业 / MAA.exe 日常 / 仓库盘点）：action='status'（默认）查当前与近期任务；action='stop' 立即中止运行中任务；action='wait' 同步等待任务完成并返回最新画面 OCR（QQ 模式下一般依赖反向回调，无需 wait）。",
                 parameters={
                     "type": "object",
                     "properties": {
-                        "stage": {"type": "string", "description": "关卡代号（如 DS-1、OS-EX-1、OS-EX-8 突袭、H12-4）、中文关名或 stage_id。"},
-                        "activity": {"type": "string", "description": "可选，活动名称过滤（当不同活动存在同名代号如 DS-1 时用于指定活动，如 '星星不愿入睡'）。"},
-                        "limit": {"type": "integer", "description": "最多返回几条作业（默认 8）。"},
-                        "order_by": {
+                        "action": {
                             "type": "string",
-                            "enum": ["views", "hot", "id"],
-                            "description": "排序方式（默认 views）。",
+                            "enum": ["status", "stop", "wait"],
+                            "description": "操作类型：status（默认查询）、stop（中止任务）、wait（同步等待）。",
                         },
-                        "operator": {"type": "string", "description": "可选，按干员名称筛选。"},
-                    },
-                    "required": ["stage"],
-                },
-                handler=self._tool_search_copilot,
-            ),
-            ToolSpec(
-                name="arknights_download_copilot",
-                description="按作业 ID 从 PRTS 作业站下载完整作业 JSON 并以 UTF-8 无 BOM 缓存到本地，返回文件路径与干员需求。",
-                parameters={
-                    "type": "object",
-                    "properties": {
-                        "copilot_id": {"type": "integer", "description": "PRTS 作业 ID，例如 73244。"},
-                        "expected_stage": {"type": "string", "description": "可选，用于校验作业对应的关卡是否匹配。"},
-                        "activity": {"type": "string", "description": "可选，配合 expected_stage 消歧同名活动关卡。"},
-                    },
-                    "required": ["copilot_id"],
-                },
-                handler=self._tool_download_copilot,
-            ),
-            # --- MAA Core Async Tasks ---
-            ToolSpec(
-                name="arknights_run_copilot",
-                description="在后台启动 MaaCore 自动抄作业任务（不阻塞 QQ 对话），完成后自动推送结果与结算截图。调用前通过 OCR 确认游戏已进入对应关卡准备界面（可见开始行动）即可直接启动。",
-                parameters={
-                    "type": "object",
-                    "properties": {
-                        "copilot_id": {"type": "integer", "description": "PRTS 作业 ID（会自动下载或复用本地缓存）。"},
-                        "stage_label": {"type": "string", "description": "关卡展示名称，例如 OS-10，用于通知汇报。"},
-                        "formation": {"type": "boolean", "description": "是否让 MAA 自动编队（默认 true；教学关通常为 false）。"},
-                        "formation_index": {"type": "integer", "description": "编队槽位 1~4（默认 1）。"},
-                        "support_unit_usage": {
-                            "type": "integer",
-                            "description": "助战使用策略：0 不使用，1 按作业需要，2 强制使用（默认 1）。",
-                        },
-                        "loop_times": {"type": "integer", "description": "循环次数（默认 1）。"},
-                        "use_sanity_potion": {"type": "boolean", "description": "是否允许吃理智药（默认 false）。"},
-                    },
-                    "required": ["copilot_id"],
-                },
-                handler=self._tool_run_copilot,
-            ),
-            ToolSpec(
-                name="arknights_run_daily",
-                description="在后台直接原生拉起本机 MAA.exe 执行日常任务链（完全复用 MAA 桌面版已配置的周计划、备选关卡筛选、干员培养及自动退模拟器/退自身设置），退出后自动解析 debug/gui.log 新增日志并通过回调汇报摘要。如需临时开关某项任务请先调用 arknights_update_tasks。",
-                parameters={
-                    "type": "object",
-                    "properties": {
-                        "timeout_minutes": {
-                            "type": "number",
-                            "description": "超时保护分钟数（默认 45，范围 0.1~180；超时会自动终止 MAA.exe 并汇报异常）。",
-                        },
-                    },
-                    "required": [],
-                },
-                handler=self._tool_run_daily,
-            ),
-            # --- Task Manager ---
-            ToolSpec(
-                name="task_status",
-                description="查询当前正在运行和最近执行的后台游戏任务状态与进度日志。",
-                parameters={"type": "object", "properties": {}, "required": []},
-                handler=self._tool_task_status,
-            ),
-            ToolSpec(
-                name="task_stop",
-                description="立即停止当前运行中的后台游戏任务（中止 MaaCore 抄作业或结束原生 MAA.exe 日常进程）。",
-                parameters={
-                    "type": "object",
-                    "properties": {
-                        "task_id": {"type": "string", "description": "可选，指定任务 ID；留空则停止当前活动任务。"},
-                    },
-                    "required": [],
-                },
-                handler=self._tool_task_stop,
-            ),
-            ToolSpec(
-                name="task_wait",
-                description="等待指定（或当前运行中）的后台游戏任务完成或到达单次等待超时；结束或返回进度时默认保存最新游戏截图并返回路径与 OCR 文字坐标（不塞图片进 AI 上下文，需视觉核验时传 include_image=true）。",
-                parameters={
-                    "type": "object",
-                    "properties": {
-                        "task_id": {"type": "string", "description": "可选，任务 ID；留空则等待当前活动任务。"},
+                        "task_id": {"type": "string", "description": "stop/wait：可选，指定任务 ID；留空作用于当前活动任务。"},
                         "timeout_seconds": {
                             "type": "integer",
-                            "description": "单次最多等待秒数（默认 45，最大 180；超时不会中止后台任务，可再次调用继续等待）。",
+                            "description": "wait：单次最多等待秒数（默认 45，最大 180；超时不中止任务）。",
                         },
                         "capture_screenshot": {
                             "type": "boolean",
-                            "description": "返回时是否自动截取最新游戏画面并运行 OCR（默认 true，便于确认结算结果）。",
+                            "description": "wait：返回时是否自动截屏并跑 OCR（默认 true）。",
                         },
                         "include_image": {
                             "type": "boolean",
-                            "description": "capture_screenshot=true 时是否把截图图片回传给 AI 上下文（默认 false，仅返回 screenshot_path 与 OCR）。",
+                            "description": "wait：capture_screenshot=true 时是否把截图图片回传给 AI（默认 false）。",
                         },
                     },
                     "required": [],
                 },
-                handler=self._tool_task_wait,
+                handler=self._tool_task_manage,
             ),
+            # --- Operator Training Planner (Issue #3) ---
             ToolSpec(
-                name="system_time_and_schedule",
-                description="获取挂机物理机当前精确本地时间，并只读查询指定 Windows 计划任务（默认「定时启动MAA」）的上次运行与下次触发倒计时，避免活动挂机与日常计划任务冲突。",
+                name="arknights_training_recommend",
+                description="【干员培养规划·第一段】拉取森空岛实时全 Box 练度，结合 PRTS 作业站（默认萨拉托加 uploaderId=7661，支持任意作者）按边际收益算法推荐「练满后能立刻解锁最多原本不可抄作业」的干员优先级、目标练度与养成材料预览，并单列高频未拥有干员。",
                 parameters={
                     "type": "object",
                     "properties": {
-                        "scheduled_task_name": {
+                        "uploader_id": {
                             "type": "string",
-                            "description": "Windows 计划任务名（默认 '定时启动MAA'；传空字符串则只返回当前时间）。",
+                            "description": "可选，PRTS 作业作者 ID（默认 7661 萨拉托加）。",
+                        },
+                        "recent_months": {
+                            "type": "integer",
+                            "description": "仅分析最近 N 个月的作业（默认 6；传 0 分析全部历史作业）。",
+                        },
+                        "require_module": {
+                            "type": "boolean",
+                            "description": "是否将模组计入作业达标硬判定与材料预览（默认 false）。",
+                        },
+                        "standard_mode": {
+                            "type": "boolean",
+                            "description": "是否按各星级满练标准（如 6★精二90专三3级模组）判定而非作业最低要求（默认 false）。",
+                        },
+                        "top_n": {
+                            "type": "integer",
+                            "description": "返回前多少名推荐干员（默认 12，最大 50）。",
+                        },
+                        "save_top_n_to_plan": {
+                            "type": "integer",
+                            "description": "可选，自动将前 N 名已拥有推荐干员写入本地培养清单 data/arknights_plans.json（默认 0 不写入）。",
+                        },
+                        "force_refresh_box": {
+                            "type": "boolean",
+                            "description": "是否强制忽略短期缓存重新拉取森空岛 Box（默认 false）。",
+                        },
+                        "force_refresh_assignments": {
+                            "type": "boolean",
+                            "description": "是否强制拉取 PRTS 最新增量作业（默认 false）。",
                         },
                     },
                     "required": [],
                 },
-                handler=self._tool_system_time_and_schedule,
+                handler=self._tool_training_recommend,
+            ),
+            ToolSpec(
+                name="arknights_farming_plan",
+                description="【干员培养规划·第二段】基于森空岛实时练度 + 国服解包表 5 段增量算料 + 本地仓库盘点缓存，将原始库存与总需求直接提交企鹅物流全局求解最优加工站合成清单、刷图关卡与次数、预计总理智与自然回体天数，并给出可直接写入 MAA Fight 的关卡建议。",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "targets": {
+                            "type": "array",
+                            "description": "可选，显式指定目标干员列表；留空则自动读取已保存的培养清单 data/arknights_plans.json，或搭配 auto_top_n 一键串联全流程。",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "operator": {"type": "string", "description": "干员名称或 char_id（如 凯尔希、维什戴尔）。"},
+                                    "elite": {"type": "integer", "description": "目标精英化阶段（0/1/2）。"},
+                                    "level": {"type": "integer", "description": "目标等级。"},
+                                    "main_skill_lvl": {"type": "integer", "description": "通用技能目标等级（1~7）。"},
+                                    "skill1": {"type": "integer", "description": "1 技能目标等级（1~10，8/9/10=专一/二/三）。"},
+                                    "skill2": {"type": "integer", "description": "2 技能目标等级（1~10）。"},
+                                    "skill3": {"type": "integer", "description": "3 技能目标等级（1~10）。"},
+                                    "modules": {
+                                        "type": "object",
+                                        "description": "目标模组等级字典，如 {\"X\": 3, \"Y\": 1}。",
+                                        "additionalProperties": {"type": "integer"},
+                                    },
+                                },
+                                "required": ["operator"],
+                            },
+                        },
+                        "auto_top_n": {
+                            "type": "integer",
+                            "description": "当未传 targets 且需要一键串联时，自动取作业推荐榜前 N 名已拥有干员进行刷图规划（默认 0）。",
+                        },
+                        "uploader_id": {"type": "string", "description": "配合 auto_top_n 使用的作业作者 ID（默认 7661）。"},
+                        "recent_months": {"type": "integer", "description": "配合 auto_top_n 使用的近 N 个月作业窗口（默认 6）。"},
+                        "require_module": {"type": "boolean", "description": "是否将模组材料纳入计算（默认 true）。"},
+                        "depot_overrides": {
+                            "type": "object",
+                            "description": "可选，本次规划临时覆盖部分仓库库存（支持物品 ID 或中文名，如 {\"龙门币\": 1800000, \"固源岩\": 100}）。",
+                            "additionalProperties": {"type": "integer"},
+                        },
+                        "import_depot_json_path": {
+                            "type": "string",
+                            "description": "可选，规划前先从指定本地路径导入外部仓库 JSON（如用户通过 QQ 发来的仓库导出文件）。",
+                        },
+                        "exp_demand": {"type": "boolean", "description": "企鹅物流求解时是否计入经验价值（默认 true）。"},
+                        "gold_demand": {"type": "boolean", "description": "企鹅物流求解时是否计入龙门币价值（默认 true）。"},
+                        "exclude_stages": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "可选，排除不想刷的关卡 stageId 列表。",
+                        },
+                        "force_refresh_box": {"type": "boolean", "description": "是否强制刷新森空岛练度（默认 false）。"},
+                    },
+                    "required": [],
+                },
+                handler=self._tool_farming_plan,
+            ),
+            ToolSpec(
+                name="arknights_get_operator_status",
+                description="从森空岛实时查询单个或多个干员的当前练度（精英化/等级/1~3技能与专精/模组解锁等级），或留空查看账号 Box 总览。",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "operator": {"type": "string", "description": "可选，单个干员中文名或 char_id。"},
+                        "operators": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "可选，批量查询多个干员中文名或 char_id。",
+                        },
+                        "force_refresh": {"type": "boolean", "description": "是否强制绕过缓存重新拉取森空岛数据（默认 false）。"},
+                    },
+                    "required": [],
+                },
+                handler=self._tool_get_operator_status,
+            ),
+            ToolSpec(
+                name="arknights_plan_manage",
+                description="管理本地干员培养队列（data/arknights_plans.json）：查看、新增/修改目标练度、删除、调整优先级顺序或清空。",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["list", "add", "update", "remove", "reorder", "clear"],
+                            "description": "操作类型。",
+                        },
+                        "operator": {"type": "string", "description": "add/update/remove 时的干员名称或 char_id。"},
+                        "target": {
+                            "type": "object",
+                            "description": "add/update 时的目标练度对象（elite/level/main_skill_lvl/skill1/skill2/skill3/modules）。",
+                        },
+                        "priority": {"type": "integer", "description": "可选，插入或移动到的优先级序号（从 1 开始）。"},
+                        "note": {"type": "string", "description": "可选，培养备注。"},
+                        "order": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "reorder 时按优先级从高到低排列的干员列表。",
+                        },
+                    },
+                    "required": ["action"],
+                },
+                handler=self._tool_plan_manage,
+            ),
+            ToolSpec(
+                name="arknights_scan_depot",
+                description="仓库盘点与库存缓存管理：mode='scan' 触发 MaaCore 全自动 StartUp+Depot 盘点（模拟器关闭时自动拉起、扫完自动恢复关闭）；mode='status' 查看最新盘点缓存与告警；mode='override' 持久化覆盖部分库存（如修正 OCR 龙门币）；mode='import' 导入外部或 QQ 发来的仓库 JSON 文件。",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "mode": {
+                            "type": "string",
+                            "enum": ["scan", "status", "override", "import"],
+                            "description": "操作模式（默认 scan）。",
+                        },
+                        "background": {
+                            "type": "boolean",
+                            "description": "mode='scan' 时是否在后台异步运行并在完成后回调汇报（默认 true，QQ 下强烈建议保持 true 不阻塞）。",
+                        },
+                        "close_emulator_if_launched": {
+                            "type": "boolean",
+                            "description": "若本次盘点自动拉起了模拟器，结束后是否自动关闭恢复（默认读取配置 true）。",
+                        },
+                        "overrides": {
+                            "type": "object",
+                            "description": "mode='override' 时要覆盖的材料数量字典（如 {\"龙门币\": 1800000}）。",
+                            "additionalProperties": {"type": "integer"},
+                        },
+                        "import_json_path": {
+                            "type": "string",
+                            "description": "mode='import' 时的本地仓库 JSON 文件路径。",
+                        },
+                    },
+                    "required": [],
+                },
+                handler=self._tool_scan_depot,
+            ),
+            ToolSpec(
+                name="arknights_update_gamedata",
+                description="一键刷新本地国服官方解包精简缓存（Kengxxiao/ArknightsGameData，多镜像源自动兜底），可选同时刷新 PRTS 作业快照与企鹅物流掉落矩阵缓存。",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "refresh_assignments": {
+                            "type": "boolean",
+                            "description": "是否同时增量刷新 PRTS 作业站快照（默认 false）。",
+                        },
+                        "refresh_penguin": {
+                            "type": "boolean",
+                            "description": "是否同时刷新企鹅物流国服掉落矩阵与关卡表缓存（默认 false）。",
+                        },
+                        "uploader_id": {
+                            "type": "string",
+                            "description": "可选，配合 refresh_assignments 使用的作者 ID（默认 7661）。",
+                        },
+                    },
+                    "required": [],
+                },
+                handler=self._tool_update_gamedata,
             ),
         ]
         for spec in specs:
             registry.register(spec)
 
-    # ---------------- Handlers ----------------
+    # ---------------- Consolidated Handlers ----------------
 
-    async def _tool_emulator_status(self, _args: dict[str, Any], _ctx: SessionContext) -> ToolResult:
-        mumu_info = await self.mumu.get_info()
+    async def _tool_emulator_control(self, args: dict[str, Any], ctx: SessionContext) -> ToolResult:
+        action = str(args.get("action") or "status").strip().lower()
+        if action == "status":
+            return await self._tool_emulator_status(args, ctx)
+        if action == "start":
+            return await self._tool_emulator_start(args, ctx)
+        if action == "stop":
+            return await self._tool_emulator_stop(args, ctx)
+        return ToolResult(output={"error": f"不支持的 emulator_control action: {action}（可选 status/start/stop）"}, is_error=True)
+
+    async def _tool_emulator_status(self, args: dict[str, Any], _ctx: SessionContext) -> ToolResult:
+        task_name = args.get("scheduled_task_name", "定时启动MAA")
+        mumu_info, sched_info = await asyncio.gather(
+            self.mumu.get_info(),
+            get_system_time_and_schedule(
+                scheduled_task_name=task_name if task_name else None,
+                mock_mode=self.config.arknights.mock_mode,
+            ),
+        )
         adb_connected = await self.adb.is_connected()
         fg = await self.adb.current_foreground_app() if adb_connected else "not_connected"
         resolution = await self.adb.get_resolution() if adb_connected else (0, 0)
@@ -503,6 +713,7 @@ class ArknightsPlugin(GamePlugin):
                 "foreground_app": fg,
                 "maa_gui_exe_running": maa_gui_running,
                 "active_background_task": active.to_dict() if active else None,
+                "system_time": sched_info,
             }
         )
 
@@ -510,6 +721,20 @@ class ArknightsPlugin(GamePlugin):
         launch_game = bool(args.get("launch_game", True))
         wait_seconds = max(0, min(120, int(args.get("wait_seconds", 30))))
         pkg = self.config.emulator.arknights_package if launch_game else None
+
+        if not self.config.arknights.mock_mode:
+            if await self.adb.is_connected():
+                fg = await self.adb.current_foreground_app()
+                if not launch_game or (pkg and pkg in fg):
+                    return ToolResult(
+                        output={
+                            "already_running": True,
+                            "adb_connected": True,
+                            "foreground_app": fg,
+                            "waited_seconds": 0,
+                        }
+                    )
+
         start_res = await self.mumu.start(package=pkg)
 
         connected = False
@@ -532,6 +757,112 @@ class ArknightsPlugin(GamePlugin):
                 "waited_seconds": waited,
             }
         )
+
+    async def _tool_emulator_stop(self, args: dict[str, Any], _ctx: SessionContext) -> ToolResult:
+        force = bool(args.get("force", False))
+        if not force:
+            active = self.tasks.active_task()
+            if active is not None:
+                return ToolResult(
+                    output={"error": f"当前有后台任务 [{active.task_id}] {active.name} 正在运行，已拒绝关闭模拟器（如需强制请传 force=true）。"},
+                    is_error=True,
+                )
+            if not self.config.arknights.mock_mode and is_windows_process_running("MAA.exe"):
+                return ToolResult(
+                    output={"error": "检测到桌面版 MAA.exe 正在运行，已拒绝关闭模拟器（如需强制请传 force=true）。"},
+                    is_error=True,
+                )
+        stop_res = await self.mumu.stop()
+        return ToolResult(output=stop_res)
+
+    async def _tool_screen_act(self, args: dict[str, Any], ctx: SessionContext) -> ToolResult:
+        raw_action = str(args.get("action") or "").strip().lower()
+        if not raw_action:
+            if args.get("text"):
+                raw_action = "tap_text"
+            elif args.get("key"):
+                raw_action = "key"
+            elif args.get("x2") is not None and args.get("y2") is not None:
+                raw_action = "swipe"
+            elif args.get("x") is not None and args.get("y") is not None:
+                raw_action = "tap"
+            else:
+                return ToolResult(
+                    output={"error": "请提供 action（tap_text / tap / swipe / key）及对应参数。"},
+                    is_error=True,
+                )
+
+        if raw_action == "tap_text":
+            if not args.get("text"):
+                return ToolResult(output={"error": "action='tap_text' 必须提供 text 参数。"}, is_error=True)
+            return await self._tool_screen_tap_text(args, ctx)
+        if raw_action == "tap":
+            if args.get("x") is None or args.get("y") is None:
+                return ToolResult(output={"error": "action='tap' 必须提供 x 和 y 坐标。"}, is_error=True)
+            return await self._tool_screen_tap(args, ctx)
+        if raw_action == "swipe":
+            sx = args.get("x1") if args.get("x1") is not None else args.get("x")
+            sy = args.get("y1") if args.get("y1") is not None else args.get("y")
+            if sx is None or sy is None or args.get("x2") is None or args.get("y2") is None:
+                return ToolResult(output={"error": "action='swipe' 必须提供起点 (x,y 或 x1,y1) 与终点 (x2,y2)。"}, is_error=True)
+            swipe_args = {**args, "x1": sx, "y1": sy}
+            return await self._tool_screen_swipe(swipe_args, ctx)
+        if raw_action == "key":
+            if not args.get("key"):
+                return ToolResult(output={"error": "action='key' 必须提供 key 参数（如 BACK/HOME/ENTER）。"}, is_error=True)
+            return await self._tool_screen_keyevent(args, ctx)
+        return ToolResult(output={"error": f"不支持的 screen_act action: {raw_action}"}, is_error=True)
+
+    async def _tool_maa_config(self, args: dict[str, Any], ctx: SessionContext) -> ToolResult:
+        raw_action = str(args.get("action") or "").strip().lower()
+        if not raw_action:
+            raw_action = "update" if (args.get("by_type") or args.get("by_index") or args.get("fight_stages")) else "get"
+        if raw_action == "get":
+            return await self._tool_get_config(args, ctx)
+        if raw_action == "update":
+            return await self._tool_update_tasks(args, ctx)
+        return ToolResult(output={"error": f"不支持的 arknights_maa_config action: {raw_action}（可选 get/update）"}, is_error=True)
+
+    async def _tool_maa_update(self, args: dict[str, Any], ctx: SessionContext) -> ToolResult:
+        action = str(args.get("action") or "check").strip().lower()
+        if action == "check":
+            return await self._tool_check_maa_update(args, ctx)
+        if action == "update":
+            return await self._tool_update_maa(args, ctx)
+        return ToolResult(output={"error": f"不支持的 arknights_maa_update action: {action}（可选 check/update）"}, is_error=True)
+
+    async def _tool_arknights_copilot(self, args: dict[str, Any], ctx: SessionContext) -> ToolResult:
+        raw_action = str(args.get("action") or "").strip().lower()
+        if not raw_action:
+            if args.get("stage"):
+                raw_action = "search"
+            elif args.get("copilot_id") is not None:
+                raw_action = "run"
+            else:
+                return ToolResult(output={"error": "请提供 action（search / download / run）及 stage 或 copilot_id。"}, is_error=True)
+        if raw_action == "search":
+            if not args.get("stage"):
+                return ToolResult(output={"error": "action='search' 必须提供 stage 参数。"}, is_error=True)
+            return await self._tool_search_copilot(args, ctx)
+        if raw_action == "download":
+            if args.get("copilot_id") is None:
+                return ToolResult(output={"error": "action='download' 必须提供 copilot_id 参数。"}, is_error=True)
+            return await self._tool_download_copilot(args, ctx)
+        if raw_action == "run":
+            if args.get("copilot_id") is None:
+                return ToolResult(output={"error": "action='run' 必须提供 copilot_id 参数。"}, is_error=True)
+            return await self._tool_run_copilot(args, ctx)
+        return ToolResult(output={"error": f"不支持的 arknights_copilot action: {raw_action}"}, is_error=True)
+
+    async def _tool_task_manage(self, args: dict[str, Any], ctx: SessionContext) -> ToolResult:
+        action = str(args.get("action") or "status").strip().lower()
+        if action == "status":
+            return await self._tool_task_status(args, ctx)
+        if action == "stop":
+            return await self._tool_task_stop(args, ctx)
+        if action == "wait":
+            return await self._tool_task_wait(args, ctx)
+        return ToolResult(output={"error": f"不支持的 task_manage action: {action}（可选 status/stop/wait）"}, is_error=True)
 
     async def _capture_with_optional_ocr(
         self,
@@ -715,12 +1046,37 @@ class ArknightsPlugin(GamePlugin):
         return ToolResult(output=summary)
 
     async def _tool_update_tasks(self, args: dict[str, Any], _ctx: SessionContext) -> ToolResult:
-        res = self.maa_config.set_task_switches(
-            by_type=args.get("by_type"),
-            by_index=args.get("by_index"),
-            profile=args.get("profile"),
-        )
-        return ToolResult(output=res)
+        by_type = args.get("by_type")
+        by_index = args.get("by_index")
+        fight_stages = args.get("fight_stages")
+        fight_index = args.get("fight_index")
+        profile = args.get("profile")
+
+        if not by_type and not by_index and not fight_stages:
+            return ToolResult(
+                output={"error": "请至少提供 by_type、by_index 或 fight_stages 中的一项参数。"},
+                is_error=True,
+            )
+
+        out: dict[str, Any] = {}
+        if by_type or by_index:
+            sw_res = self.maa_config.set_task_switches(
+                by_type=by_type,
+                by_index=by_index,
+                profile=profile,
+            )
+            out.update(sw_res)
+        if fight_stages:
+            st_res = self.maa_config.set_fight_stages(
+                stages=[str(s) for s in fight_stages],
+                fight_index=int(fight_index) if fight_index is not None else None,
+                profile=profile,
+            )
+            if out:
+                out["fight_stage_update"] = st_res
+            else:
+                out.update(st_res)
+        return ToolResult(output=out)
 
     async def _tool_read_logs(self, args: dict[str, Any], _ctx: SessionContext) -> ToolResult:
         res = self.maa_logs.read_logs(
@@ -918,7 +1274,7 @@ class ArknightsPlugin(GamePlugin):
         if active is not None:
             return ToolResult(
                 output={
-                    "error": f"当前已有运行中的后台任务 [{active.task_id}] {active.name}，请等待结束或先调用 task_stop。"
+                    "error": f"当前已有运行中的后台任务 [{active.task_id}] {active.name}，请等待结束或先调用 task_manage(action='stop')。"
                 },
                 is_error=True,
             )
@@ -1170,10 +1526,363 @@ class ArknightsPlugin(GamePlugin):
 
         return ToolResult(output=payload, images_for_llm=images)
 
-    async def _tool_system_time_and_schedule(self, args: dict[str, Any], _ctx: SessionContext) -> ToolResult:
-        task_name = args.get("scheduled_task_name", "定时启动MAA")
-        info = await get_system_time_and_schedule(
-            scheduled_task_name=task_name if task_name else None,
-            mock_mode=self.config.arknights.mock_mode,
+    # ---------------- Operator Training Planner Handlers (Issue #3) ----------------
+
+    async def _tool_training_recommend(self, args: dict[str, Any], _ctx: SessionContext) -> ToolResult:
+        await self.gamedata.ensure_loaded()
+        uploader_id = str(args.get("uploader_id") or self.config.arknights.default_uploader_id or "7661").strip()
+        recent_months_raw = args.get("recent_months", 6)
+        recent_months = int(recent_months_raw) if recent_months_raw is not None else 6
+        if recent_months <= 0:
+            recent_months = None
+        require_module = bool(args.get("require_module", False))
+        standard_mode = bool(args.get("standard_mode", False))
+        top_n = max(1, min(50, int(args.get("top_n", 12))))
+        save_top_n = max(0, min(30, int(args.get("save_top_n_to_plan", 0))))
+        force_box = bool(args.get("force_refresh_box", False))
+        force_assign = bool(args.get("force_refresh_assignments", False))
+
+        box = await self.skland.fetch_box(operator_meta=self.gamedata.operators, force_refresh=force_box)
+        assign_pack = await self.assignments.get_assignments(uploader_id=uploader_id, force_refresh=force_assign)
+        analysis = analyze_training_priority(
+            assignments=assign_pack["assignments"],
+            box=box,
+            gamedata=self.gamedata,
+            recent_months=recent_months,
+            require_module=require_module,
+            standard_mode=standard_mode,
+            top_n=top_n,
         )
-        return ToolResult(output=info)
+
+        saved_plan_names: list[str] = []
+        if save_top_n > 0:
+            for row in analysis["recommended_owned"][:save_top_n]:
+                self.plan_store.add_or_update(
+                    operator=row["char_id"] or row["name"],
+                    target=row["target"],
+                    note=f"作业推荐({assign_pack['uploader']}, score={row['score']})",
+                )
+                saved_plan_names.append(row["name"])
+
+        out: dict[str, Any] = {
+            "account": box.to_summary_dict(),
+            "assignment_source": {
+                "uploader_id": assign_pack["uploader_id"],
+                "uploader": assign_pack["uploader"],
+                "source": assign_pack["source"],
+                "total_cached": assign_pack["total"],
+                "delta_added": assign_pack.get("delta_added", 0),
+            },
+            "summary": analysis["summary"],
+            "recommended_owned": analysis["recommended_owned"],
+            "missing_high_frequency": analysis["missing_high_frequency"],
+        }
+        if assign_pack.get("warning"):
+            out["assignment_source"]["warning"] = assign_pack["warning"]
+        if saved_plan_names:
+            out["saved_to_plan"] = saved_plan_names
+        return ToolResult(output=out)
+
+    async def _tool_farming_plan(self, args: dict[str, Any], _ctx: SessionContext) -> ToolResult:
+        await self.gamedata.ensure_loaded()
+
+        import_path = str(args.get("import_depot_json_path") or "").strip()
+        imported_info: dict[str, Any] | None = None
+        if import_path:
+            imported_info = self.depot.import_external_json(import_path, gamedata=self.gamedata)
+
+        force_box = bool(args.get("force_refresh_box", False))
+        box = await self.skland.fetch_box(operator_meta=self.gamedata.operators, force_refresh=force_box)
+        box_dict = {op.char_id: op.to_dict() for op in box.operators}
+
+        require_module = bool(args.get("require_module", True))
+        raw_targets = args.get("targets")
+        auto_top_n = max(0, min(20, int(args.get("auto_top_n", 0))))
+        target_source = "explicit"
+        plan_entries: list[dict[str, Any]] = []
+
+        if isinstance(raw_targets, list) and raw_targets:
+            plan_entries = [t for t in raw_targets if isinstance(t, dict)]
+            target_source = "explicit"
+        elif auto_top_n > 0:
+            uploader_id = str(args.get("uploader_id") or self.config.arknights.default_uploader_id or "7661").strip()
+            rm = args.get("recent_months", 6)
+            recent_months = int(rm) if rm is not None and int(rm) > 0 else None
+            assign_pack = await self.assignments.get_assignments(uploader_id=uploader_id)
+            analysis = analyze_training_priority(
+                assignments=assign_pack["assignments"],
+                box=box,
+                gamedata=self.gamedata,
+                recent_months=recent_months,
+                require_module=require_module,
+                top_n=auto_top_n,
+            )
+            for row in analysis["recommended_owned"][:auto_top_n]:
+                plan_entries.append(
+                    {
+                        "char_id": row["char_id"],
+                        "name": row["name"],
+                        "target": row["target"],
+                    }
+                )
+            target_source = f"auto_recommend_top_{auto_top_n}"
+        else:
+            saved = self.plan_store.list_plans()
+            plan_entries = list(saved["items"])
+            target_source = "saved_plan"
+
+        if not plan_entries:
+            return ToolResult(
+                output={
+                    "error": "当前没有指定目标干员，且本地培养清单为空。请传入 targets、使用 auto_top_n（如 3），或先用 arknights_training_recommend / arknights_plan_manage 添加目标干员。"
+                },
+                is_error=True,
+            )
+
+        cost_result = self.gamedata.calculate_batch_cost(
+            plan_entries,
+            box_by_char_id=box_dict,
+            require_module=require_module,
+        )
+
+        temp_overrides = args.get("depot_overrides") if isinstance(args.get("depot_overrides"), dict) else None
+        owned_items, depot_meta = self.depot.get_effective_inventory(
+            temp_overrides=temp_overrides,
+            gamedata=self.gamedata,
+        )
+
+        exclude_stages = [str(s) for s in (args.get("exclude_stages") or []) if str(s).strip()] or None
+        plan_solution = await self.penguin.solve(
+            required_items=cost_result["total_items"],
+            owned_items=owned_items,
+            total_exp_required=cost_result["total_exp"],
+            gamedata=self.gamedata,
+            exp_demand=bool(args.get("exp_demand", True)),
+            gold_demand=bool(args.get("gold_demand", True)),
+            exclude_stages=exclude_stages,
+        )
+
+        out: dict[str, Any] = {
+            "account": box.to_summary_dict(),
+            "target_source": target_source,
+            "operators_cost": [
+                {
+                    "char_id": op["char_id"],
+                    "name": op["name"],
+                    "notes": op["notes"],
+                    "lmd": op["total_lmd"],
+                    "exp": op["total_exp"],
+                    "item_types_needed": len(op["total_items"]),
+                }
+                for op in cost_result["operators"]
+            ],
+            "skipped_operators": cost_result["skipped"],
+            "total_required_summary": {
+                "total_lmd": cost_result["total_lmd"],
+                "total_exp": cost_result["total_exp"],
+                "top_items": cost_result["total_items_named"][:20],
+            },
+            "depot": depot_meta,
+            "plan": plan_solution,
+        }
+        if imported_info is not None:
+            out["depot_imported"] = imported_info
+        if not depot_meta["has_cache"] and not temp_overrides:
+            out["depot_hint"] = (
+                "尚未发现本地仓库盘点缓存，本次按零库存估算。可先调用 arknights_scan_depot 触发全自动仓库盘点，"
+                "或让用户发送仓库 JSON 文件并用 import_depot_json_path 导入。"
+            )
+        return ToolResult(output=out)
+
+    async def _tool_get_operator_status(self, args: dict[str, Any], _ctx: SessionContext) -> ToolResult:
+        await self.gamedata.ensure_loaded()
+        force_refresh = bool(args.get("force_refresh", False))
+        box = await self.skland.fetch_box(operator_meta=self.gamedata.operators, force_refresh=force_refresh)
+
+        queries: list[str] = []
+        if args.get("operator"):
+            queries.append(str(args["operator"]).strip())
+        if isinstance(args.get("operators"), list):
+            for q in args["operators"]:
+                s = str(q or "").strip()
+                if s and s not in queries:
+                    queries.append(s)
+
+        if not queries:
+            return ToolResult(output={"account": box.to_summary_dict()})
+
+        by_cid = box.by_char_id()
+        by_name = box.by_name()
+        found: list[dict[str, Any]] = []
+        not_owned: list[dict[str, Any]] = []
+
+        for q in queries:
+            cid = self.gamedata.resolve_char_id(q)
+            op_state = by_cid.get(cid) if cid else None
+            if op_state is None:
+                op_state = by_name.get(q) or by_cid.get(q)
+            if op_state is not None:
+                found.append(op_state.to_dict())
+            else:
+                meta = self.gamedata.get_operator(cid or q)
+                not_owned.append(
+                    {
+                        "query": q,
+                        "char_id": meta["char_id"] if meta else "",
+                        "name": meta["name"] if meta else q,
+                        "known_in_gamedata": meta is not None,
+                        "owned": False,
+                    }
+                )
+
+        return ToolResult(
+            output={
+                "account": box.to_summary_dict(),
+                "found": found,
+                "not_owned": not_owned,
+            }
+        )
+
+    async def _tool_plan_manage(self, args: dict[str, Any], _ctx: SessionContext) -> ToolResult:
+        await self.gamedata.ensure_loaded()
+        action = str(args.get("action") or "list").strip().lower()
+
+        if action == "list":
+            return ToolResult(output=self.plan_store.list_plans())
+        if action in ("add", "update"):
+            op = str(args.get("operator") or "").strip()
+            if not op:
+                return ToolResult(output={"error": f"{action} 操作必须提供 operator 参数。"}, is_error=True)
+            target = args.get("target") if isinstance(args.get("target"), dict) else {}
+            prio = int(args["priority"]) if args.get("priority") is not None else None
+            note = str(args.get("note") or "")
+            res = self.plan_store.add_or_update(op, target, priority=prio, note=note)
+            return ToolResult(output=res)
+        if action == "remove":
+            op = str(args.get("operator") or "").strip()
+            if not op:
+                return ToolResult(output={"error": "remove 操作必须提供 operator 参数。"}, is_error=True)
+            return ToolResult(output=self.plan_store.remove(op))
+        if action == "reorder":
+            order = args.get("order")
+            if not isinstance(order, list) or not order:
+                return ToolResult(output={"error": "reorder 操作必须提供非空 order 干员列表。"}, is_error=True)
+            return ToolResult(output=self.plan_store.reorder([str(x) for x in order]))
+        if action == "clear":
+            return ToolResult(output=self.plan_store.clear())
+        return ToolResult(output={"error": f"不支持的 action: {action}"}, is_error=True)
+
+    async def _tool_scan_depot(self, args: dict[str, Any], ctx: SessionContext) -> ToolResult:
+        mode = str(args.get("mode") or "scan").strip().lower()
+
+        if mode == "status":
+            inv, meta = self.depot.get_effective_inventory()
+            return ToolResult(
+                output={
+                    **meta,
+                    "lmd": inv.get("4001"),
+                    "nightly_schedule": {
+                        "enabled": self.config.arknights.depot_scan_enabled,
+                        "time": self.config.arknights.depot_scan_time,
+                    },
+                }
+            )
+
+        if mode == "override":
+            await self.gamedata.ensure_loaded()
+            overrides = args.get("overrides")
+            if not isinstance(overrides, dict) or not overrides:
+                return ToolResult(output={"error": "mode='override' 必须提供非空 overrides 字典。"}, is_error=True)
+            res = self.depot.set_overrides(overrides, gamedata=self.gamedata)
+            return ToolResult(output=res)
+
+        if mode == "import":
+            await self.gamedata.ensure_loaded()
+            path = str(args.get("import_json_path") or "").strip()
+            if not path:
+                return ToolResult(output={"error": "mode='import' 必须提供 import_json_path 文件路径。"}, is_error=True)
+            res = self.depot.import_external_json(path, gamedata=self.gamedata)
+            return ToolResult(output=res)
+
+        if mode != "scan":
+            return ToolResult(output={"error": f"不支持的 mode: {mode}"}, is_error=True)
+
+        conflict = self.maacore.check_gui_conflict()
+        if conflict:
+            return ToolResult(output={"error": conflict}, is_error=True)
+        active = self.tasks.active_task()
+        if active is not None:
+            return ToolResult(
+                output={"error": f"当前已有运行中的后台任务 [{active.task_id}] {active.name}，请等待结束或先停止后再盘点仓库。"},
+                is_error=True,
+            )
+
+        close_emu = args.get("close_emulator_if_launched")
+        close_flag = bool(close_emu) if close_emu is not None else None
+        background = bool(args.get("background", True))
+
+        if not background:
+            res = await self.depot.run_full_auto_scan(close_emulator_if_launched=close_flag)
+            return ToolResult(output=res)
+
+        async def _runner(record: TaskRecord, cancel_event: asyncio.Event) -> str:
+            res = await self.depot.run_full_auto_scan(
+                record=record,
+                cancel_event=cancel_event,
+                close_emulator_if_launched=close_flag,
+            )
+            record.metadata["maa_ok"] = bool(res.get("ok"))
+            record.metadata["depot_item_count"] = res.get("item_count", 0)
+            record.metadata["depot_lmd"] = res.get("lmd")
+            if res.get("warnings"):
+                record.metadata["depot_warnings"] = list(res["warnings"])
+
+            if res.get("stopped"):
+                msg = f"⏹️ 仓库盘点任务 [{record.task_id}] 已中止（耗时 {res.get('duration_seconds', 0):.1f}s）。"
+            else:
+                lmd_str = f"{res['lmd']:,}" if isinstance(res.get("lmd"), int) else "未识别"
+                msg = (
+                    f"✅ 仓库盘点任务 [{record.task_id}] 完成（耗时 {res.get('duration_seconds', 0):.1f}s）："
+                    f"共识别 {res.get('item_count', 0)} 种物品，龙门币 {lmd_str}。"
+                )
+                if res.get("warnings"):
+                    msg += "\n⚠️ 注意：" + "；".join(res["warnings"])
+            await ctx.notify(msg, images=[])
+            return msg
+
+        rec = self.tasks.start_background_task(
+            name="明日方舟仓库盘点 (MaaCore Depot)",
+            runner=_runner,
+            ctx=ctx,
+            exclusive=True,
+            on_cancel_hook=self.maacore.stop_now,
+        )
+        return ToolResult(
+            output={
+                "started": True,
+                "task_id": rec.task_id,
+                "note": "已在后台启动 MaaCore 全自动 StartUp+Depot 仓库盘点（若模拟器未开会自动拉起并在结束后关闭），完成后将自动写入缓存并回调汇报。",
+            }
+        )
+
+    async def _tool_update_gamedata(self, args: dict[str, Any], _ctx: SessionContext) -> ToolResult:
+        meta = await self.gamedata.refresh()
+        out: dict[str, Any] = {"gamedata": meta}
+        if bool(args.get("refresh_assignments", False)):
+            uid = str(args.get("uploader_id") or self.config.arknights.default_uploader_id or "7661").strip()
+            ap = await self.assignments.get_assignments(uploader_id=uid, force_refresh=True)
+            out["assignments"] = {
+                "uploader_id": ap["uploader_id"],
+                "uploader": ap["uploader"],
+                "source": ap["source"],
+                "total": ap["total"],
+                "delta_added": ap.get("delta_added", 0),
+            }
+        if bool(args.get("refresh_penguin", False)):
+            pm = await self.penguin.ensure_metadata(force_refresh=True)
+            out["penguin"] = {
+                "planner_item_count": len(pm.get("planner_item_ids") or []),
+                "stage_count": len(pm.get("stages") or {}),
+                "matrix_entries": len(pm.get("matrix") or []),
+            }
+        return ToolResult(output=out)

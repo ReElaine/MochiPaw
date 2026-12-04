@@ -142,8 +142,8 @@ class AgentAndTaskTests(unittest.IsolatedAsyncioTestCase):
                                                 "id": "call_2",
                                                 "type": "function",
                                                 "function": {
-                                                    "name": "arknights_run_copilot",
-                                                    "arguments": json.dumps({"copilot_id": 73244, "stage_label": "OS-10"}),
+                                                    "name": "arknights_copilot",
+                                                    "arguments": json.dumps({"action": "run", "copilot_id": 73244, "stage_label": "OS-10"}),
                                                 },
                                             }
                                         ],

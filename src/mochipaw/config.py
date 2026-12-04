@@ -99,6 +99,21 @@ class ArknightsConfig:
     copilot_cache_dir: str = r"data\copilots"
     guard_maa_gui_process: bool = True
     auto_update_resource_on_startup: bool = False
+    # --- Operator Training Planner (Issue #3) ---
+    skland_cred: str = ""
+    skland_sign_token: str = ""
+    skland_hg_token: str = ""
+    skland_uid: str = ""
+    skland_channel: str = "auto"  # "auto" (match emulator package), "official", or "bilibili"
+    gamedata_dir: str = r"data\arknights_gamedata"
+    plans_file: str = r"data\arknights_plans.json"
+    depot_cache_file: str = r"data\depot_cache.json"
+    depot_scan_enabled: bool = True
+    depot_scan_time: str = "18:30"
+    depot_scan_close_emulator_if_launched: bool = True
+    penguin_planner_url: str = "https://planner.penguin-stats.io/plan"
+    penguin_api_base: str = "https://penguin-stats.cn/PenguinStats/api/v2"
+    default_uploader_id: str = "7661"
 
 
 @dataclass
@@ -163,6 +178,7 @@ class AppConfig:
         Path(self.runtime.data_dir).mkdir(parents=True, exist_ok=True)
         Path(self.runtime.screenshot_dir).mkdir(parents=True, exist_ok=True)
         Path(self.arknights.copilot_cache_dir).mkdir(parents=True, exist_ok=True)
+        Path(self.arknights.gamedata_dir).mkdir(parents=True, exist_ok=True)
         Path(self.qq_official.inbound_media_dir).mkdir(parents=True, exist_ok=True)
 
 
@@ -224,13 +240,18 @@ def load_config(
         else:
             agy_raw.pop("personas", None)
 
+    ark_raw = dict(expanded.get("arknights") or {})
+    for secret_key in ("skland_cred", "skland_sign_token", "skland_hg_token", "skland_uid", "skland_channel", "default_uploader_id"):
+        if secret_key in ark_raw and ark_raw[secret_key] is not None:
+            ark_raw[secret_key] = str(ark_raw[secret_key]).strip()
+
     cfg = AppConfig(
         llm=_construct(LLMConfig, expanded.get("llm")),
         onebot=_construct(OneBotConfig, onebot_raw),
         qq_official=_construct(QQOfficialConfig, qq_raw),
         agy_bridge=_construct(AgyBridgeConfig, agy_raw),
         emulator=_construct(EmulatorConfig, expanded.get("emulator")),
-        arknights=_construct(ArknightsConfig, expanded.get("arknights")),
+        arknights=_construct(ArknightsConfig, ark_raw),
         runtime=_construct(RuntimeConfig, expanded.get("runtime")),
     )
     return cfg

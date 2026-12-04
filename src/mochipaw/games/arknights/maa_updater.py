@@ -593,7 +593,7 @@ class MaaUpdater:
                 "note": (
                     f"检测到 MaaCore.dll 当前正被占用，已立即热更新 resource/ 资源"
                     f"（活动更新至 {after.resource_activity}），并将 {version_tag} 本体包暂存；"
-                    "等占用进程释放后再次调用 arknights_update_maa(target='full') 即可直接秒应用暂存包（无需重复下载，也无需重启 agy-qq）！"
+                    "等占用进程释放后再次调用 arknights_maa_update(action='update', target='full') 即可直接秒应用暂存包（无需重复下载，也无需重启 agy-qq）！"
                 ),
                 "after": after.to_dict(),
                 **res_stats,

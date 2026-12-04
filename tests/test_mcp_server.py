@@ -92,16 +92,28 @@ runtime:
                 ping_resp = await rpc({"jsonrpc": "2.0", "id": 2, "method": "ping"})
                 self.assertEqual(ping_resp["result"], {})
 
-                # 4. tools/list
+                # 4. tools/list (consolidated 15 core MCP tools)
                 list_resp = await rpc({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
                 tool_names = {t["name"] for t in list_resp["result"]["tools"]}
-                self.assertEqual(len(tool_names), 20)
-                self.assertIn("screen_capture", tool_names)
-                self.assertIn("screen_tap_text", tool_names)
-                self.assertIn("task_wait", tool_names)
-                self.assertIn("system_time_and_schedule", tool_names)
-                self.assertIn("arknights_check_maa_update", tool_names)
-                self.assertIn("arknights_update_maa", tool_names)
+                self.assertEqual(len(tool_names), 15)
+                expected_tools = {
+                    "emulator_control",
+                    "screen_capture",
+                    "screen_act",
+                    "arknights_copilot",
+                    "arknights_run_daily",
+                    "arknights_maa_config",
+                    "arknights_read_logs",
+                    "arknights_maa_update",
+                    "task_manage",
+                    "arknights_training_recommend",
+                    "arknights_farming_plan",
+                    "arknights_get_operator_status",
+                    "arknights_plan_manage",
+                    "arknights_scan_depot",
+                    "arknights_update_gamedata",
+                }
+                self.assertEqual(tool_names, expected_tools)
 
                 # 5. tools/call screen_capture defaults to OCR-only (no image in LLM context)
                 shot_resp = await rpc(
@@ -145,15 +157,15 @@ runtime:
                 self.assertEqual(img_content[1]["mimeType"], "image/jpeg")
                 self.assertGreater(len(base64.b64decode(img_content[1]["data"])), 100)
 
-                # 5b. tools/call screen_tap_text clicks OCR button directly and returns OCR-only after_screen by default
+                # 5b. tools/call screen_act(tap_text) clicks OCR button directly and returns OCR-only after_screen by default
                 tap_resp = await rpc(
                     {
                         "jsonrpc": "2.0",
                         "id": 41,
                         "method": "tools/call",
                         "params": {
-                            "name": "screen_tap_text",
-                            "arguments": {"text": "start action"},
+                            "name": "screen_act",
+                            "arguments": {"action": "tap_text", "text": "start action"},
                         },
                     }
                 )
@@ -167,7 +179,33 @@ runtime:
                 self.assertFalse(tap_meta["after_screen"]["image_included"])
                 self.assertTrue(tap_meta["after_screen"]["ocr"]["ok"])
 
-                # 6. tools/call arknights_run_daily (native MAA.exe runner in mock mode) + task_wait
+                # 5c. screen_act swipe & key auto-inference
+                swipe_resp = await rpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 42,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "screen_act",
+                            "arguments": {"x": 800, "y": 500, "x2": 200, "y2": 500},
+                        },
+                    }
+                )
+                self.assertFalse(swipe_resp["result"]["isError"])
+                key_resp = await rpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 43,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "screen_act",
+                            "arguments": {"key": "BACK"},
+                        },
+                    }
+                )
+                self.assertFalse(key_resp["result"]["isError"])
+
+                # 6. tools/call arknights_run_daily (native MAA.exe runner in mock mode) + task_manage(wait)
                 daily_resp = await rpc(
                     {
                         "jsonrpc": "2.0",
@@ -190,8 +228,8 @@ runtime:
                         "id": 6,
                         "method": "tools/call",
                         "params": {
-                            "name": "task_wait",
-                            "arguments": {"task_id": task_id, "timeout_seconds": 10, "capture_screenshot": True},
+                            "name": "task_manage",
+                            "arguments": {"action": "wait", "task_id": task_id, "timeout_seconds": 10, "capture_screenshot": True},
                         },
                     }
                 )
@@ -204,15 +242,16 @@ runtime:
                 self.assertFalse(wait_data["image_included"])
                 self.assertTrue(wait_data["ocr"]["ok"])
 
-                # 6b. task_wait with explicit include_image=True attaches settlement image on demand
+                # 6b. task_manage(wait) with explicit include_image=True attaches settlement image on demand
                 wait_img_resp = await rpc(
                     {
                         "jsonrpc": "2.0",
                         "id": 61,
                         "method": "tools/call",
                         "params": {
-                            "name": "task_wait",
+                            "name": "task_manage",
                             "arguments": {
+                                "action": "wait",
                                 "task_id": task_id,
                                 "timeout_seconds": 10,
                                 "capture_screenshot": True,
@@ -224,18 +263,30 @@ runtime:
                 self.assertEqual(len(wait_img_resp["result"]["content"]), 2)
                 self.assertEqual(wait_img_resp["result"]["content"][1]["type"], "image")
 
-                # 7. tools/call system_time_and_schedule
-                time_resp = await rpc(
+                # 7. tools/call emulator_control(status/start/stop) includes system_time & schedule countdown in 1 call
+                emu_resp = await rpc(
                     {
                         "jsonrpc": "2.0",
                         "id": 7,
                         "method": "tools/call",
-                        "params": {"name": "system_time_and_schedule", "arguments": {}},
+                        "params": {"name": "emulator_control", "arguments": {"action": "status"}},
                     }
                 )
-                time_data = json.loads(time_resp["result"]["content"][0]["text"])
-                self.assertIn("local_iso", time_data)
-                self.assertTrue(time_data["scheduled_task"]["exists"])
+                emu_data = json.loads(emu_resp["result"]["content"][0]["text"])
+                self.assertIn("system_time", emu_data)
+                self.assertIn("local_iso", emu_data["system_time"])
+                self.assertTrue(emu_data["system_time"]["scheduled_task"]["exists"])
+
+                emu_stop = await rpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 71,
+                        "method": "tools/call",
+                        "params": {"name": "emulator_control", "arguments": {"action": "stop"}},
+                    }
+                )
+                self.assertFalse(emu_stop["result"]["isError"])
+                self.assertTrue(json.loads(emu_stop["result"]["content"][0]["text"])["stopped"])
             finally:
                 proc.stdin.close()
                 try:
@@ -308,7 +359,7 @@ runtime:
                     )
                     self.assertEqual(r_notif.status_code, 202)
 
-                    # tools/call emulator_status
+                    # tools/call emulator_control(status)
                     r_call = await client.post(
                         f"{base_url}/mcp",
                         headers=headers,
@@ -316,7 +367,7 @@ runtime:
                             "jsonrpc": "2.0",
                             "id": 2,
                             "method": "tools/call",
-                            "params": {"name": "emulator_status", "arguments": {}},
+                            "params": {"name": "emulator_control", "arguments": {"action": "status"}},
                         },
                     )
                     self.assertEqual(r_call.status_code, 200)
@@ -324,6 +375,7 @@ runtime:
                     self.assertFalse(body["result"]["isError"])
                     status_json = json.loads(body["result"]["content"][0]["text"])
                     self.assertTrue(status_json["adb_connected"])
+                    self.assertIn("system_time", status_json)
                     # tools/call screen_capture(send_to_qq=True) forwards clean image to user without LLM image bloat
                     forwarded_user_imgs: list[Any] = []
 

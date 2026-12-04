@@ -180,3 +180,77 @@ class MaaConfigManager:
             "enabled_tasks": [t["task_type"] for t in verified["tasks"] if t["enabled"]],
             "disabled_tasks": [t["task_type"] for t in verified["tasks"] if not t["enabled"]],
         }
+
+    def set_fight_stages(
+        self,
+        stages: list[str],
+        *,
+        fight_index: int | None = None,
+        enable_fight: bool | None = None,
+        profile: str | None = None,
+    ) -> dict[str, Any]:
+        """Atomically update a Fight task's StagePlan in gui.new.json with backup and read-back verification."""
+        if self.guard_maa_gui_process and is_windows_process_running("MAA.exe"):
+            raise RuntimeError("MAA.exe 桌面程序正在运行，修改 gui.new.json 可能被覆盖，请等待其退出后再修改。")
+
+        cleaned_stages = [str(s).strip() for s in (stages or []) if str(s).strip()]
+        if not cleaned_stages:
+            raise ValueError("fight_stages 不能为空，请至少提供一个有效关卡代号（如 1-7、CE-6、DS-8）。")
+
+        data, has_bom = self._read_raw()
+        target_profile = profile or data.get("Current") or "Default"
+        configs = data.get("Configurations") or {}
+        if target_profile not in configs:
+            raise KeyError(f"Profile '{target_profile}' not found.")
+
+        queue = configs[target_profile].get("TaskQueue")
+        if not isinstance(queue, list):
+            raise ValueError(f"Profile '{target_profile}' does not contain a valid TaskQueue list.")
+
+        fight_indices = [idx for idx, item in enumerate(queue) if item.get("TaskType") == "Fight"]
+        if not fight_indices:
+            raise ValueError(f"Profile '{target_profile}' 的 TaskQueue 中未找到 Fight（理智作战）任务。")
+
+        if fight_index is not None:
+            if fight_index not in fight_indices:
+                raise ValueError(f"指定索引 {fight_index} 不是 Fight 任务（可用 Fight 索引：{fight_indices}）。")
+            chosen_idx = fight_index
+        else:
+            # Prefer the first currently enabled Fight slot, else the first Fight slot
+            enabled_fights = [idx for idx in fight_indices if queue[idx].get("IsEnable")]
+            chosen_idx = enabled_fights[0] if enabled_fights else fight_indices[0]
+
+        item = queue[chosen_idx]
+        old_plan = list(item.get("StagePlan") or [])
+        old_enable = bool(item.get("IsEnable", False))
+        item["StagePlan"] = cleaned_stages
+        if enable_fight is not None:
+            item["IsEnable"] = bool(enable_fight)
+
+        ts = time.strftime("%Y%m%d-%H%M%S")
+        backup_path = self.config_path.with_name(f"{self.config_path.name}.mochipaw-{ts}.bak")
+        tmp_path = self.config_path.with_name(f"{self.config_path.name}.{os.getpid()}.{int(time.time() * 1000)}.tmp")
+
+        serialized = json.dumps(data, ensure_ascii=False, indent=2)
+        encoded = serialized.encode("utf-8-sig" if has_bom else "utf-8")
+        json.loads(serialized)
+        backup_path.write_bytes(self.config_path.read_bytes())
+        try:
+            tmp_path.write_bytes(encoded)
+            os.replace(tmp_path, self.config_path)
+        except Exception:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+            raise
+
+        verified = self.get_summary(profile=target_profile)
+        verified_task = verified["tasks"][chosen_idx]
+        return {
+            "profile": target_profile,
+            "backup_path": str(backup_path),
+            "fight_index": chosen_idx,
+            "old_stage_plan": old_plan,
+            "new_stage_plan": verified_task.get("stage_plan", []),
+            "old_enabled": old_enable,
+            "new_enabled": verified_task.get("enabled"),
+        }

@@ -759,6 +759,11 @@ class AgyQQBridgeService:
             logger.info("Task %s was cancelled; skipping reverse-wakeup.", record.task_id)
             return
 
+        # 2b. Silent maintenance tasks (e.g. nightly scheduled depot scan) skip LLM reverse-wakeup
+        if record.metadata.get("skip_reverse_wakeup"):
+            logger.info("Task %s marked skip_reverse_wakeup; skipping reverse-wakeup.", record.task_id)
+            return
+
         # 3. Wait for any in-flight AGY turn on this user to release its lock first, then re-check if task_wait observed it!
         lock = self._lock_for(openid)
         async with lock:

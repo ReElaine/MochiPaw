@@ -166,6 +166,13 @@ def run_check(config: AppConfig) -> int:
     agy_path = resolve_agy_binary(config.agy_bridge.agy_bin)
     agy_found = Path(agy_path).is_file() or (agy_path != config.agy_bridge.agy_bin)
     print(f"AGY CLI      : {agy_path} ({'OK' if agy_found else '未找到，请先安装 agy CLI'})")
+    skland_status = (
+        "已配置 (cred,token)"
+        if config.arknights.skland_cred
+        else ("已配置 (通行证 token)" if config.arknights.skland_hg_token else "未配置（启用干员培养规划时在 config.yaml 或 .env 配置）")
+    )
+    print(f"森空岛凭证   : {skland_status} | 渠道={config.arknights.skland_channel}")
+    print(f"定时仓库盘点 : {'开启' if config.arknights.depot_scan_enabled else '关闭'} ({config.arknights.depot_scan_time})")
     print(f"Mock 模式    : {config.arknights.mock_mode}")
 
     checks = [

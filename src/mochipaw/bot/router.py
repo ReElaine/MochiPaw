@@ -179,7 +179,7 @@ class MessageRouter:
             lines.append("• 运行中任务：空闲")
 
         if self.arknights is not None:
-            res = await self.registry.execute("emulator_status", {}, ctx)
+            res = await self.registry.execute("emulator_control", {"action": "status"}, ctx)
             data: dict[str, Any] = res.output if isinstance(res.output, dict) else {}
             if "error" in data:
                 lines.append(f"• 模拟器检查异常：{data['error']}")
