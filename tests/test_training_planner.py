@@ -310,6 +310,64 @@ class TrainingPlannerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("warning", res_off)
                 self.assertGreater(res_off["summary"]["material_sanity"], 0)
 
+    async def test_penguin_dual_chip_pack_crafting_and_stage_dedup(self) -> None:
+        def _handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/items"):
+                return httpx.Response(200, json=[{"itemId": "30043", "itemType": "MATERIAL"}])
+            if request.url.path.endswith("/stages"):
+                return httpx.Response(
+                    200,
+                    json=[
+                        {"stageId": "main_10-10", "code": "10-11", "apCost": 24, "existence": {"CN": {"exist": True, "openTime": 1}}},
+                        {"stageId": "tough_10-10", "code": "10-11", "apCost": 24, "existence": {"CN": {"exist": True, "openTime": 1}}},
+                    ],
+                )
+            if request.url.path.endswith("/result/matrix"):
+                return httpx.Response(200, json={"matrix": []})
+            if request.url.path.endswith("/plan"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "cost": 120,
+                        "gcost": 0,
+                        "gold": 0,
+                        "exp": 0,
+                        "stages": [
+                            {"stageId": "main_10-10", "count": "4", "items": {"30043": "2"}},
+                            {"stageId": "tough_10-10", "count": "1", "items": {"30043": "0.4"}},
+                        ],
+                        "syntheses": [],
+                    },
+                )
+            return httpx.Response(404)
+
+        with tempfile.TemporaryDirectory() as td:
+            async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as http_client:
+                client = PenguinPlannerClient(
+                    cache_dir=Path(td),
+                    planner_url="https://planner.test/plan",
+                    api_base="https://penguin.test/PenguinStats/api/v2",
+                    http_client=http_client,
+                )
+                res = await client.solve(
+                    required_items={"30043": 3, "3243": 4},  # 4 sniper dual chips
+                    owned_items={"3242": 20, "32001": 1},    # 20 sniper chip packs (>=8), only 1 catalyst
+                    total_exp_required=0,
+                    gamedata=self.gd,
+                )
+                # main_10-10 + tough_10-10 both map to "10-11" and must be deduplicated
+                self.assertEqual(res["suggested_maa_fight_stages"].count("10-11"), 1)
+                # Owned chip packs cover all 4 dual chips -> 0 PR-B-2 sanity, PR-B-2 not suggested
+                self.assertEqual(res["summary"]["chip_sanity"], 0)
+                self.assertNotIn("PR-B-2", res["suggested_maa_fight_stages"])
+                # Workshop synthesis step added for 3243
+                syn_ids = [s["target_id"] for s in res["syntheses"]]
+                self.assertIn("3243", syn_ids)
+                # Catalyst (32001) deficit = 4 - 1 = 3 reported cleanly
+                cat = [c for c in res["resources"]["chips"] if c["id"] == "32001"]
+                self.assertEqual(len(cat), 1)
+                self.assertEqual(cat[0]["deficit"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -53,6 +53,19 @@ def redact_secret(value: str | None) -> str:
     return f"{raw[:2]}***{raw[-2:]}"
 
 
+_INVALID_CRED_SENTINELS = {"null", "undefined", "none", "nil", "nan"}
+
+
+def _validate_cred_part(value: str, label: str) -> str:
+    if not value or value.lower() in _INVALID_CRED_SENTINELS:
+        raise SklandAuthError(
+            f"森空岛凭证缺少有效的 {label}（检测到空值或 '{value or '空'}'）："
+            "请确认已在浏览器登录 https://www.skland.com 后再读取 SK_OAUTH_CRED_KEY 与 SK_TOKEN_CACHE_KEY，"
+            "或改用鹰角通行证 skland_hg_token。"
+        )
+    return value
+
+
 def parse_cred_token(raw_cred: str, sign_token: str = "") -> tuple[str, str]:
     """Parse Skland credentials from either 'cred,token' or separate (cred, sign_token)."""
     cleaned_cred = "".join(str(raw_cred or "").split()).replace('"', "").replace("'", "")
@@ -62,10 +75,10 @@ def parse_cred_token(raw_cred: str, sign_token: str = "") -> tuple[str, str]:
         parts = [p for p in cleaned_cred.split(",") if p]
         if len(parts) < 2:
             raise SklandAuthError("森空岛凭证格式不正确：应为 'cred,token'，或分别配置 skland_cred 与 skland_sign_token。")
-        return parts[0], parts[1]
+        return _validate_cred_part(parts[0], "cred"), _validate_cred_part(parts[1], "sign_token")
 
     if cleaned_cred and cleaned_tok:
-        return cleaned_cred, cleaned_tok
+        return _validate_cred_part(cleaned_cred, "cred"), _validate_cred_part(cleaned_tok, "sign_token")
 
     if cleaned_cred and not cleaned_tok:
         raise SklandAuthError(
@@ -273,7 +286,7 @@ class SklandBoxSnapshot:
             for op in self.operators
         )
         mod_unlocked = sum(len(op.unlocked_modules) for op in self.operators)
-        return {
+        summary: dict[str, Any] = {
             "uid": self.uid,
             "nick_name": self.nick_name,
             "channel_name": self.channel_name,
@@ -281,13 +294,15 @@ class SklandBoxSnapshot:
             "player_level": self.player_level,
             "sanity_current": self.sanity_current,
             "sanity_max": self.sanity_max,
-            "lmd": self.lmd,
             "total_operators": len(self.operators),
             "elite2_count": e2_count,
             "mastery3_skill_count": m3_skills,
             "unlocked_module_count": mod_unlocked,
             "fetched_at": self.fetched_at,
         }
+        if self.lmd is not None:
+            summary["lmd"] = self.lmd
+        return summary
 
 
 @dataclass

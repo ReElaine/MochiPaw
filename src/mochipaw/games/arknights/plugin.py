@@ -1538,13 +1538,17 @@ class ArknightsPlugin(GamePlugin):
         box = await self.skland.fetch_box(operator_meta=self.gamedata.operators, force_refresh=force_box)
         box_dict = {op.char_id: op.to_dict() for op in box.operators}
 
-        require_module = bool(args.get("require_module", True))
         raw_targets = args.get("targets")
         auto_top_n = max(0, min(20, int(args.get("auto_top_n", 0))))
+        has_explicit_targets = isinstance(raw_targets, list) and bool(raw_targets)
+        # Keep auto_top_n consistent with arknights_training_recommend's default (False) unless caller overrides it;
+        # explicit targets and saved_plan default to True so requested module levels are included in cost.
+        default_require_module = False if (not has_explicit_targets and auto_top_n > 0) else True
+        require_module = bool(args.get("require_module", default_require_module))
         target_source = "explicit"
         plan_entries: list[dict[str, Any]] = []
 
-        if isinstance(raw_targets, list) and raw_targets:
+        if has_explicit_targets:
             plan_entries = [t for t in raw_targets if isinstance(t, dict)]
             target_source = "explicit"
         elif auto_top_n > 0:

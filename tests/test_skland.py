@@ -36,6 +36,18 @@ class SklandClientTests(unittest.IsolatedAsyncioTestCase):
             parse_cred_token("secret_value_without_comma")
         # Must never leak the raw secret in error messages
         self.assertNotIn("secret_value_without_comma", str(ctx.exception))
+
+        # Literal browser null/undefined values must be rejected clearly without leaking the valid half
+        with self.assertRaises(SklandAuthError) as ctx_null:
+            parse_cred_token("null,secret_sign_token_abc123")
+        self.assertNotIn("secret_sign_token_abc123", str(ctx_null.exception))
+        self.assertIn("cred", str(ctx_null.exception))
+
+        with self.assertRaises(SklandAuthError) as ctx_undef:
+            parse_cred_token("valid_cred_xyz987,undefined")
+        self.assertNotIn("valid_cred_xyz987", str(ctx_undef.exception))
+        self.assertIn("sign_token", str(ctx_undef.exception))
+
         self.assertEqual(redact_secret("abcdefghij"), "ab***ij")
 
     def test_compute_skland_sign_matches_official_formula(self) -> None:

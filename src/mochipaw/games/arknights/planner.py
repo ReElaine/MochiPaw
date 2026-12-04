@@ -1503,9 +1503,9 @@ class PenguinPlannerClient:
             if code not in suggested_maa_stages:
                 suggested_maa_stages.append(code)
 
-        # Prioritize active event stages first for MAA Fight suggestions
+        # Prioritize active event stages first for MAA Fight suggestions (deduplicated, preserving order)
         formatted_stages.sort(key=lambda s: (0 if s["is_event_stage"] else 1, -s["runs"]))
-        suggested_maa_stages = [s["code"] for s in formatted_stages]
+        suggested_maa_stages = list(dict.fromkeys(s["code"] for s in formatted_stages if s["code"]))
 
         # Format workshop syntheses
         formatted_syntheses: list[dict[str, Any]] = []
@@ -1550,32 +1550,100 @@ class PenguinPlannerClient:
         module_token_deficits: list[dict[str, Any]] = []
         other_deficits: list[dict[str, Any]] = []
         chip_sanity = 0
+        catalyst_required_total = int(non_lp_required.get("32001") or 0)
 
         for iid, req_cnt in sorted(non_lp_required.items()):
-            if iid in ("4001", "2001", "2002", "2003", "2004"):
+            if iid in ("4001", "2001", "2002", "2003", "2004", "32001"):
                 continue
             own_cnt = int((owned_items or {}).get(iid) or 0)
             deficit = max(0, req_cnt - own_cnt)
             if deficit <= 0:
                 continue
-            entry = {
-                "id": iid,
-                "name": item_names.get(iid, iid),
-                "required": req_cnt,
-                "owned": own_cnt,
-                "deficit": deficit,
-            }
-            if iid in CHIP_STAGE_MAP or iid == "32001":
-                if iid in CHIP_STAGE_MAP:
-                    entry["stage"] = CHIP_STAGE_MAP[iid]
-                    # Dual chip (32x3) requires 2 chip packs -> ~36 sanity each; single chip ~18 sanity
-                    unit_ap = 36 if iid.endswith("3") else 18
-                    chip_sanity += deficit * unit_ap
-                chip_deficits.append(entry)
+
+            if iid in CHIP_STAGE_MAP:
+                # Dual chips (32x3) can be crafted in the Workshop from 2x chip packs (32x2) + 1x chip catalyst (32001).
+                if len(iid) == 4 and iid.startswith("32") and iid.endswith("3"):
+                    catalyst_required_total += deficit
+                    pack_id = f"{iid[:-1]}2"
+                    pack_owned = int((owned_items or {}).get(pack_id) or 0)
+                    pack_direct_req = int(non_lp_required.get(pack_id) or 0)
+                    pack_free = max(0, pack_owned - pack_direct_req)
+                    craftable_from_packs = min(deficit, pack_free // 2)
+                    farm_deficit = deficit - craftable_from_packs
+
+                    if craftable_from_packs > 0:
+                        formatted_syntheses.append(
+                            {
+                                "target_id": iid,
+                                "target_name": item_names.get(iid, iid),
+                                "count": craftable_from_packs,
+                                "materials": [
+                                    {"id": pack_id, "name": item_names.get(pack_id, pack_id), "count": craftable_from_packs * 2},
+                                    {"id": "32001", "name": item_names.get("32001", "芯片助剂"), "count": craftable_from_packs},
+                                ],
+                            }
+                        )
+                    if farm_deficit <= 0:
+                        continue
+
+                    entry: dict[str, Any] = {
+                        "id": iid,
+                        "name": item_names.get(iid, iid),
+                        "required": req_cnt,
+                        "owned": own_cnt,
+                        "deficit": farm_deficit,
+                        "stage": CHIP_STAGE_MAP[iid],
+                    }
+                    if craftable_from_packs > 0:
+                        entry["craftable_from_owned_packs"] = craftable_from_packs
+                    chip_sanity += farm_deficit * 36
+                    chip_deficits.append(entry)
+                else:
+                    entry = {
+                        "id": iid,
+                        "name": item_names.get(iid, iid),
+                        "required": req_cnt,
+                        "owned": own_cnt,
+                        "deficit": deficit,
+                        "stage": CHIP_STAGE_MAP[iid],
+                    }
+                    chip_sanity += deficit * 18
+                    chip_deficits.append(entry)
             elif iid.startswith("mod_"):
-                module_token_deficits.append(entry)
+                module_token_deficits.append(
+                    {
+                        "id": iid,
+                        "name": item_names.get(iid, iid),
+                        "required": req_cnt,
+                        "owned": own_cnt,
+                        "deficit": deficit,
+                    }
+                )
             else:
-                other_deficits.append(entry)
+                other_deficits.append(
+                    {
+                        "id": iid,
+                        "name": item_names.get(iid, iid),
+                        "required": req_cnt,
+                        "owned": own_cnt,
+                        "deficit": deficit,
+                    }
+                )
+
+        if catalyst_required_total > 0:
+            catalyst_owned = int((owned_items or {}).get("32001") or 0)
+            catalyst_deficit = max(0, catalyst_required_total - catalyst_owned)
+            if catalyst_deficit > 0:
+                chip_deficits.append(
+                    {
+                        "id": "32001",
+                        "name": item_names.get("32001", "芯片助剂"),
+                        "required": catalyst_required_total,
+                        "owned": catalyst_owned,
+                        "deficit": catalyst_deficit,
+                        "source_hint": "采购凭证商店兑换（90红票/个，无需刷芯片本）",
+                    }
+                )
 
         total_sanity = lp_sanity + lmd_sanity + exp_sanity + chip_sanity
         estimated_days = round(total_sanity / SANITY_PER_DAY, 1) if total_sanity > 0 else 0.0
