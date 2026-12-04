@@ -92,10 +92,10 @@ runtime:
                 ping_resp = await rpc({"jsonrpc": "2.0", "id": 2, "method": "ping"})
                 self.assertEqual(ping_resp["result"], {})
 
-                # 4. tools/list (consolidated 15 core MCP tools)
+                # 4. tools/list (consolidated 14 core MCP tools)
                 list_resp = await rpc({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
                 tool_names = {t["name"] for t in list_resp["result"]["tools"]}
-                self.assertEqual(len(tool_names), 15)
+                self.assertEqual(len(tool_names), 14)
                 expected_tools = {
                     "emulator_control",
                     "screen_capture",
@@ -110,7 +110,6 @@ runtime:
                     "arknights_farming_plan",
                     "arknights_get_operator_status",
                     "arknights_plan_manage",
-                    "arknights_scan_depot",
                     "arknights_update_gamedata",
                 }
                 self.assertEqual(tool_names, expected_tools)

@@ -3,96 +3,26 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
-from datetime import datetime
 from pathlib import Path
-from typing import Any
 
 from mochipaw.config import AppConfig
 from mochipaw.core.registry import ToolRegistry
-from mochipaw.core.task_manager import TaskManager, TaskStatus
+from mochipaw.core.task_manager import TaskManager
 from mochipaw.core.types import SessionContext
-from mochipaw.games.arknights.depot import (
-    DepotManager,
-    NightlyDepotScheduler,
-    detect_depot_anomalies,
-    infer_maa_client_type,
-    parse_depot_info_event,
-    parse_external_depot_payload,
-)
+from mochipaw.games.arknights.depot import DepotCacheStore, parse_external_depot_payload
 from mochipaw.games.arknights.gamedata import ArknightsGameData, _build_builtin_mock_gamedata
-from mochipaw.games.arknights.maa_config import MaaConfigManager
-from mochipaw.games.arknights.maacore import MaaCoreEngine, MaaEvent, MaaRunSummary
 from mochipaw.games.arknights.plugin import ArknightsPlugin
-from mochipaw.games.emulator.adb import ADBController
-from mochipaw.games.emulator.mumu import MuMuController
 from tests.test_maa_config_logs import SAMPLE_GUI_NEW_JSON
 
 
-class _FakeDepotMaaCore(MaaCoreEngine):
-    """Fake MaaCore engine that emits authentic SubTaskExtraInfo (20003) DepotInfo callbacks."""
-
-    def __init__(self, depot_items: dict[str, int]) -> None:
-        super().__init__(maa_dir=".", adb_path="adb", adb_address="127.0.0.1:16384", mock_mode=True)
-        self.depot_items = depot_items
-        self.recorded_tasks: list[tuple[str, dict[str, Any]]] = []
-
-    async def run_tasks(self, tasks, on_event=None, cancel_event=None, timeout_seconds=1800.0) -> MaaRunSummary:
-        self.recorded_tasks = list(tasks)
-        evt_partial = MaaEvent(
-            msg_id=20003,
-            name="SubTaskExtraInfo",
-            details={
-                "task": "DepotRecognitionTask",
-                "what": "DepotInfo",
-                "details": {"done": False, "data": json.dumps({"30012": 10})},
-            },
-            raw="",
-        )
-        evt_done = MaaEvent(
-            msg_id=20003,
-            name="SubTaskExtraInfo",
-            details={
-                "task": "DepotRecognitionTask",
-                "what": "DepotInfo",
-                "details": {"done": True, "data": json.dumps(self.depot_items)},
-            },
-            raw="",
-        )
-        if on_event is not None:
-            await on_event(evt_partial)
-            await on_event(evt_done)
-        return MaaRunSummary(ok=True, stopped=False, task_types=[t[0] for t in tasks], completed_chains=["StartUp", "Depot"])
-
-
 class DepotAndTrainingToolsTests(unittest.IsolatedAsyncioTestCase):
-    def test_parse_depot_info_event_and_lmd_anomaly_detection(self) -> None:
-        evt = MaaEvent(
-            msg_id=20003,
-            name="SubTaskExtraInfo",
-            details={
-                "task": "DepotRecognitionTask",
-                "what": "DepotInfo",
-                "details": {"done": True, "data": '{"4001": 120, "30012": 99}'},
-            },
-            raw="",
-        )
-        items, done = parse_depot_info_event(evt)
-        self.assertTrue(done)
-        self.assertEqual(items, {"4001": 120, "30012": 99})
-
-        # Sudden >80% LMD drop triggers OCR truncation warning
-        warnings = detect_depot_anomalies({"4001": 1200, "30012": 99}, previous_items={"4001": 1200000})
-        self.assertTrue(any("龙门币" in w for w in warnings))
-        self.assertEqual(infer_maa_client_type("com.hypergryph.arknights.bilibili"), "Bilibili")
-        self.assertEqual(infer_maa_client_type("com.hypergryph.arknights"), "Official")
-
     def test_external_depot_json_import_formats(self) -> None:
         gd = ArknightsGameData()
         gd.load_trimmed_data(_build_builtin_mock_gamedata())
 
-        # Format 1: Penguin / ArkPlanner export
+        # Format 1: Penguin / ArkPlanner / Skland list export
         p1 = parse_external_depot_payload(
-            {"@type": "@penguin-statistics/planner/config", "items": [{"id": "30012", "have": 42}, {"id": "4001", "have": 500000}]},
+            {"@type": "@penguin-statistics/planner/config", "items": [{"id": "30012", "have": 42}, {"id": "4001", "count": 500000}]},
             gamedata=gd,
         )
         self.assertEqual(p1, {"30012": 42, "4001": 500000})
@@ -101,65 +31,32 @@ class DepotAndTrainingToolsTests(unittest.IsolatedAsyncioTestCase):
         p2 = parse_external_depot_payload({"龙门币": 1800000, "固源岩": 88}, gamedata=gd)
         self.assertEqual(p2, {"4001": 1800000, "30012": 88})
 
-        # Format 3: MAA nested JSON-string data
+        # Format 3: Nested JSON-string data
         p3 = parse_external_depot_payload({"data": '{"30013": 15, "4001": 900000}'}, gamedata=gd)
         self.assertEqual(p3, {"30013": 15, "4001": 900000})
 
-    async def test_full_auto_depot_scan_emulator_lifecycle_and_scheduler(self) -> None:
+    def test_depot_cache_store_save_import_and_overrides(self) -> None:
+        gd = ArknightsGameData()
+        gd.load_trimmed_data(_build_builtin_mock_gamedata())
+
         with tempfile.TemporaryDirectory() as td:
-            cache_file = Path(td) / "depot_cache.json"
-            mumu = MuMuController("mumu", "mumu_main", index=0, mock_mode=True)
-            adb = ADBController("adb", "127.0.0.1:16384", Path(td) / "shots", mock_mode=True)
-            fake_maa = _FakeDepotMaaCore({"4001": 850000, "30012": 75, "30014": 6})
+            root = Path(td)
+            store = DepotCacheStore(cache_file=root / "depot_cache.json")
+            store.save_cache(items={"30012": 100, "4001": 500000}, source="skland_cultivate")
 
-            depot = DepotManager(
-                cache_file=cache_file,
-                mumu=mumu,
-                adb=adb,
-                maacore=fake_maa,
-                arknights_package="com.hypergryph.arknights.bilibili",
-                close_emulator_if_launched=True,
-                mock_mode=True,
-            )
+            inv, meta = store.get_cached_inventory(temp_overrides={"龙门币": 1200000}, gamedata=gd)
+            self.assertTrue(meta["has_cache"])
+            self.assertEqual(meta["source"], "skland_cultivate")
+            self.assertEqual(inv["30012"], 100)
+            self.assertEqual(inv["4001"], 1200000)
 
-            # Emulator initially OFF -> scan starts MuMu, runs StartUp(Bilibili)+Depot, saves cache, closes MuMu!
-            self.assertFalse(mumu._mock_started)
-            res = await depot.run_full_auto_scan()
-            self.assertTrue(res["ok"])
-            self.assertTrue(res["launched_emulator"])
-            self.assertFalse(mumu._mock_started)  # Automatically restored closed!
-            self.assertEqual([t[0] for t in fake_maa.recorded_tasks], ["StartUp", "Depot"])
-            self.assertEqual(fake_maa.recorded_tasks[0][1]["client_type"], "Bilibili")
-            self.assertEqual(res["lmd"], 850000)
+            ext_file = root / "qq_depot.json"
+            ext_file.write_text(json.dumps({"固源岩": 250, "龙门币": 900000}, ensure_ascii=False), encoding="utf-8")
+            imp = store.import_external_json(ext_file, gamedata=gd)
+            self.assertTrue(imp["imported"])
+            self.assertEqual(imp["lmd"], 900000)
 
-            # Emulator initially ON -> scan keeps MuMu open after finishing!
-            await mumu.start()
-            res2 = await depot.run_full_auto_scan()
-            self.assertFalse(res2["launched_emulator"])
-            self.assertTrue(mumu._mock_started)
-
-            # Nightly scheduler: fires once within 18:30 window, skips reverse-wakeup, does NOT repeat same day
-            mgr = TaskManager()
-            sched = NightlyDepotScheduler(
-                depot=depot,
-                task_manager=mgr,
-                scan_time="18:30",
-                now_provider=lambda: datetime(2026, 12, 4, 18, 35, 0),
-            )
-            self.assertTrue(sched.is_due(datetime(2026, 12, 4, 18, 35, 0)))
-            self.assertFalse(sched.is_due(datetime(2026, 12, 4, 18, 20, 0)))
-
-            rec = await sched.trigger_once_if_ready()
-            assert rec is not None
-            rec_done, ok = await mgr.wait_for_task(rec.task_id, timeout_seconds=10.0)
-            self.assertTrue(ok)
-            assert rec_done is not None
-            self.assertEqual(rec_done.status, TaskStatus.SUCCEEDED)
-            self.assertTrue(rec_done.metadata.get("skip_reverse_wakeup"))
-            # Already ran on 2026-12-04 -> no longer due today
-            self.assertFalse(sched.is_due(datetime(2026, 12, 4, 18, 40, 0)))
-
-    async def test_maa_fight_stages_update_and_end_to_end_mcp_planner_tools(self) -> None:
+    async def test_skland_live_depot_farming_plan_and_maa_fight_linkage(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             maa_dir = root / "maa"
@@ -204,30 +101,25 @@ class DepotAndTrainingToolsTests(unittest.IsolatedAsyncioTestCase):
             r_pl = await reg.execute("arknights_plan_manage", {"action": "list"}, ctx)
             self.assertEqual(r_pl.output["count"], 2)
 
-            # 5. Depot scan (sync in test) + oral LMD override
-            r_scan = await reg.execute("arknights_scan_depot", {"mode": "scan", "background": False}, ctx)
-            self.assertFalse(r_scan.is_error)
-            self.assertTrue(r_scan.output["ok"])
-
-            r_ov = await reg.execute("arknights_scan_depot", {"mode": "override", "overrides": {"龙门币": 1200000}}, ctx)
-            self.assertFalse(r_ov.is_error)
-            self.assertEqual(r_ov.output["applied_overrides"]["4001"], 1200000)
-
-            # 6. Farming plan using saved queue + depot cache
-            r_farm = await reg.execute("arknights_farming_plan", {}, ctx)
+            # 5. Farming plan pulls live Skland depot directly (zero emulator scan!) + applies one-off override
+            r_farm = await reg.execute("arknights_farming_plan", {"depot_overrides": {"龙门币": 1200000}}, ctx)
             self.assertFalse(r_farm.is_error)
             self.assertEqual(r_farm.output["target_source"], "saved_plan")
+            self.assertTrue(r_farm.output["depot"]["live_skland"])
+            self.assertEqual(r_farm.output["depot"]["lmd"], 1200000)
             self.assertGreater(len(r_farm.output["operators_cost"]), 0)
             self.assertIn("suggested_maa_fight_stages", r_farm.output["plan"])
+            # Live Skland depot snapshot also persisted to depot_cache.json
+            self.assertTrue((root / "depot_cache.json").is_file())
 
-            # 7. Write recommended stages into MAA Fight StagePlan via arknights_maa_config
+            # 6. Write recommended stages into MAA Fight StagePlan via arknights_maa_config
             stages_to_apply = r_farm.output["plan"]["suggested_maa_fight_stages"][:3] or ["DS-8", "1-7"]
             r_upd = await reg.execute("arknights_maa_config", {"action": "update", "fight_stages": stages_to_apply}, ctx)
             self.assertFalse(r_upd.is_error)
             self.assertEqual(r_upd.output["new_stage_plan"], stages_to_apply)
             self.assertTrue(cfg_path.read_bytes().startswith(b"\xef\xbb\xbf"))
 
-            # Also verify read-only arknights_maa_config(action="get")
+            # Verify read-only arknights_maa_config(action="get")
             r_get = await reg.execute("arknights_maa_config", {"action": "get"}, ctx)
             self.assertFalse(r_get.is_error)
             fight_slot = r_get.output["tasks"][r_upd.output["fight_index"]]

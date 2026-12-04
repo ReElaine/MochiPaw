@@ -13,7 +13,7 @@ from mochipaw.config import AppConfig
 from mochipaw.core.registry import ToolRegistry, ToolSpec
 from mochipaw.core.task_manager import TaskManager, TaskRecord
 from mochipaw.core.types import ImageAttachment, SessionContext, ToolResult
-from mochipaw.games.arknights.depot import DepotManager, NightlyDepotScheduler
+from mochipaw.games.arknights.depot import DepotCacheStore
 from mochipaw.games.arknights.gamedata import ArknightsGameData
 from mochipaw.games.arknights.maa_config import MaaConfigManager
 from mochipaw.games.arknights.maa_logs import MaaLogReader
@@ -52,8 +52,7 @@ ARKNIGHTS_SYSTEM_PROMPT = """【明日方舟（MAA + ADB + PRTS + 干员培养�
 5. 发图给用户：工具返回 JSON 中的 `saved_path` / `screenshot_path` 为干净无网格原图路径，可用 `qq_send_image` 或 `screen_capture(send_to_qq=True)` 直接发给 QQ 用户（`send_to_qq=True` 默认不会把图塞进 AI 上下文）。
 6. 干员培养规划闭环（纯确定性计算，零幻觉）：
    - 第一段拍板：`arknights_training_recommend`（拉森空岛实时 Box × PRTS 作业站默认萨拉托加 `7661` 边际收益分析），返回优先练谁与未拥有高频干员；支持用 `arknights_plan_manage` 维护长期培养清单、用 `arknights_get_operator_status` 单查练度。
-   - 第二段算料刷图：`arknights_farming_plan`（国服解包表 5 段增量材料 + 仓库盘点缓存直喂企鹅物流全局求解），输出加工站合成清单、刷图关卡与预计自然回体天数；用户确认后可用 `arknights_maa_config(action="update", fight_stages=[...])` 将优先关卡写入 MAA `Fight` 作战计划。
-   - 仓库库存：每晚按配置定时全自动 `MaaCore StartUp+Depot` 盘点，也可随时用 `arknights_scan_depot` 即时盘点、口头覆盖龙门币（`mode="override"`）或导入用户 QQ 发来的仓库 JSON 文件（`mode="import"`）；若新干员未收录，调 `arknights_update_gamedata` 刷新国服解包缓存。"""
+   - 第二段算料刷图：`arknights_farming_plan`（森空岛实时 Box 与 `/api/v1/game/cultivate/player` 实时仓库物资 + 国服解包表 5 段增量算料，原始库存与需求直喂企鹅物流全局求解），输出加工站合成清单、刷图关卡与预计自然回体天数；也支持 `depot_overrides` 口头微调或 `import_depot_json_path` 导入外部仓库 JSON；用户确认后可用 `arknights_maa_config(action="update", fight_stages=[...])` 将优先关卡写入 MAA `Fight` 作战计划；若新干员未收录，调 `arknights_update_gamedata` 刷新国服解包缓存。"""
 
 
 class ArknightsPlugin(GamePlugin):
@@ -74,7 +73,7 @@ class ArknightsPlugin(GamePlugin):
         gamedata: ArknightsGameData | None = None,
         assignments: PRTSAssignmentRepository | None = None,
         plan_store: TrainingPlanStore | None = None,
-        depot: DepotManager | None = None,
+        depot: DepotCacheStore | None = None,
         penguin: PenguinPlannerClient | None = None,
         maa_exe_command_override: list[str] | None = None,
     ) -> None:
@@ -142,22 +141,13 @@ class ArknightsPlugin(GamePlugin):
             plans_file=config.arknights.plans_file,
             gamedata=self.gamedata,
         )
-        self.depot = depot or DepotManager(
-            cache_file=config.arknights.depot_cache_file,
-            mumu=self.mumu,
-            adb=self.adb,
-            maacore=self.maacore,
-            arknights_package=config.emulator.arknights_package,
-            close_emulator_if_launched=config.arknights.depot_scan_close_emulator_if_launched,
-            mock_mode=mock,
-        )
+        self.depot = depot or DepotCacheStore(cache_file=config.arknights.depot_cache_file)
         self.penguin = penguin or PenguinPlannerClient(
             cache_dir=config.arknights.gamedata_dir,
             planner_url=config.arknights.penguin_planner_url,
             api_base=config.arknights.penguin_api_base,
             mock_mode=mock,
         )
-        self.depot_scheduler: NightlyDepotScheduler | None = None
 
     @property
     def name(self) -> str:
@@ -165,7 +155,7 @@ class ArknightsPlugin(GamePlugin):
 
     @property
     def description(self) -> str:
-        return "明日方舟全自动操控与干员培养规划（MuMu 12 / ADB 视觉点击 / MaaCore.dll 日常·抄作业·仓库盘点 / 森空岛练度 / PRTS 边际收益 / 企鹅物流刷图规划）"
+        return "明日方舟全自动操控与干员培养规划（MuMu 12 / ADB 视觉点击 / MaaCore.dll 抄作业 / 原生 MAA 日常 / 森空岛实时练度与仓库 / PRTS 边际收益 / 企鹅物流刷图规划）"
 
     @property
     def system_prompt_addon(self) -> str:
@@ -189,21 +179,7 @@ class ArknightsPlugin(GamePlugin):
             except Exception as exc:
                 logger.warning("Startup MAA resource auto-update failed: %s", exc)
 
-        if self.config.arknights.depot_scan_enabled and not self.config.arknights.mock_mode:
-            try:
-                self.depot_scheduler = NightlyDepotScheduler(
-                    depot=self.depot,
-                    task_manager=self.tasks,
-                    scan_time=self.config.arknights.depot_scan_time,
-                )
-                self.depot_scheduler.start()
-            except Exception as exc:
-                logger.warning("Failed to start nightly Depot scheduler: %s", exc)
-
     async def shutdown(self) -> None:
-        if self.depot_scheduler is not None:
-            await self.depot_scheduler.stop()
-            self.depot_scheduler = None
         self.maacore.destroy()
 
     def register_tools(self, registry: ToolRegistry) -> None:
@@ -443,7 +419,7 @@ class ArknightsPlugin(GamePlugin):
             # --- Background Task Management (1 consolidated tool) ---
             ToolSpec(
                 name="task_manage",
-                description="管理后台游戏任务（抄作业 / MAA.exe 日常 / 仓库盘点）：action='status'（默认）查当前与近期任务；action='stop' 立即中止运行中任务；action='wait' 同步等待任务完成并返回最新画面 OCR（QQ 模式下一般依赖反向回调，无需 wait）。",
+                description="管理后台游戏任务（抄作业 / MAA.exe 日常）：action='status'（默认）查当前与近期任务；action='stop' 立即中止运行中任务；action='wait' 同步等待任务完成并返回最新画面 OCR（QQ 模式下一般依赖反向回调，无需 wait）。",
                 parameters={
                     "type": "object",
                     "properties": {
@@ -516,7 +492,7 @@ class ArknightsPlugin(GamePlugin):
             ),
             ToolSpec(
                 name="arknights_farming_plan",
-                description="【干员培养规划·第二段】基于森空岛实时练度 + 国服解包表 5 段增量算料 + 本地仓库盘点缓存，将原始库存与总需求直接提交企鹅物流全局求解最优加工站合成清单、刷图关卡与次数、预计总理智与自然回体天数，并给出可直接写入 MAA Fight 的关卡建议。",
+                description="【干员培养规划·第二段】直连森空岛实时拉取干员练度与官方仓库物资（/api/v1/game/cultivate/player）+ 国服解包表 5 段增量算料，将原始库存与总需求直接提交企鹅物流全局求解最优加工站合成清单、刷图关卡与次数、预计总理智与自然回体天数，并给出可直接写入 MAA Fight 的关卡建议。",
                 parameters={
                     "type": "object",
                     "properties": {
@@ -616,39 +592,6 @@ class ArknightsPlugin(GamePlugin):
                     "required": ["action"],
                 },
                 handler=self._tool_plan_manage,
-            ),
-            ToolSpec(
-                name="arknights_scan_depot",
-                description="仓库盘点与库存缓存管理：mode='scan' 触发 MaaCore 全自动 StartUp+Depot 盘点（模拟器关闭时自动拉起、扫完自动恢复关闭）；mode='status' 查看最新盘点缓存与告警；mode='override' 持久化覆盖部分库存（如修正 OCR 龙门币）；mode='import' 导入外部或 QQ 发来的仓库 JSON 文件。",
-                parameters={
-                    "type": "object",
-                    "properties": {
-                        "mode": {
-                            "type": "string",
-                            "enum": ["scan", "status", "override", "import"],
-                            "description": "操作模式（默认 scan）。",
-                        },
-                        "background": {
-                            "type": "boolean",
-                            "description": "mode='scan' 时是否在后台异步运行并在完成后回调汇报（默认 true，QQ 下强烈建议保持 true 不阻塞）。",
-                        },
-                        "close_emulator_if_launched": {
-                            "type": "boolean",
-                            "description": "若本次盘点自动拉起了模拟器，结束后是否自动关闭恢复（默认读取配置 true）。",
-                        },
-                        "overrides": {
-                            "type": "object",
-                            "description": "mode='override' 时要覆盖的材料数量字典（如 {\"龙门币\": 1800000}）。",
-                            "additionalProperties": {"type": "integer"},
-                        },
-                        "import_json_path": {
-                            "type": "string",
-                            "description": "mode='import' 时的本地仓库 JSON 文件路径。",
-                        },
-                    },
-                    "required": [],
-                },
-                handler=self._tool_scan_depot,
             ),
             ToolSpec(
                 name="arknights_update_gamedata",
@@ -1646,10 +1589,45 @@ class ArknightsPlugin(GamePlugin):
         )
 
         temp_overrides = args.get("depot_overrides") if isinstance(args.get("depot_overrides"), dict) else None
-        owned_items, depot_meta = self.depot.get_effective_inventory(
-            temp_overrides=temp_overrides,
-            gamedata=self.gamedata,
-        )
+        depot_meta: dict[str, Any]
+        if imported_info is not None:
+            owned_items, depot_meta = self.depot.get_cached_inventory(
+                temp_overrides=temp_overrides,
+                gamedata=self.gamedata,
+            )
+        else:
+            try:
+                depot_snap = await self.skland.fetch_depot(
+                    uid=box.uid,
+                    fallback_lmd=box.lmd,
+                    force_refresh=force_box,
+                )
+                saved_depot = self.depot.save_cache(
+                    items=depot_snap.items,
+                    source=depot_snap.source,
+                    preserve_overrides=False,
+                )
+                owned_items = self.depot.merge_overrides(
+                    depot_snap.items,
+                    temp_overrides=temp_overrides,
+                    gamedata=self.gamedata,
+                )
+                depot_meta = {
+                    "has_cache": True,
+                    "source": depot_snap.source,
+                    "updated_at": saved_depot["updated_at"],
+                    "item_count": len(owned_items),
+                    "lmd": owned_items.get("4001"),
+                    "live_skland": True,
+                }
+            except Exception as exc:
+                logger.warning("Skland live depot fetch failed (%s); falling back to local depot cache.", exc)
+                owned_items, depot_meta = self.depot.get_cached_inventory(
+                    temp_overrides=temp_overrides,
+                    gamedata=self.gamedata,
+                )
+                depot_meta["live_skland"] = False
+                depot_meta["skland_depot_warning"] = f"森空岛实时仓库拉取失败，已回退本地缓存（{exc}）。"
 
         exclude_stages = [str(s) for s in (args.get("exclude_stages") or []) if str(s).strip()] or None
         plan_solution = await self.penguin.solve(
@@ -1687,11 +1665,6 @@ class ArknightsPlugin(GamePlugin):
         }
         if imported_info is not None:
             out["depot_imported"] = imported_info
-        if not depot_meta["has_cache"] and not temp_overrides:
-            out["depot_hint"] = (
-                "尚未发现本地仓库盘点缓存，本次按零库存估算。可先调用 arknights_scan_depot 触发全自动仓库盘点，"
-                "或让用户发送仓库 JSON 文件并用 import_depot_json_path 导入。"
-            )
         return ToolResult(output=out)
 
     async def _tool_get_operator_status(self, args: dict[str, Any], _ctx: SessionContext) -> ToolResult:
@@ -1771,99 +1744,6 @@ class ArknightsPlugin(GamePlugin):
         if action == "clear":
             return ToolResult(output=self.plan_store.clear())
         return ToolResult(output={"error": f"不支持的 action: {action}"}, is_error=True)
-
-    async def _tool_scan_depot(self, args: dict[str, Any], ctx: SessionContext) -> ToolResult:
-        mode = str(args.get("mode") or "scan").strip().lower()
-
-        if mode == "status":
-            inv, meta = self.depot.get_effective_inventory()
-            return ToolResult(
-                output={
-                    **meta,
-                    "lmd": inv.get("4001"),
-                    "nightly_schedule": {
-                        "enabled": self.config.arknights.depot_scan_enabled,
-                        "time": self.config.arknights.depot_scan_time,
-                    },
-                }
-            )
-
-        if mode == "override":
-            await self.gamedata.ensure_loaded()
-            overrides = args.get("overrides")
-            if not isinstance(overrides, dict) or not overrides:
-                return ToolResult(output={"error": "mode='override' 必须提供非空 overrides 字典。"}, is_error=True)
-            res = self.depot.set_overrides(overrides, gamedata=self.gamedata)
-            return ToolResult(output=res)
-
-        if mode == "import":
-            await self.gamedata.ensure_loaded()
-            path = str(args.get("import_json_path") or "").strip()
-            if not path:
-                return ToolResult(output={"error": "mode='import' 必须提供 import_json_path 文件路径。"}, is_error=True)
-            res = self.depot.import_external_json(path, gamedata=self.gamedata)
-            return ToolResult(output=res)
-
-        if mode != "scan":
-            return ToolResult(output={"error": f"不支持的 mode: {mode}"}, is_error=True)
-
-        conflict = self.maacore.check_gui_conflict()
-        if conflict:
-            return ToolResult(output={"error": conflict}, is_error=True)
-        active = self.tasks.active_task()
-        if active is not None:
-            return ToolResult(
-                output={"error": f"当前已有运行中的后台任务 [{active.task_id}] {active.name}，请等待结束或先停止后再盘点仓库。"},
-                is_error=True,
-            )
-
-        close_emu = args.get("close_emulator_if_launched")
-        close_flag = bool(close_emu) if close_emu is not None else None
-        background = bool(args.get("background", True))
-
-        if not background:
-            res = await self.depot.run_full_auto_scan(close_emulator_if_launched=close_flag)
-            return ToolResult(output=res)
-
-        async def _runner(record: TaskRecord, cancel_event: asyncio.Event) -> str:
-            res = await self.depot.run_full_auto_scan(
-                record=record,
-                cancel_event=cancel_event,
-                close_emulator_if_launched=close_flag,
-            )
-            record.metadata["maa_ok"] = bool(res.get("ok"))
-            record.metadata["depot_item_count"] = res.get("item_count", 0)
-            record.metadata["depot_lmd"] = res.get("lmd")
-            if res.get("warnings"):
-                record.metadata["depot_warnings"] = list(res["warnings"])
-
-            if res.get("stopped"):
-                msg = f"⏹️ 仓库盘点任务 [{record.task_id}] 已中止（耗时 {res.get('duration_seconds', 0):.1f}s）。"
-            else:
-                lmd_str = f"{res['lmd']:,}" if isinstance(res.get("lmd"), int) else "未识别"
-                msg = (
-                    f"✅ 仓库盘点任务 [{record.task_id}] 完成（耗时 {res.get('duration_seconds', 0):.1f}s）："
-                    f"共识别 {res.get('item_count', 0)} 种物品，龙门币 {lmd_str}。"
-                )
-                if res.get("warnings"):
-                    msg += "\n⚠️ 注意：" + "；".join(res["warnings"])
-            await ctx.notify(msg, images=[])
-            return msg
-
-        rec = self.tasks.start_background_task(
-            name="明日方舟仓库盘点 (MaaCore Depot)",
-            runner=_runner,
-            ctx=ctx,
-            exclusive=True,
-            on_cancel_hook=self.maacore.stop_now,
-        )
-        return ToolResult(
-            output={
-                "started": True,
-                "task_id": rec.task_id,
-                "note": "已在后台启动 MaaCore 全自动 StartUp+Depot 仓库盘点（若模拟器未开会自动拉起并在结束后关闭），完成后将自动写入缓存并回调汇报。",
-            }
-        )
 
     async def _tool_update_gamedata(self, args: dict[str, Any], _ctx: SessionContext) -> ToolResult:
         meta = await self.gamedata.refresh()

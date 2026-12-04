@@ -71,7 +71,7 @@ arknights:
   # 启动 MCP Server 时是否静默自动热更新 MAA 游戏资源（默认 false，可按需通过 arknights_update_maa 工具触发）
   auto_update_resource_on_startup: false
 
-  # --- 干员培养规划闭环（森空岛 / 国服解包 / 定时仓库盘点 / 企鹅物流） ---
+  # --- 干员培养规划闭环（森空岛实时练度与仓库 / 国服解包 / 企鹅物流） ---
   # 方式一（推荐）：森空岛 Web 凭证 "cred,token"（也可在 .env 中设置 SKLAND_CRED，切勿提交 Git）
   skland_cred: "${SKLAND_CRED:-}"
   # 可选：若 skland_cred 只填了 cred，可在此单独填签名 token
@@ -82,15 +82,10 @@ arknights:
   skland_uid: ""
   # 账号渠道偏好："auto"（自动匹配 emulator.arknights_package 的官服/B服）、"official" 或 "bilibili"
   skland_channel: "auto"
-  # 国服解包精简缓存目录、培养队列文件、仓库盘点缓存文件
+  # 国服解包精简缓存目录、培养队列文件、森空岛仓库缓存与外部导入兜底文件
   gamedata_dir: "data\\arknights_gamedata"
   plans_file: "data\\arknights_plans.json"
   depot_cache_file: "data\\depot_cache.json"
-  # 每晚定时全自动 MaaCore StartUp+Depot 仓库盘点（错开 18:00 定时 MAA 日常，默认 18:30）
-  depot_scan_enabled: true
-  depot_scan_time: "18:30"
-  # 若定时/手动盘点时模拟器原本关闭，盘点结束后自动关闭模拟器恢复待机
-  depot_scan_close_emulator_if_launched: true
   # 企鹅物流全局刷图规划与掉落矩阵接口地址
   penguin_planner_url: "https://planner.penguin-stats.io/plan"
   penguin_api_base: "https://penguin-stats.cn/PenguinStats/api/v2"

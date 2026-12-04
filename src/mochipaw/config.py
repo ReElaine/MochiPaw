@@ -108,9 +108,6 @@ class ArknightsConfig:
     gamedata_dir: str = r"data\arknights_gamedata"
     plans_file: str = r"data\arknights_plans.json"
     depot_cache_file: str = r"data\depot_cache.json"
-    depot_scan_enabled: bool = True
-    depot_scan_time: str = "18:30"
-    depot_scan_close_emulator_if_launched: bool = True
     penguin_planner_url: str = "https://planner.penguin-stats.io/plan"
     penguin_api_base: str = "https://penguin-stats.cn/PenguinStats/api/v2"
     default_uploader_id: str = "7661"

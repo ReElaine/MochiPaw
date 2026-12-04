@@ -172,7 +172,6 @@ def run_check(config: AppConfig) -> int:
         else ("已配置 (通行证 token)" if config.arknights.skland_hg_token else "未配置（启用干员培养规划时在 config.yaml 或 .env 配置）")
     )
     print(f"森空岛凭证   : {skland_status} | 渠道={config.arknights.skland_channel}")
-    print(f"定时仓库盘点 : {'开启' if config.arknights.depot_scan_enabled else '关闭'} ({config.arknights.depot_scan_time})")
     print(f"Mock 模式    : {config.arknights.mock_mode}")
 
     checks = [

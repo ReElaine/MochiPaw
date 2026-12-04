@@ -24,5 +24,5 @@
 6. **严禁未经授权消耗稀有资源**：默认不勾选吃理智药/碎石（除非用户明确要求）；不在未询问用户的情况下修改无关系统文件。
 7. **干员培养规划一律调用确定性工具（严禁口算材料与掉率）**：
    - 推荐练谁用 `arknights_training_recommend`（森空岛实时 Box × PRTS 作业边际收益），维护培养队列用 `arknights_plan_manage`，单查练度用 `arknights_get_operator_status`；
-   - 算材料缺口与刷图合成方案用 `arknights_farming_plan`（国服解包 5 段算料 + 仓库缓存直喂企鹅物流），用户确认后再调用 `arknights_maa_config(action="update", fight_stages=[...])` 写入 MAA 作战计划；
-   - 盘点或更新库存用 `arknights_scan_depot`（支持全自动 `StartUp+Depot` 扫仓、口头覆盖龙门币、导入用户 QQ 发来的仓库 JSON）；更新国服解包缓存用 `arknights_update_gamedata`。严禁在任何回复中输出森空岛原始凭证或 token。
+   - 算材料缺口与刷图合成方案用 `arknights_farming_plan`（自动直连森空岛实时拉取官方 Box 与仓库物资 + 国服解包 5 段算料直喂企鹅物流，支持 `depot_overrides` 或导入外部仓库 JSON），用户确认后再调用 `arknights_maa_config(action="update", fight_stages=[...])` 写入 MAA 作战计划；
+   - 更新国服解包缓存用 `arknights_update_gamedata`。严禁在任何回复中输出森空岛原始凭证或 token。

@@ -233,6 +233,58 @@ class SklandClientTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(player_attempts["count"], 2)
             self.assertGreaterEqual(calls.count("POST /user/oauth2/v2/grant"), 2)
 
+    async def test_fetch_depot_via_cultivate_player_and_lmd_fallback(self) -> None:
+        def _handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/api/v1/game/player/binding":
+                return httpx.Response(
+                    200,
+                    json={
+                        "code": 0,
+                        "data": {
+                            "list": [
+                                {
+                                    "appCode": "arknights",
+                                    "bindingList": [
+                                        {"uid": "88001234", "nickName": "BiliDoc", "channelName": "B服", "channelMasterId": 2, "isOfficial": False, "isDefault": True}
+                                    ],
+                                }
+                            ]
+                        },
+                    },
+                )
+            if request.url.path == "/api/v1/game/cultivate/player":
+                self.assertEqual(request.url.params.get("uid"), "88001234")
+                self.assertTrue(request.headers.get("sign"))
+                return httpx.Response(
+                    200,
+                    json={
+                        "code": 0,
+                        "data": {
+                            "items": [
+                                {"id": "30012", "count": 180},
+                                {"id": "30145", "count": 7},
+                                {"id": "mod_unlock_token", "count": 12},
+                            ],
+                            "characters": [],
+                        },
+                    },
+                )
+            return httpx.Response(404)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as http_client:
+            client = SklandClient(
+                cred="my_cred,my_sign_token",
+                arknights_package="com.hypergryph.arknights.bilibili",
+                http_client=http_client,
+            )
+            depot = await client.fetch_depot(fallback_lmd=980000)
+            self.assertEqual(depot.uid, "88001234")
+            self.assertEqual(depot.source, "skland_cultivate")
+            self.assertEqual(depot.items["30012"], 180)
+            self.assertEqual(depot.items["30145"], 7)
+            self.assertEqual(depot.items["mod_unlock_token"], 12)
+            self.assertEqual(depot.items["4001"], 980000)
+
 
 if __name__ == "__main__":
     unittest.main()

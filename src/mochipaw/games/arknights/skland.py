@@ -19,6 +19,7 @@ SKLAND_APP_CODE = "4ca99fa6b56cc2ba"
 
 BINDING_PATH = "/api/v1/game/player/binding"
 PLAYER_INFO_PATH = "/api/v1/game/player/info"
+CULTIVATE_PLAYER_PATH = "/api/v1/game/cultivate/player"
 GENERATE_CRED_PATH = "/api/v1/user/auth/generate_cred_by_code"
 
 DEFAULT_WEB_PLATFORM = "3"
@@ -257,6 +258,7 @@ class SklandBoxSnapshot:
     bindings: list[SklandBinding] = field(default_factory=list)
     sanity_current: int | None = None
     sanity_max: int | None = None
+    lmd: int | None = None
 
     def by_char_id(self) -> dict[str, OperatorBoxState]:
         return {op.char_id: op for op in self.operators}
@@ -279,12 +281,107 @@ class SklandBoxSnapshot:
             "player_level": self.player_level,
             "sanity_current": self.sanity_current,
             "sanity_max": self.sanity_max,
+            "lmd": self.lmd,
             "total_operators": len(self.operators),
             "elite2_count": e2_count,
             "mastery3_skill_count": m3_skills,
             "unlocked_module_count": mod_unlocked,
             "fetched_at": self.fetched_at,
         }
+
+
+@dataclass
+class SklandDepotSnapshot:
+    uid: str
+    fetched_at: float
+    items: dict[str, int]
+    source: str = "skland_cultivate"
+
+    def to_summary_dict(self) -> dict[str, Any]:
+        return {
+            "uid": self.uid,
+            "source": self.source,
+            "item_count": len(self.items),
+            "lmd": self.items.get("4001"),
+            "fetched_at": self.fetched_at,
+        }
+
+
+def parse_cultivate_items(data: dict[str, Any] | None) -> dict[str, int]:
+    """Parse official Skland /api/v1/game/cultivate/player depot items into {itemId: count}."""
+    if not isinstance(data, dict):
+        return {}
+    items: dict[str, int] = {}
+    raw_items = data.get("items")
+    if isinstance(raw_items, list):
+        for entry in raw_items:
+            if not isinstance(entry, dict):
+                continue
+            iid = str(entry.get("id") or entry.get("itemId") or "").strip()
+            if not iid:
+                continue
+            try:
+                cnt = int(entry.get("count") if "count" in entry else entry.get("quantity", 0))
+            except (TypeError, ValueError):
+                continue
+            if cnt >= 0:
+                items[iid] = cnt
+    elif isinstance(raw_items, dict):
+        for k, v in raw_items.items():
+            iid = str(k or "").strip()
+            if not iid:
+                continue
+            try:
+                cnt = int(v)
+            except (TypeError, ValueError):
+                continue
+            if cnt >= 0:
+                items[iid] = cnt
+
+    # Supplement LMD (4001) if exposed as top-level gold/lmd field
+    if "4001" not in items:
+        for key in ("gold", "lmd", "4001"):
+            val = data.get(key)
+            if isinstance(val, (int, float)) and val >= 0:
+                items["4001"] = int(val)
+                break
+    return items
+
+
+def _build_mock_depot() -> SklandDepotSnapshot:
+    return SklandDepotSnapshot(
+        uid="80000001",
+        fetched_at=time.time(),
+        items={
+            "4001": 650000,
+            "2003": 120,
+            "2004": 45,
+            "30011": 40,
+            "30012": 85,
+            "30013": 12,
+            "30014": 2,
+            "30022": 30,
+            "30052": 20,
+            "30053": 15,
+            "30064": 3,
+            "30074": 4,
+            "30094": 5,
+            "30115": 2,
+            "30135": 2,
+            "30145": 1,
+            "31014": 6,
+            "31034": 3,
+            "3261": 5,
+            "3263": 2,
+            "3301": 40,
+            "3302": 35,
+            "3303": 20,
+            "mod_unlock_token": 8,
+            "mod_update_token_1": 80,
+            "mod_update_token_2": 30,
+        },
+        source="skland_cultivate_mock",
+    )
 
 
 def choose_binding(
@@ -599,6 +696,7 @@ def _build_mock_box() -> SklandBoxSnapshot:
         bindings=[binding],
         sanity_current=112,
         sanity_max=135,
+        lmd=650000,
     )
 
 
@@ -632,10 +730,11 @@ class SklandClient:
         self.mock_mode = bool(mock_mode)
         self._external_client = http_client
 
-        # Cached exchanged cred+sign_token (from hg_token) and box snapshot
+        # Cached exchanged cred+sign_token (from hg_token) and snapshots
         self._cached_cred: str = ""
         self._cached_sign_token: str = ""
         self._box_cache: dict[str, SklandBoxSnapshot] = {}
+        self._depot_cache: dict[str, SklandDepotSnapshot] = {}
 
     @property
     def is_configured(self) -> bool:
@@ -650,6 +749,7 @@ class SklandClient:
 
     def invalidate_cache(self) -> None:
         self._box_cache.clear()
+        self._depot_cache.clear()
 
     async def _request_json(
         self,
@@ -828,6 +928,7 @@ class SklandClient:
         ap = status.get("ap") if isinstance(status.get("ap"), dict) else {}
         sanity_cur = int(ap["current"]) if isinstance(ap.get("current"), (int, float)) else None
         sanity_max = int(ap["max"]) if isinstance(ap.get("max"), (int, float)) else None
+        lmd_val = int(status["gold"]) if isinstance(status.get("gold"), (int, float)) else None
 
         snap = SklandBoxSnapshot(
             uid=target_uid,
@@ -840,7 +941,59 @@ class SklandClient:
             bindings=bindings,
             sanity_current=sanity_cur,
             sanity_max=sanity_max,
+            lmd=lmd_val,
         )
         self._box_cache[cache_key] = snap
         self._box_cache[target_uid] = snap
+        return snap
+
+    async def fetch_depot(
+        self,
+        *,
+        uid: str = "",
+        channel: str = "",
+        fallback_lmd: int | None = None,
+        force_refresh: bool = False,
+    ) -> SklandDepotSnapshot:
+        """Fetch real-time official depot inventory via Skland /api/v1/game/cultivate/player."""
+        if self.mock_mode:
+            return _build_mock_depot()
+
+        target_uid = str(uid or self.preferred_uid).strip()
+        cache_key = target_uid or f"auto:{channel or self.preferred_channel}"
+        if not force_refresh and self.cache_ttl_seconds > 0:
+            cached = self._depot_cache.get(cache_key)
+            if cached is not None and (time.time() - cached.fetched_at) < self.cache_ttl_seconds:
+                return cached
+
+        if not target_uid:
+            bindings = await self.fetch_bindings()
+            chosen = choose_binding(
+                bindings,
+                preferred_uid=target_uid,
+                preferred_channel=channel or self.preferred_channel,
+                arknights_package=self.arknights_package,
+            )
+            if chosen is None:
+                raise SklandError("未在森空岛账号下找到绑定的《明日方舟》角色，无法拉取仓库物资。")
+            target_uid = chosen.uid
+
+        query = f"uid={quote(target_uid, safe='')}"
+        payload = await self._signed_get(CULTIVATE_PLAYER_PATH, query=query)
+        data = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(data, dict):
+            raise SklandError("森空岛 cultivate/player 返回数据结构异常。")
+
+        items = parse_cultivate_items(data)
+        if "4001" not in items and fallback_lmd is not None and fallback_lmd >= 0:
+            items["4001"] = int(fallback_lmd)
+
+        snap = SklandDepotSnapshot(
+            uid=target_uid,
+            fetched_at=time.time(),
+            items=items,
+            source="skland_cultivate",
+        )
+        self._depot_cache[cache_key] = snap
+        self._depot_cache[target_uid] = snap
         return snap
