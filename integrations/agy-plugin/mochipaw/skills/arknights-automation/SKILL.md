@@ -46,5 +46,6 @@ Use the dedicated pure-Python planning tools whenever the user asks "what operat
    - Pulls live Skland Box AND live official Skland depot inventory (`/api/v1/game/cultivate/player`, zero emulator launch & zero OCR error), computes 5-stage incremental costs from trimmed CN official `ArknightsGameData`, and submits raw owned + required directly to Penguin Statistics LP (also supports one-off `depot_overrides` or QQ-sent `import_depot_json_path`).
    - Present workshop synthesis steps, priority farming stages (highlighting active event stages), LMD/EXP/chip/module token gaps, and total sanity + natural recovery days (`240 sanity/day`).
    - If the user confirms adopting the farming stages into MAA daily auto-battle, call `arknights_maa_config(action="update", fight_stages=[...])`.
+- To push the saved training queue into MAA's ordered "干员养成" (OperProgress) plan, call `arknights_maa_config(action="update", oper_progress={"sync_from_training_plan": true})`; use `oper_progress.upsert / remove / order` for manual edits. MAA executes plans strictly in order and only supports elite / skill level / mastery targets.
 3. **GameData Maintenance**:
    - If a brand-new CN operator or module is missing from local tables, call `arknights_update_gamedata`.

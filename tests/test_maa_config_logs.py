@@ -47,6 +47,17 @@ SAMPLE_GUI_NEW_JSON = {
                     "StartCount": 99999,
                     "StartingOpers": [{"Name": "维什戴尔"}],
                 },
+                {
+                    "$type": "OperProgressTask",
+                    "Plans": [
+                        {"Role": "Sniper", "Name": "蕾缪安", "Elite": 0, "SkillLevel": 0, "SkillMastery": [3, 3, 0], "ShowRole": False},
+                        {"Role": "Support", "Name": "电弧", "Elite": 2, "SkillLevel": 7, "SkillMastery": [0, 3, 0], "ShowRole": False},
+                        {"Role": "Caster", "Name": "林", "Elite": 0, "SkillLevel": 0, "SkillMastery": [0, 0, 3], "ShowRole": False},
+                    ],
+                    "Name": "",
+                    "IsEnable": True,
+                    "TaskType": "OperProgress",
+                },
             ],
             "Gui": {
                 "ConnectSettings": {
@@ -83,23 +94,157 @@ class MaaConfigAndLogTests(unittest.IsolatedAsyncioTestCase):
 
             summary = mgr.get_summary()
             self.assertEqual(summary["current_profile"], "Default")
-            self.assertEqual(summary["total_tasks"], 8)
-            self.assertEqual(summary["enabled_count"], 1)
+            self.assertEqual(summary["total_tasks"], 9)
+            self.assertEqual(summary["enabled_count"], 2)
             self.assertEqual(summary["enabled_maa_timers"], ["18:00 (Default)"])
 
             # Turn off Roguelike and turn on StartUp & Award
             upd = mgr.set_task_switches(by_type={"Roguelike": False, "StartUp": True, "Award": True})
-            self.assertEqual(upd["enabled_count"], 2)
+            self.assertEqual(upd["enabled_count"], 3)
             self.assertTrue(Path(upd["backup_path"]).is_file())
             self.assertTrue(cfg_path.read_bytes().startswith(b"\xef\xbb\xbf"))
 
             # Enable only the second Fight slot (index 4 -> AP-5)
             upd2 = mgr.set_task_switches(by_index={4: True})
-            self.assertEqual(upd2["enabled_count"], 3)
+            self.assertEqual(upd2["enabled_count"], 4)
 
             # Unknown task type should raise and leave file unchanged
             with self.assertRaises(ValueError):
                 mgr.set_task_switches(by_type={"NoSuchTask": True})
+
+    def test_oper_progress_get_and_update_plans(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            maa_dir = Path(td)
+            (maa_dir / "config").mkdir(parents=True)
+            cfg_path = maa_dir / "config" / "gui.new.json"
+            cfg_path.write_bytes(json.dumps(SAMPLE_GUI_NEW_JSON, ensure_ascii=False, indent=2).encode("utf-8-sig"))
+            mgr = MaaConfigManager(maa_dir, guard_maa_gui_process=False)
+
+            # 1. get returns ordered plans (0 elite/skill_level omitted = 不设目标)
+            op_task = mgr.get_summary()["tasks"][8]
+            self.assertEqual(op_task["task_type"], "OperProgress")
+            self.assertEqual(op_task["plan_count"], 3)
+            self.assertEqual(
+                op_task["plans"][0],
+                {"order": 1, "name": "蕾缪安", "role": "Sniper", "skill_mastery": [3, 3, 0]},
+            )
+            self.assertEqual(op_task["plans"][1]["elite"], 2)
+            self.assertEqual(op_task["plans"][1]["skill_level"], 7)
+
+            # 2. Combined remove + upsert(modify/merge/add) + reorder in one atomic write
+            res = mgr.update_oper_progress(
+                removes=["蕾缪安"],
+                upserts=[
+                    {"name": "林", "skill_mastery": [0, 2, 1], "merge": True},  # merge keeps the higher -> [0, 2, 3]
+                    {"name": "阿米娅", "role": "Warrior", "elite": 2, "skill_mastery": [0, 3, 0], "show_role": True},
+                ],
+                order=[{"name": "阿米娅", "role": "Warrior"}, "林"],
+            )
+            self.assertTrue(res["changed"])
+            self.assertTrue(Path(res["backup_path"]).is_file())
+            self.assertTrue(cfg_path.read_bytes().startswith(b"\xef\xbb\xbf"))  # BOM preserved
+            self.assertEqual([p["name"] for p in res["plans"]], ["阿米娅", "林", "电弧"])
+            self.assertEqual(res["plans"][1]["skill_mastery"], [0, 2, 3])
+            actions = [c["action"] for c in res["changes"]]
+            self.assertEqual(actions, ["removed", "updated", "added", "reordered"])
+
+            # Raw file keeps MAA's Plan schema & key order for new records
+            raw = json.loads(cfg_path.read_bytes().decode("utf-8-sig"))
+            new_plan = raw["Configurations"]["Default"]["TaskQueue"][8]["Plans"][0]
+            self.assertEqual(list(new_plan.keys()), ["Role", "Name", "Elite", "SkillLevel", "SkillMastery", "ShowRole"])
+            self.assertEqual(new_plan["Role"], "Warrior")
+            self.assertTrue(new_plan["ShowRole"])
+            self.assertEqual(new_plan["SkillLevel"], 0)
+
+            # 3. position + not_found reporting + enable switch
+            res2 = mgr.update_oper_progress(
+                upserts=[{"name": "电弧", "position": 1}],
+                order=["不存在的干员"],
+                enable=False,
+            )
+            self.assertEqual(res2["plans"][0]["name"], "电弧")
+            self.assertEqual(res2["not_found"], ["不存在的干员"])
+            self.assertFalse(res2["enabled"])
+
+            # 4. Validation mirrors MaaCore constraints; failures leave the file untouched
+            before = cfg_path.read_bytes()
+            with self.assertRaises(ValueError):
+                mgr.update_oper_progress(upserts=[{"name": "林", "skill_level": 1}])
+            with self.assertRaises(ValueError):
+                mgr.update_oper_progress(upserts=[{"name": "林", "skill_mastery": [0, 4, 0]}])
+            with self.assertRaises(ValueError):
+                mgr.update_oper_progress(upserts=[{"name": "新人", "elite": 1}])  # new entry without role
+            with self.assertRaises(ValueError):
+                mgr.update_oper_progress(upserts=[{"name": "新人", "role": "Ninja", "elite": 1}])
+            self.assertEqual(cfg_path.read_bytes(), before)
+
+            # No-op update does not write a new backup
+            res3 = mgr.update_oper_progress(order=["电弧"])
+            self.assertFalse(res3["changed"])
+
+    async def test_oper_progress_tool_resolves_names_and_syncs_training_plan(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            maa_dir = root / "maa"
+            (maa_dir / "config").mkdir(parents=True)
+            cfg_path = maa_dir / "config" / "gui.new.json"
+            cfg_path.write_text(json.dumps(SAMPLE_GUI_NEW_JSON, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            cfg = AppConfig()
+            cfg.arknights.maa_dir = str(maa_dir)
+            cfg.arknights.mock_mode = True
+            cfg.arknights.guard_maa_gui_process = False
+            cfg.arknights.gamedata_dir = str(root / "gamedata")
+            cfg.arknights.plans_file = str(root / "plans.json")
+            cfg.runtime.data_dir = str(root / "data")
+            cfg.runtime.screenshot_dir = str(root / "shots")
+            cfg.ensure_directories()
+
+            reg = ToolRegistry()
+            plugin = ArknightsPlugin(cfg, TaskManager())
+            reg.register_plugin(plugin)
+            await plugin.gamedata.ensure_loaded()
+            ctx = SessionContext(session_id="test:oper_progress")
+
+            # Training plan: 林 S3 专三 (skill3=10) + 伊内丝 E2 + S2 专二 (skill2=9) with level/module targets
+            plugin.plan_store.add_or_update("伊内丝", {"elite": 2, "level": 60, "skill2": 9, "modules": {"Y": 2}})
+            plugin.plan_store.add_or_update("林", {"elite": 2, "skill3": 10, "skill1": 7})
+
+            res = await reg.execute(
+                "arknights_maa_config",
+                {"oper_progress": {"sync_from_training_plan": True, "remove": ["蕾缪安"]}},
+                ctx,
+            )
+            self.assertFalse(res.is_error, res.output)
+            out = res.output
+            self.assertEqual(out["synced_from_training_plan"], ["伊内丝", "林"])
+            names = [p["name"] for p in out["plans"]]
+            self.assertEqual(names, ["伊内丝", "林", "电弧"])  # synced ones moved to front in plan priority
+            ines = out["plans"][0]
+            self.assertEqual(ines["role"], "Pioneer")  # role auto-resolved from CN gamedata
+            self.assertEqual((ines["elite"], ines["skill_level"], ines["skill_mastery"]), (2, 7, [0, 2, 0]))
+            lin = out["plans"][1]
+            self.assertEqual(lin["skill_mastery"], [0, 0, 3])  # merged with existing [0,0,3]
+            self.assertTrue(any("等级与模组" in w for w in out.get("warnings", [])))
+
+            # get exposes plans through the same tool
+            got = await reg.execute("arknights_maa_config", {"action": "get"}, ctx)
+            op_task = next(t for t in got.output["tasks"] if t["task_type"] == "OperProgress")
+            self.assertEqual(op_task["plan_count"], 3)
+
+            # Hard validation against gamedata: 桃金娘 (4★) has only 2 skills
+            bad = await reg.execute(
+                "arknights_maa_config",
+                {"oper_progress": {"upsert": [{"name": "桃金娘", "skill_mastery": [0, 0, 3]}]}},
+                ctx,
+            )
+            self.assertTrue(bad.is_error)
+            self.assertIn("2 个技能", bad.output["error"])
+
+            # Explicit order through the tool (auto-detected update action)
+            reordered = await reg.execute("arknights_maa_config", {"oper_progress": {"order": ["电弧"]}}, ctx)
+            self.assertFalse(reordered.is_error, reordered.output)
+            self.assertEqual(reordered.output["plans"][0]["name"], "电弧")
 
     def test_gui_log_run_summary_parser_filters_benign_toast_and_extracts_tasks(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -15,7 +15,7 @@ from mochipaw.core.task_manager import TaskManager, TaskRecord
 from mochipaw.core.types import ImageAttachment, SessionContext, ToolResult
 from mochipaw.games.arknights.depot import DepotCacheStore
 from mochipaw.games.arknights.gamedata import ArknightsGameData
-from mochipaw.games.arknights.maa_config import MaaConfigManager
+from mochipaw.games.arknights.maa_config import MaaConfigManager, normalize_oper_role
 from mochipaw.games.arknights.maa_logs import MaaLogReader
 from mochipaw.games.arknights.maa_updater import MaaUpdater
 from mochipaw.games.arknights.maacore import MaaCoreEngine, MaaEvent
@@ -47,12 +47,12 @@ ARKNIGHTS_SYSTEM_PROMPT = """【明日方舟（MAA + ADB + PRTS + 干员培养�
    - 执行 `arknights_copilot(action="run", copilot_id=...)` 前，通过 OCR 确认已位于目标关卡准备界面（能看到「开始行动」与目标关卡代号）即可直接启动抄作业。
    - QQ 模式下启动后台抄作业或 `arknights_run_daily` 后立刻回复用户，等待系统后台完成回调唤醒，不要调用 `task_manage(action="wait")` 阻塞；仅在无回调的交互式终端中才使用 `wait`。
 4. 日常挂机、配置与更新：
-   - 查报错用 `arknights_read_logs(only_errors=True)`；看/改 MAA 配置开关与 `Fight` 刷图关卡用 `arknights_maa_config(action="get" | "update")`（直接改 `gui.new.json`，自动备份与原子回读校验）；检查/热更 MAA 本体与资源用 `arknights_maa_update(action="check" | "update")`；
+   - 查报错用 `arknights_read_logs(only_errors=True)`；看/改 MAA 配置开关与 `Fight` 刷图关卡用 `arknights_maa_config(action="get" | "update")`（直接改 `gui.new.json`，自动备份与原子回读校验；`get` 同时返回「干员养成」`OperProgress` 的有序培养计划，`update` 可用 `oper_progress={upsert|remove|order|sync_from_training_plan}` 增删改干员目标或调优先级）；检查/热更 MAA 本体与资源用 `arknights_maa_update(action="check" | "update")`；
    - 跑日常直接调 `arknights_run_daily`，原生拉起本机 `MAA.exe` 执行日常，退出后自动解析 `gui.log` 新增日志并回调汇报。
 5. 发图给用户：工具返回 JSON 中的 `saved_path` / `screenshot_path` 为干净无网格原图路径，可用 `qq_send_image` 或 `screen_capture(send_to_qq=True)` 直接发给 QQ 用户（`send_to_qq=True` 默认不会把图塞进 AI 上下文）。
 6. 干员培养规划闭环（纯确定性计算，零幻觉）：
    - 第一段拍板：`arknights_training_recommend`（拉森空岛实时 Box × PRTS 作业站默认萨拉托加 `7661` 边际收益分析），返回优先练谁与未拥有高频干员；支持用 `arknights_plan_manage` 维护长期培养清单、用 `arknights_get_operator_status` 单查练度。
-   - 第二段算料刷图：`arknights_farming_plan`（森空岛实时 Box 与 `/api/v1/game/cultivate/player` 实时仓库物资 + 国服解包表 5 段增量算料，原始库存与需求直喂企鹅物流全局求解），输出加工站合成清单、刷图关卡与预计自然回体天数；也支持 `depot_overrides` 口头微调或 `import_depot_json_path` 导入外部仓库 JSON；用户确认后可用 `arknights_maa_config(action="update", fight_stages=[...])` 将优先关卡写入 MAA `Fight` 作战计划；若新干员未收录，调 `arknights_update_gamedata` 刷新国服解包缓存。"""
+   - 第二段算料刷图：`arknights_farming_plan`（森空岛实时 Box 与 `/api/v1/game/cultivate/player` 实时仓库物资 + 国服解包表 5 段增量算料，原始库存与需求直喂企鹅物流全局求解），输出加工站合成清单、刷图关卡与预计自然回体天数；也支持 `depot_overrides` 口头微调或 `import_depot_json_path` 导入外部仓库 JSON；用户确认后可用 `arknights_maa_config(action="update", fight_stages=[...])` 将优先关卡写入 MAA `Fight` 作战计划，并可用 `oper_progress={"sync_from_training_plan": true}` 把培养清单按优先级同步置顶到 MAA「干员养成」计划（MAA 严格按顺序执行，只支持精英化/技能等级/专精）；若新干员未收录，调 `arknights_update_gamedata` 刷新国服解包缓存。"""
 
 
 class ArknightsPlugin(GamePlugin):
@@ -333,7 +333,7 @@ class ArknightsPlugin(GamePlugin):
             # --- MAA Maintenance: Config / Logs / Update (3 tools) ---
             ToolSpec(
                 name="arknights_maa_config",
-                description="读取或安全修改 MAA 配置文件（gui.new.json）：action='get' 返回当前任务队列勾选状态、Fight 关卡计划、连接预设与定时器摘要；action='update' 原子修改任务启用开关或将推荐关卡写入 Fight StagePlan（自动 .bak 备份 + 回读验证）。",
+                description="读取或安全修改 MAA 配置文件（gui.new.json）：action='get' 返回当前任务队列勾选状态、Fight 关卡计划、干员养成（OperProgress）有序培养计划、连接预设与定时器摘要；action='update' 原子修改任务启用开关、将推荐关卡写入 Fight StagePlan，或增删改/调序干员养成计划并可一键同步 MochiPaw 培养清单（自动 .bak 备份 + 回读验证，MAA.exe 运行中拒绝写入）。",
                 parameters={
                     "type": "object",
                     "properties": {
@@ -361,6 +361,46 @@ class ArknightsPlugin(GamePlugin):
                         "fight_index": {
                             "type": "integer",
                             "description": "update：配合 fight_stages 指定要修改的 Fight 任务在 TaskQueue 中的索引（留空默认取首个启用或首个 Fight）。",
+                        },
+                        "oper_progress": {
+                            "type": "object",
+                            "description": (
+                                "update：修改 MAA「干员养成」（OperProgress）的有序培养计划。MAA 严格按列表顺序执行：精英化/技能升级按序消耗材料，"
+                                "且第一个未达成的专精目标会占用训练室，故调序即调优先级。语义：elite/skill_level 为 0 表示不设目标；"
+                                "elite 可选 1~2，skill_level 可选 2~7，skill_mastery 为技能 1/2/3 的专精目标 [0~3, 0~3, 0~3]。"
+                                "执行顺序：remove → upsert → sync_from_training_plan → order → enable。"
+                            ),
+                            "properties": {
+                                "upsert": {
+                                    "type": "array",
+                                    "description": "新增或修改干员目标；已存在的干员只改传入的字段。如 [{\"name\": \"电弧\", \"elite\": 2, \"skill_level\": 7, \"skill_mastery\": [0, 3, 0], \"position\": 1}]。name 支持别名（如「近卫阿米娅」），role 留空自动识别。",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "name": {"type": "string"},
+                                            "role": {"type": "string", "description": "可选：Pioneer/Warrior/Tank/Sniper/Caster/Medic/Support/Special。"},
+                                            "elite": {"type": "integer"},
+                                            "skill_level": {"type": "integer"},
+                                            "skill_mastery": {"type": "array", "items": {"type": "integer"}},
+                                            "position": {"type": "integer", "description": "可选：放到第几位（1 为最前）。"},
+                                            "merge": {"type": "boolean", "description": "可选：true 时各字段取新旧较高值而非覆盖。"},
+                                        },
+                                        "required": ["name"],
+                                    },
+                                },
+                                "remove": {"type": "array", "items": {"type": "string"}, "description": "从养成计划中删除的干员名。"},
+                                "order": {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                    "description": "按给定顺序把这些干员移到最前面，其余保持原相对顺序（传完整列表即完整重排）。",
+                                },
+                                "sync_from_training_plan": {
+                                    "type": "boolean",
+                                    "description": "将 MochiPaw 培养清单（arknights_plan_manage）按优先级合并进 MAA 养成计划并置顶（已有目标取较高值，等级/模组目标 MAA 不支持会被忽略）。",
+                                },
+                                "enable": {"type": "boolean", "description": "可选：同时开启/关闭干员养成任务。"},
+                                "task_index": {"type": "integer", "description": "可选：有多个 OperProgress 任务时指定 TaskQueue 索引。"},
+                            },
                         },
                     },
                     "required": [],
@@ -759,7 +799,7 @@ class ArknightsPlugin(GamePlugin):
     async def _tool_maa_config(self, args: dict[str, Any], ctx: SessionContext) -> ToolResult:
         raw_action = str(args.get("action") or "").strip().lower()
         if not raw_action:
-            raw_action = "update" if (args.get("by_type") or args.get("by_index") or args.get("fight_stages")) else "get"
+            raw_action = "update" if (args.get("by_type") or args.get("by_index") or args.get("fight_stages") or args.get("oper_progress")) else "get"
         if raw_action == "get":
             return await self._tool_get_config(args, ctx)
         if raw_action == "update":
@@ -994,10 +1034,11 @@ class ArknightsPlugin(GamePlugin):
         fight_stages = args.get("fight_stages")
         fight_index = args.get("fight_index")
         profile = args.get("profile")
+        oper_progress = args.get("oper_progress") if isinstance(args.get("oper_progress"), dict) else None
 
-        if not by_type and not by_index and not fight_stages:
+        if not by_type and not by_index and not fight_stages and not oper_progress:
             return ToolResult(
-                output={"error": "请至少提供 by_type、by_index 或 fight_stages 中的一项参数。"},
+                output={"error": "请至少提供 by_type、by_index、fight_stages 或 oper_progress 中的一项参数。"},
                 is_error=True,
             )
 
@@ -1019,7 +1060,170 @@ class ArknightsPlugin(GamePlugin):
                 out["fight_stage_update"] = st_res
             else:
                 out.update(st_res)
+        if oper_progress:
+            try:
+                op_res = await self._apply_oper_progress(oper_progress, profile=profile)
+            except (ValueError, KeyError, RuntimeError, FileNotFoundError) as exc:
+                if out:
+                    out["oper_progress_error"] = str(exc)
+                    return ToolResult(output=out, is_error=True)
+                return ToolResult(output={"error": str(exc)}, is_error=True)
+            if out:
+                out["oper_progress_update"] = op_res
+            else:
+                out.update(op_res)
         return ToolResult(output=out)
+
+    # ---------------- MAA OperProgress (干员养成) helpers (Issue #4) ----------------
+
+    def _resolve_oper_progress_ref(self, raw_name: str, raw_role: Any = None) -> dict[str, Any]:
+        """Resolve a user-provided operator name/alias to MAA's (Name, Role, ShowRole) via CN gamedata."""
+        name = str(raw_name or "").strip()
+        if not name:
+            raise ValueError("干员名称不能为空。")
+        role = normalize_oper_role(raw_role) if raw_role else None
+        op = self.gamedata.get_operator(name) if self.gamedata.operators else None
+        if op is None:
+            return {"name": name, "role": role, "op": None, "show_role": None}
+
+        def _prof_role(o: dict[str, Any]) -> str | None:
+            try:
+                return normalize_oper_role(o.get("profession"))
+            except ValueError:
+                return None
+
+        canonical = str(op.get("name") or name)
+        same_name = [o for o in self.gamedata.operators.values() if str(o.get("name") or "") == canonical]
+        if role is None:
+            role = _prof_role(op)
+        else:
+            # Explicit role selects the matching form (e.g. 阿米娅 Warrior -> char_1001_amiya2)
+            for o in same_name:
+                if _prof_role(o) == role:
+                    op = o
+                    break
+        return {"name": canonical, "role": role, "op": op, "show_role": len(same_name) > 1}
+
+    def _check_oper_progress_targets(self, ref: dict[str, Any], elite: int, mastery: list[int]) -> list[str]:
+        """Validate targets against gamedata (rarity / skill count). Returns soft warnings; raises on hard errors."""
+        op = ref.get("op")
+        if op is None:
+            return [f"「{ref['name']}」未在国服解包数据中找到，已按原名写入；若 MAA 不认识该名称将导致整个干员养成任务参数校验失败。"]
+        rarity = int(op.get("rarity") or 0)
+        skill_count = len(op.get("skills") or [])
+        if elite >= 1 and rarity <= 2:
+            raise ValueError(f"{ref['name']}（{rarity}★）无法精英化。")
+        if elite >= 2 and rarity <= 3:
+            raise ValueError(f"{ref['name']}（{rarity}★）最高只能精英一。")
+        for i, lvl in enumerate(mastery):
+            if lvl > 0:
+                if rarity <= 3:
+                    raise ValueError(f"{ref['name']}（{rarity}★）没有技能专精。")
+                if i + 1 > skill_count:
+                    raise ValueError(f"{ref['name']} 只有 {skill_count} 个技能，无法设置技能 {i + 1} 的专精目标。")
+        return []
+
+    @staticmethod
+    def _training_target_to_maa(target: dict[str, Any]) -> tuple[int, int, list[int]]:
+        """Map a MochiPaw training target (skillN: 1~7 技能等级 / 8~10 专精) to MAA (Elite, SkillLevel, SkillMastery)."""
+        elite = max(0, min(2, int(target.get("elite") or 0)))
+        skills = [int(target.get(f"skill{i}") or 0) for i in (1, 2, 3)]
+        mastery = [max(0, min(3, s - 7)) for s in skills]
+        skill_level = int(target.get("main_skill_lvl") or 0)
+        skill_level = max(skill_level, min(7, max(skills)))
+        if any(mastery):
+            skill_level = 7
+        if skill_level < 2:
+            skill_level = 0
+        return elite, skill_level, mastery
+
+    async def _apply_oper_progress(self, spec: dict[str, Any], *, profile: str | None) -> dict[str, Any]:
+        try:
+            await self.gamedata.ensure_loaded()
+        except Exception as exc:
+            logger.warning("GameData unavailable for OperProgress name resolution: %s", exc)
+
+        warnings: list[str] = []
+        upserts: list[dict[str, Any]] = []
+        order_refs: list[dict[str, Any]] = []
+
+        def _ref_dict(ref: dict[str, Any]) -> dict[str, Any] | str:
+            return {"name": ref["name"], "role": ref["role"]} if ref.get("role") else ref["name"]
+
+        for raw in spec.get("upsert") or []:
+            if not isinstance(raw, dict):
+                raise ValueError("oper_progress.upsert 每一项必须是对象。")
+            ref = self._resolve_oper_progress_ref(raw.get("name") or "", raw.get("role"))
+            mastery_raw = raw.get("skill_mastery")
+            mastery_chk = [int(x or 0) for x in mastery_raw] if isinstance(mastery_raw, (list, tuple)) else [0, 0, 0]
+            warnings += self._check_oper_progress_targets(ref, int(raw.get("elite") or 0), mastery_chk[:3])
+            item: dict[str, Any] = {"name": ref["name"], "role": ref["role"]}
+            for key in ("elite", "skill_level", "skill_mastery", "position", "merge"):
+                if raw.get(key) is not None:
+                    item[key] = raw[key]
+            if ref.get("show_role") is not None:
+                item["show_role"] = ref["show_role"]
+            upserts.append(item)
+
+        removes = [
+            _ref_dict(self._resolve_oper_progress_ref(str(n)))
+            for n in (spec.get("remove") or [])
+            if str(n or "").strip()
+        ]
+
+        synced: list[str] = []
+        if bool(spec.get("sync_from_training_plan", False)):
+            saved = self.plan_store.list_plans()
+            ignored_notes: set[str] = set()
+            for row in saved.get("items") or []:
+                target = row.get("target") if isinstance(row.get("target"), dict) else {}
+                elite, skill_level, mastery = self._training_target_to_maa(target)
+                ref = self._resolve_oper_progress_ref(str(row.get("char_id") or row.get("name") or ""))
+                if int(target.get("level") or 0) > 0 or target.get("modules"):
+                    ignored_notes.add("等级/模组")
+                if elite == 0 and skill_level == 0 and not any(mastery):
+                    warnings.append(f"「{ref['name']}」在培养清单中没有 MAA 可执行的精英化/技能/专精目标，已跳过。")
+                    continue
+                try:
+                    warnings += self._check_oper_progress_targets(ref, elite, mastery)
+                except ValueError as exc:
+                    warnings.append(f"跳过：{exc}")
+                    continue
+                item = {
+                    "name": ref["name"],
+                    "role": ref["role"],
+                    "elite": elite,
+                    "skill_level": skill_level,
+                    "skill_mastery": mastery,
+                    "merge": True,
+                }
+                if ref.get("show_role") is not None:
+                    item["show_role"] = ref["show_role"]
+                upserts.append(item)
+                order_refs.append(ref)
+                synced.append(ref["name"])
+            if ignored_notes:
+                warnings.append("MAA 干员养成仅支持精英化 / 技能等级 / 技能专精，培养清单中的等级与模组目标已忽略。")
+
+        for n in spec.get("order") or []:
+            if str(n or "").strip():
+                order_refs.append(self._resolve_oper_progress_ref(str(n)))
+
+        enable = spec.get("enable")
+        task_index = spec.get("task_index")
+        res = self.maa_config.update_oper_progress(
+            upserts=upserts,
+            removes=removes,
+            order=[_ref_dict(r) for r in order_refs],
+            enable=bool(enable) if enable is not None else None,
+            task_index=int(task_index) if task_index is not None else None,
+            profile=profile,
+        )
+        if synced:
+            res["synced_from_training_plan"] = synced
+        if warnings:
+            res["warnings"] = list(dict.fromkeys(warnings))
+        return res
 
     async def _tool_read_logs(self, args: dict[str, Any], _ctx: SessionContext) -> ToolResult:
         res = self.maa_logs.read_logs(

@@ -19,7 +19,7 @@
 
 ## 4. 日常、维护与干员培养规划
 - 查挂机失败原因：`arknights_read_logs(only_errors=True)`。
-- 查看或修改 MAA 日常勾选与刷图关卡：`arknights_maa_config(action="get" | "update")`。
+- 查看或修改 MAA 日常勾选、刷图关卡与「干员养成」培养计划：`arknights_maa_config(action="get" | "update")`（`oper_progress` 参数可增删改/调序或同步培养清单）。
 - 检查或热更 MAA 资源/本体：`arknights_maa_update(action="check" | "update")`。
 - 立即跑日常：`arknights_run_daily`；随时中止：`task_manage(action="stop")`。
 - 干员培养规划：第一段 `arknights_training_recommend` 确定培养优先级，第二段 `arknights_farming_plan` 自动直连森空岛拉取实时练度与仓库库存、算 5 段增量材料并直喂企鹅物流出合成与刷图方案。

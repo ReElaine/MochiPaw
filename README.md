@@ -70,7 +70,7 @@ flowchart LR
 | **模拟器与系统调度** | `emulator_control` | `status`（一步获取 MuMu 12 / ADB / `MAA.exe` 占用 + 本机时间与「定时启动MAA」倒计时）、`start`（幂等拉起）、`stop`（安全关闭） |
 | **OCR-first 操控** | `screen_capture` / `screen_act` | 默认纯紧凑 WinRT OCR 坐标返回（`include_image=True` 按需看图、`send_to_qq=True` 直推 QQ）；`screen_act` 统一支持 `tap_text` / `tap` / `swipe` / `key` |
 | **PRTS 抄作业与日常** | `arknights_copilot` / `arknights_run_daily` | `arknights_copilot` 三合一支持 `search` / `download` / `run`（独立进程 `MaaCore.dll` + 稳定结算帧）；`arknights_run_daily` 原生拉起 `MAA.exe` 并解析 `gui.log` |
-| **MAA 运维** | `arknights_maa_config` / `arknights_read_logs` / `arknights_maa_update` | 读/改 `gui.new.json`（开关与 `Fight` 刷图关卡，自动 `.bak` 备份）、诊断 `gui.log`/`asst.log`、检查并热更 MAA 本体与资源 |
+| **MAA 运维** | `arknights_maa_config` / `arknights_read_logs` / `arknights_maa_update` | 读/改 `gui.new.json`（开关、`Fight` 刷图关卡与「干员养成」`OperProgress` 有序培养计划，自动 `.bak` 备份）、诊断 `gui.log`/`asst.log`、检查并热更 MAA 本体与资源 |
 | **干员培养规划** | `arknights_training_recommend` / `arknights_farming_plan` / `arknights_get_operator_status` / `arknights_plan_manage` / `arknights_update_gamedata` | 森空岛实时 Box 与官方仓库同步、PRTS 作业边际收益推荐、国服解包 5 段算料、企鹅物流全局合成与刷图求解 |
 | **任务与推送** | `task_manage` / `qq_send_image` | `task_manage` 统一管理后台任务 `status` / `stop` / `wait`；`qq_send_image`（仅 `agy-qq` 模式）定向推送本机截图到 QQ |
 
