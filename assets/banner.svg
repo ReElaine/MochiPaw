@@ -1,0 +1,105 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 280" width="100%" role="img" aria-label="MochiPaw — AI Multi-Game Automation MCP Server and Universal ACP QQ Bot Bridge">
+  <defs>
+    <linearGradient id="bg-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0b1120" />
+      <stop offset="52%" stop-color="#17153b" />
+      <stop offset="100%" stop-color="#1e1b4b" />
+    </linearGradient>
+    <radialGradient id="glow-cyan" cx="18%" cy="35%" r="48%">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.28" />
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="glow-pink" cx="85%" cy="72%" r="45%">
+      <stop offset="0%" stop-color="#f472b6" stop-opacity="0.24" />
+      <stop offset="100%" stop-color="#f472b6" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="glow-indigo" cx="56%" cy="12%" r="55%">
+      <stop offset="0%" stop-color="#818cf8" stop-opacity="0.22" />
+      <stop offset="100%" stop-color="#818cf8" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="accent-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#60a5fa" />
+      <stop offset="50%" stop-color="#a78bfa" />
+      <stop offset="100%" stop-color="#f472b6" />
+    </linearGradient>
+    <linearGradient id="paw-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#fde68a" />
+      <stop offset="45%" stop-color="#fbcfe8" />
+      <stop offset="100%" stop-color="#c4b5fd" />
+    </linearGradient>
+    <clipPath id="card-clip">
+      <rect x="0" y="0" width="1200" height="280" rx="22" ry="22" />
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#card-clip)">
+    <!-- Base gradient card -->
+    <rect x="0" y="0" width="1200" height="280" fill="url(#bg-grad)" />
+    <rect x="0" y="0" width="1200" height="280" fill="url(#glow-cyan)" />
+    <rect x="0" y="0" width="1200" height="280" fill="url(#glow-pink)" />
+    <rect x="0" y="0" width="1200" height="280" fill="url(#glow-indigo)" />
+
+    <!-- Subtle geometric orbit rings on right -->
+    <g fill="none" stroke="#a5b4fc" stroke-opacity="0.10" stroke-width="1.2">
+      <circle cx="1030" cy="140" r="175" />
+      <circle cx="1030" cy="140" r="120" stroke-dasharray="6 8" />
+      <circle cx="1030" cy="140" r="68" />
+      <line x1="820" y1="140" x2="1190" y2="140" />
+    </g>
+
+    <!-- Decorative four-point stars -->
+    <g fill="#e0e7ff">
+      <path d="M980 54 Q983 68 997 71 Q983 74 980 88 Q977 74 963 71 Q977 68 980 54 Z" fill-opacity="0.72" />
+      <path d="M1112 96 Q1114 106 1124 108 Q1114 110 1112 120 Q1110 110 1100 108 Q1110 106 1112 96 Z" fill="#f9a8d4" fill-opacity="0.78" />
+      <path d="M1050 202 Q1052 212 1062 214 Q1052 216 1050 226 Q1048 216 1038 214 Q1048 212 1050 202 Z" fill="#7dd3fc" fill-opacity="0.72" />
+      <path d="M312 48 Q313.5 55 320.5 56.5 Q313.5 58 312 65 Q310.5 58 303.5 56.5 Q310.5 55 312 48 Z" fill="#fde68a" fill-opacity="0.65" />
+    </g>
+    <g fill="#c7d2fe" fill-opacity="0.45">
+      <circle cx="910" cy="195" r="2.5" />
+      <circle cx="1142" cy="186" r="2" />
+      <circle cx="888" cy="84" r="1.8" />
+      <circle cx="1028" cy="140" r="4" fill="#a78bfa" fill-opacity="0.65" />
+    </g>
+
+    <!-- Left Paw + Starlight Emblem Badge -->
+    <g transform="translate(86, 62)">
+      <rect x="0" y="0" width="156" height="156" rx="34" fill="#0f172a" fill-opacity="0.68" stroke="url(#accent-grad)" stroke-opacity="0.65" stroke-width="2" />
+      <!-- Toe beans -->
+      <ellipse cx="44" cy="60" rx="11" ry="14.5" transform="rotate(-18 44 60)" fill="url(#paw-grad)" />
+      <ellipse cx="67" cy="44" rx="10.5" ry="14" transform="rotate(-6 67 44)" fill="url(#paw-grad)" />
+      <ellipse cx="92" cy="44" rx="10.5" ry="14" transform="rotate(7 92 44)" fill="url(#paw-grad)" />
+      <ellipse cx="113" cy="61" rx="11" ry="14.5" transform="rotate(20 113 61)" fill="url(#paw-grad)" />
+      <!-- Main pad -->
+      <path d="M78 72 C57 72 44 88 45 104 C46 117 58 122 68 119 C74 117 82 117 88 119 C98 122 110 117 111 104 C112 88 99 72 78 72 Z" fill="url(#paw-grad)" />
+      <!-- Sparkle inside main pad -->
+      <path d="M78 85 Q80 94 89 96 Q80 98 78 107 Q76 98 67 96 Q76 94 78 85 Z" fill="#312e81" fill-opacity="0.88" />
+    </g>
+
+    <!-- Main Typography -->
+    <text x="278" y="114" fill="#f8fafc" font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="60" font-weight="800" letter-spacing="-0.5">
+      Mochi<tspan fill="url(#accent-grad)">Paw</tspan>
+    </text>
+
+    <text x="280" y="154" fill="#cbd5e1" font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="20" font-weight="500" letter-spacing="0.2">
+      AI Multi-Game Automation · MCP Server × Universal ACP (AGY / DSH) × QQ Bot
+    </text>
+
+    <!-- Feature Pills Row -->
+    <g transform="translate(280, 182)" font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="13.5" font-weight="600">
+      <rect x="0" y="0" width="84" height="32" rx="16" fill="#312e81" fill-opacity="0.85" stroke="#818cf8" stroke-opacity="0.55" />
+      <text x="42" y="21" text-anchor="middle" fill="#e0e7ff">v0.2.0</text>
+
+      <rect x="96" y="0" width="142" height="32" rx="16" fill="#0f172a" fill-opacity="0.72" stroke="#38bdf8" stroke-opacity="0.5" />
+      <text x="167" y="21" text-anchor="middle" fill="#bae6fd">MCP 14+1 Tools</text>
+
+      <rect x="250" y="0" width="174" height="32" rx="16" fill="#0f172a" fill-opacity="0.72" stroke="#a78bfa" stroke-opacity="0.5" />
+      <text x="337" y="21" text-anchor="middle" fill="#ddd6fe">ACP v1 · AGY &amp; DSH</text>
+
+      <rect x="436" y="0" width="154" height="32" rx="16" fill="#0f172a" fill-opacity="0.72" stroke="#f472b6" stroke-opacity="0.5" />
+      <text x="513" y="21" text-anchor="middle" fill="#fbcfe8">Arknights + MAA</text>
+    </g>
+
+    <!-- Subtle inner border -->
+    <rect x="1" y="1" width="1198" height="278" rx="21" ry="21" fill="none" stroke="#818cf8" stroke-opacity="0.28" stroke-width="1.5" />
+  </g>
+</svg>
