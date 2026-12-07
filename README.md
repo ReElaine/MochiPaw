@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/banner.svg" alt="MochiPaw Banner" width="100%" />
+<img src="assets/banner.png" alt="MochiPaw Banner" width="100%" />
 
 <br />
 
@@ -237,7 +237,7 @@ Register-ScheduledTask -TaskName "MochiPaw_AGY_QQ" -Action $action -Trigger $tri
 
 ```text
 MochiPaw/
-├── assets/banner.svg                       # 仓库展示头图
+├── assets/banner.png                       # 仓库展示头图
 ├── config.example.yaml                     # 完整配置模板（支持 .env 变量注入）
 ├── personas/                               # 按模型家族切换的角色提示词（gemini.md / claude.md）
 ├── integrations/agy-plugin/mochipaw/       # AGY CLI 插件清单与明日方舟规则/Skill
