@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 from pathlib import Path
@@ -14,7 +15,7 @@ from mochipaw.bot.qq_official import (
     QQOfficialBotClient,
     format_file_size,
 )
-from mochipaw.bridge.agy_runner import AgyRunner
+from mochipaw.bridge.acp_runner import AcpRunner
 from mochipaw.bridge.lifecycle import (
     GitUpdateResult,
     RestartNotice,
@@ -81,9 +82,22 @@ def format_inbound_attachment_notes(msg: OfficialQQMessage) -> list[str]:
     return notes
 
 
-class AgyQQBridgeService:
+def _format_model_slug_hint(slug: str) -> str:
+    s = (slug or "").strip()
+    if s.startswith("[") and s.endswith("]"):
+        try:
+            arr = json.loads(s)
+            if isinstance(arr, list) and arr:
+                return "/".join(str(x) for x in arr)
+        except Exception:
+            pass
+    return s
+
+
+class AcpQQBridgeService:
     """Unified resident daemon hosting Official QQ Bot (WebSocket C2C), local Streamable HTTP MCP,
-    on-demand Antigravity CLI (`agy`) sessions, and automatic reverse-wakeup on background task completion.
+    on-demand ACP agent sessions (Antigravity CLI `agy` or DeepSeek Harness `dsh`), and
+    automatic reverse-wakeup on background task completion.
     """
 
     def __init__(
@@ -96,11 +110,12 @@ class AgyQQBridgeService:
         git_pull_override: Callable[[Path], Awaitable[GitUpdateResult]] | None = None,
         plugin_sync_override: Callable[[], dict[str, Any]] | None = None,
         deps_sync_override: Callable[[Path], Awaitable[tuple[bool, str]]] | None = None,
+        acp_command_override: list[str] | None = None,
     ) -> None:
         self.config = config
         self.config.ensure_directories()
         self._config_path = Path(config_path)
-        self._repo_dir = Path(repo_dir).resolve() if repo_dir is not None else find_git_repo_root(config.agy_bridge.workdir or Path.cwd())
+        self._repo_dir = Path(repo_dir).resolve() if repo_dir is not None else find_git_repo_root(config.acp_bridge.workdir or Path.cwd())
         self._on_restart_requested = on_restart_requested
         self._git_pull_override = git_pull_override
         self._plugin_sync_override = plugin_sync_override
@@ -119,7 +134,8 @@ class AgyQQBridgeService:
             self.ark_plugin = ArknightsPlugin(config=config, task_manager=self.task_manager)
             self.registry.register_plugin(self.ark_plugin)
 
-        self.agy = AgyRunner(config=config.agy_bridge, command_override=agy_command_override)
+        cmd_override = acp_command_override if acp_command_override is not None else agy_command_override
+        self.acp = AcpRunner(config=config.acp_bridge, command_override=cmd_override)
         self.qq = QQOfficialBotClient(config=config.qq_official, on_message=self._handle_qq_message)
 
         # Active turn routing state (maps MCP side effects back to the triggering QQ user)
@@ -133,11 +149,11 @@ class AgyQQBridgeService:
         self._auto_callback_counts: dict[str, int] = {}
         self._turn_locks: dict[str, asyncio.Lock] = {}
 
-        # Register bridge-specific QQ screenshot push tool so AGY can push saved screenshots anytime
+        # Register bridge-specific QQ screenshot push tool so ACP agent can push saved screenshots anytime
         self._register_qq_bridge_tools()
 
         # Wire MCP server & background task completion listener
-        mcp_ctx = SessionContext(session_id="mcp:agy-qq", notify_callback=self._on_mcp_notify)
+        mcp_ctx = SessionContext(session_id="mcp:acp-qq", notify_callback=self._on_mcp_notify)
         self.mcp_handler = MCPProtocolHandler(
             registry=self.registry,
             session_context=mcp_ctx,
@@ -145,12 +161,17 @@ class AgyQQBridgeService:
         )
         self.mcp_server = StreamableHTTPMCPServer(
             handler=self.mcp_handler,
-            host=config.agy_bridge.mcp_host,
-            port=config.agy_bridge.mcp_port,
-            path=config.agy_bridge.mcp_path,
-            auth_token=config.agy_bridge.mcp_token,
+            host=config.acp_bridge.mcp_host,
+            port=config.acp_bridge.mcp_port,
+            path=config.acp_bridge.mcp_path,
+            auth_token=config.acp_bridge.mcp_token,
         )
         self.task_manager.add_completion_listener(self._on_background_task_finished)
+
+    @property
+    def agy(self) -> AcpRunner:
+        """Backward-compatible alias for `self.acp`."""
+        return self.acp
 
     def _register_qq_bridge_tools(self) -> None:
         self.registry.register(
@@ -212,7 +233,7 @@ class AgyQQBridgeService:
             self._turn_user_images.extend(images)
 
     async def start(self) -> None:
-        # 1. Clean up any orphaned agy/MCP subprocesses from a previous run before touching plugin files or MCP port
+        # 1. Clean up any orphaned ACP/MCP subprocesses from a previous run before touching plugin files or MCP port
         data_dir = Path(self.config.runtime.data_dir)
         cleaned = cleanup_stale_managed_pids(data_dir)
         if cleaned:
@@ -223,37 +244,42 @@ class AgyQQBridgeService:
             try:
                 if self._plugin_sync_override is not None:
                     self._plugin_sync_override()
-                elif not self.config.arknights.mock_mode:
+                elif self.acp.backend == "agy" and not self.config.arknights.mock_mode:
                     install_agy_plugin(config=self.config, config_path=self._config_path, mode="http")
             except Exception as exc:
                 logger.warning("Post-update plugin sync skipped: %s", exc)
 
         await self.registry.startup_all()
         await self.mcp_server.start()
+        self.acp.set_mcp_endpoint(
+            f"http://{self.config.acp_bridge.mcp_host}:{self.mcp_server.bound_port}{self.config.acp_bridge.mcp_path}",
+            self.config.acp_bridge.mcp_token,
+        )
         self.qq.start_background()
         prewarm_tasks: list[asyncio.Task[None]] = []
-        if self.config.agy_bridge.prewarm_on_startup:
+        if self.config.acp_bridge.prewarm_on_startup:
             targets: list[str] = []
-            for oid in list(self.config.qq_official.allowed_openids) + self.agy.known_session_keys():
+            for oid in list(self.config.qq_official.allowed_openids) + self.acp.known_session_keys():
                 if oid and oid not in targets:
                     targets.append(oid)
             for oid in targets[:3]:
                 prewarm_tasks.append(
-                    asyncio.create_task(self.agy._safe_prewarm(oid), name=f"agy:startup_prewarm:{oid[:8]}")
+                    asyncio.create_task(self.acp._safe_prewarm(oid), name=f"{self.acp.backend}:startup_prewarm:{oid[:8]}")
                 )
         if notice is not None and notice.openid:
             asyncio.create_task(
                 self._deliver_restart_notice(notice, prewarm_tasks),
-                name="agy-qq:restart_notice",
+                name="acp-qq:restart_notice",
             )
         logger.info(
-            "AgyQQBridgeService started (MCP=http://%s:%d%s, reverse_wakeup=%s, prewarm=%s, idle_timeout=%ds).",
-            self.config.agy_bridge.mcp_host,
+            "AcpQQBridgeService started (backend=%s, MCP=http://%s:%d%s, reverse_wakeup=%s, prewarm=%s, idle_timeout=%ds).",
+            self.acp.backend,
+            self.config.acp_bridge.mcp_host,
             self.mcp_server.bound_port,
-            self.config.agy_bridge.mcp_path,
-            self.config.agy_bridge.reverse_wakeup_enabled,
-            self.config.agy_bridge.prewarm_on_startup,
-            self.config.agy_bridge.idle_timeout_seconds,
+            self.config.acp_bridge.mcp_path,
+            self.config.acp_bridge.reverse_wakeup_enabled,
+            self.config.acp_bridge.prewarm_on_startup,
+            self.config.acp_bridge.idle_timeout_seconds,
         )
 
     async def _deliver_restart_notice(
@@ -375,7 +401,7 @@ class AgyQQBridgeService:
                         "如需强制更新并重启请发送：/update force"
                     )
 
-            repo_root = self._repo_dir or find_git_repo_root(self.config.agy_bridge.workdir or Path.cwd())
+            repo_root = self._repo_dir or find_git_repo_root(self.config.acp_bridge.workdir or Path.cwd())
             if repo_root is None:
                 return "❌ 未定位到 Git 仓库根目录，无法执行 /update。"
 
@@ -386,7 +412,7 @@ class AgyQQBridgeService:
                 else:
                     res = await run_git_pull_ff_only(
                         repo_root,
-                        proxy_url=self.config.agy_bridge.proxy_url,
+                        proxy_url=self.config.acp_bridge.proxy_url,
                         timeout=60.0,
                     )
             except Exception as exc:
@@ -404,15 +430,18 @@ class AgyQQBridgeService:
 
             plugin_synced = False
             plugin_note = ""
-            try:
-                if self._plugin_sync_override is not None:
-                    self._plugin_sync_override()
-                else:
-                    install_agy_plugin(config=self.config, config_path=self._config_path, mode="http")
-                plugin_synced = True
-                plugin_note = "✅ AGY 插件与规则已同步"
-            except Exception as exc:
-                plugin_note = f"⚠️ 插件同步出现警告（重启启动时将自动重试）：{exc}"
+            if self._plugin_sync_override is not None or self.acp.backend == "agy":
+                try:
+                    if self._plugin_sync_override is not None:
+                        self._plugin_sync_override()
+                    else:
+                        install_agy_plugin(config=self.config, config_path=self._config_path, mode="http")
+                    plugin_synced = True
+                    plugin_note = "✅ AGY 插件与规则已同步"
+                except Exception as exc:
+                    plugin_note = f"⚠️ 插件同步出现警告（重启启动时将自动重试）：{exc}"
+            else:
+                plugin_note = "ℹ️ DSH 后端通过标准 ACP mcpServers 自动挂载本地 MCP，无需插件同步"
 
             deps_note = ""
             if res.deps_changed:
@@ -422,7 +451,7 @@ class AgyQQBridgeService:
                     else:
                         _, deps_note = await sync_dependencies_if_needed(
                             repo_root,
-                            proxy_url=self.config.agy_bridge.proxy_url,
+                            proxy_url=self.config.acp_bridge.proxy_url,
                         )
                 except Exception as exc:
                     deps_note = f"依赖清单有变更，自动同步失败：{exc}"
@@ -455,62 +484,73 @@ class AgyQQBridgeService:
             return "\n".join(reply_lines)
 
     async def stop(self) -> None:
-        logger.info("Shutting down AgyQQBridgeService...")
+        logger.info("Shutting down AcpQQBridgeService...")
         self._shutdown_event.set()
         await self.qq.close()
-        await self.agy.shutdown()
+        await self.acp.shutdown()
         await self.task_manager.shutdown()
         await self.mcp_server.stop()
         await self.registry.shutdown_all()
 
     async def _handle_model_command(self, openid: str, arg: str) -> str:
+        backend_lbl = self.acp.backend_display_name
         arg_clean = arg.strip()
         if arg_clean.lower() in ("default", "reset", "auto", "默认"):
-            persona_changed = await self.agy.set_model(openid, "")
-            default_slug, default_disp = await self.agy.get_default_model()
-            shown = f"{default_slug} ({default_disp})" if default_slug else "AGY 默认模型"
-            persona_lbl = self.agy.active_persona_label(openid)
+            persona_changed = await self.acp.set_model(openid, "")
+            default_slug, default_disp = await self.acp.get_default_model(session_key=openid)
+            shown = (
+                f"{default_disp} [{_format_model_slug_hint(default_slug)}]"
+                if default_slug and default_disp != default_slug
+                else (default_slug or f"{backend_lbl} 默认模型")
+            )
+            persona_lbl = self.acp.active_persona_label(openid)
             if persona_changed and persona_lbl:
                 return f"✅ 已恢复为默认模型：{shown}\n🎭 已同步切换人设：{persona_lbl}（独立对话上下文，不串戏）。"
             return f"✅ 已恢复为默认模型：{shown}（保留当前对话上下文，下一条消息生效）。"
 
         try:
-            models = await self.agy.list_models(force_refresh=(not arg_clean))
+            models = await self.acp.list_models(session_key=openid, force_refresh=(not arg_clean))
         except Exception as exc:
-            return f"⚠️ 获取 AGY 可用模型列表失败：{exc}"
+            return f"⚠️ 获取 {backend_lbl} 可用模型列表失败：{exc}"
 
-        current_override = self.agy.effective_model(openid)
+        current_override = self.acp.effective_model(openid)
         if not arg_clean:
             active_slug = current_override
             active_label = ""
             if not active_slug:
                 try:
-                    def_slug, def_disp = await self.agy.get_default_model()
+                    def_slug, def_disp = await self.acp.get_default_model(session_key=openid)
                     active_slug = def_slug
-                    active_label = f"{def_slug} — {def_disp}（AGY 默认）" if def_slug else "AGY 默认"
+                    active_label = (
+                        f"{def_disp} [{_format_model_slug_hint(def_slug)}]（{backend_lbl} 默认）"
+                        if def_slug
+                        else f"{backend_lbl} 默认"
+                    )
                 except Exception:
-                    active_label = "AGY 默认"
+                    active_label = f"{backend_lbl} 默认"
             else:
-                disp = next((d for s, d in models if s == active_slug), active_slug)
-                active_label = f"{active_slug} — {disp}"
+                matched_slug = self.acp._match_model_value(active_slug, models)
+                active_slug = matched_slug
+                disp = next((d for s, d in models if s == matched_slug), matched_slug)
+                active_label = f"{disp} [{_format_model_slug_hint(matched_slug)}]"
 
-            cur_effort = self.agy.effective_effort(openid) or "默认"
-            persona_lbl = self.agy.active_persona_label(openid)
+            cur_effort = self.acp.effective_effort(openid) or "默认"
+            persona_lbl = self.acp.active_persona_label(openid)
+            eff_choices = "|".join(eid for eid, _ in self.acp.available_efforts(openid))
             lines = [
-                f"🤖 当前模型：{active_label}",
+                f"🤖 当前模型（{backend_lbl}）：{active_label}",
                 f"🧠 推理深度：{cur_effort}" + (f" | 🎭 当前人设：{persona_lbl}" if persona_lbl else ""),
                 "",
                 "可用模型（发 /model 序号 或 /model 关键词 即可切换）：",
             ]
             for i, (slug, display) in enumerate(models, start=1):
                 mark = " ✅" if active_slug and slug == active_slug else ""
-                lines.append(f"{i}. {display}  [{slug}]{mark}")
+                lines.append(f"{i}. {display}  [{_format_model_slug_hint(slug)}]{mark}")
             lines.append("")
-            lines.append("用法：/model 2  |  /model claude-sonnet-5-5-high  |  /model default")
-            lines.append("推理深度：/effort low|medium|high|xhigh|max|default")
+            lines.append("用法：/model 2  |  /model 关键词  |  /model default")
+            lines.append(f"推理深度：/effort {eff_choices}|default")
             return "\n".join(lines)
 
-        # Match by 1-based index
         chosen: tuple[str, str] | None = None
         if arg_clean.isdigit():
             idx = int(arg_clean)
@@ -520,50 +560,72 @@ class AgyQQBridgeService:
                 return f"⚠️ 模型序号超出范围（1~{len(models)}），请先发 /model 查看列表。"
         else:
             q = arg_clean.lower()
-            exact = [m for m in models if m[0].lower() == q or m[1].lower() == q]
+            exact = [
+                m
+                for m in models
+                if m[0].lower() == q or _format_model_slug_hint(m[0]).lower() == q or m[1].lower() == q
+            ]
             if len(exact) == 1:
                 chosen = exact[0]
             else:
-                partial = [m for m in models if q in m[0].lower() or q in m[1].lower()]
+                partial = [
+                    m
+                    for m in models
+                    if q in m[0].lower() or q in _format_model_slug_hint(m[0]).lower() or q in m[1].lower()
+                ]
                 if len(partial) == 1:
                     chosen = partial[0]
                 elif len(partial) > 1:
                     lines = [f"🔍 匹配到多个包含 '{arg_clean}' 的模型，请用完整名称或 /model 序号 指定："]
                     for m in partial[:10]:
                         idx_in_all = models.index(m) + 1
-                        lines.append(f"{idx_in_all}. {m[1]}  [{m[0]}]")
+                        lines.append(f"{idx_in_all}. {m[1]}  [{_format_model_slug_hint(m[0])}]")
                     return "\n".join(lines)
                 else:
-                    return f"⚠️ 未找到模型 '{arg_clean}'，请发 /model 查看当前账号可用模型列表。"
+                    return f"⚠️ 未找到模型 '{arg_clean}'，请发 /model 查看当前可用模型列表。"
 
         assert chosen is not None
         slug, display = chosen
-        persona_changed = await self.agy.set_model(openid, slug)
-        persona_lbl = self.agy.active_persona_label(openid)
+        persona_changed = await self.acp.set_model(openid, slug)
+        persona_lbl = self.acp.active_persona_label(openid)
+        hint = _format_model_slug_hint(slug)
         if persona_changed and persona_lbl:
             return (
-                f"✅ 已切换模型为：{display} [{slug}]\n"
+                f"✅ 已切换模型为：{display} [{hint}]\n"
                 f"🎭 已同步切换人设：{persona_lbl}（独立对话上下文，切回原模型也会保留各自记忆）"
             )
-        return f"✅ 已切换模型为：{display} [{slug}]\n（已保留当前对话上下文，下一条消息立即生效）"
+        return f"✅ 已切换模型为：{display} [{hint}]\n（已保留当前对话上下文，下一条消息立即生效）"
 
     async def _handle_effort_command(self, openid: str, arg: str) -> str:
-        allowed = ("low", "medium", "high", "xhigh", "max")
+        efforts = self.acp.available_efforts(openid)
+        allowed = [eid for eid, _ in efforts if eid]
+        allowed_str = " | ".join(allowed)
         val = arg.strip().lower()
         if not val:
-            cur = self.agy.effective_effort(openid) or "默认"
-            return f"🧠 当前推理深度：{cur}\n可设置：/effort low | medium | high | xhigh | max | default"
+            cur = self.acp.effective_effort(openid) or "默认"
+            return f"🧠 当前推理深度：{cur}\n可设置：/effort {allowed_str} | default"
         if val in ("default", "reset", "auto", "默认"):
-            await self.agy.set_effort(openid, "")
+            await self.acp.set_effort(openid, "")
             return "✅ 已恢复默认推理深度（下一条消息生效）。"
-        if val not in allowed:
-            return f"⚠️ 无效的推理深度 '{val}'，可选值：{', '.join(allowed)} 或 default。"
-        await self.agy.set_effort(openid, val)
-        return f"✅ 已将推理深度设为：{val}（保留当前对话上下文，下一条消息生效）。"
+        matched = next((eid for eid in allowed if eid.lower() == val), None)
+        if matched is None:
+            return f"⚠️ 无效的推理深度 '{val}'，当前后端可选值：{', '.join(allowed)} 或 default。"
+        await self.acp.set_effort(openid, matched)
+        return f"✅ 已将推理深度设为：{matched}（保留当前对话上下文，下一条消息生效）。"
 
-    async def _handle_usage_command(self, cli_cmd: str = "/usage") -> str:
+    async def _handle_usage_command(self, openid: str, cli_cmd: str = "/usage") -> str:
+        if not self.acp.supports_usage_cli:
+            ctx_usage = self.acp.get_context_usage(openid)
+            if ctx_usage:
+                used, size = ctx_usage
+                pct = (used / size * 100.0) if size > 0 else 0.0
+                return (
+                    f"ℹ️ 当前使用 {self.acp.backend_display_name} 后端，无 AGY 账号配额统计。\n"
+                    f"📊 当前会话上下文占用：{used:,} / {size:,} tokens（{pct:.1f}%）"
+                )
+            return f"ℹ️ 当前使用 {self.acp.backend_display_name} 后端，不支持 AGY 账号配额查询。"
         try:
-            rc, out, err = await self.agy.run_cli_oneshot(["-p", cli_cmd], timeout=25.0)
+            rc, out, err = await self.acp.run_cli_oneshot(["-p", cli_cmd], timeout=25.0)
         except Exception as exc:
             return f"⚠️ 查询 {cli_cmd} 失败：{exc}"
         if rc != 0 and not out:
@@ -590,22 +652,29 @@ class AgyQQBridgeService:
         head = parts[0].lower()
         rest = parts[1].strip() if len(parts) > 1 else ""
 
+        backend_lbl = self.acp.backend_display_name
         if head in ("/help", "help", "帮助"):
+            usage_line = (
+                "• /usage — 查看当前 AGY 模型配额\n"
+                if self.acp.supports_usage_cli
+                else "• /usage — 查看当前会话上下文占用（DSH）\n"
+            )
+            steer_note = "（对话中途随时可发消息插话引导）" if self.acp.supports_steering else ""
             return (
-                "🎮 MochiPaw × Antigravity (AGY) 助手\n"
-                "直接发自然语言即可控制模拟器、搜 PRTS 作业并自动抄作业（对话中途随时可发消息插话引导）！\n\n"
+                f"🎮 MochiPaw × {backend_lbl} 通用 ACP 助手\n"
+                f"直接发自然语言即可控制模拟器、搜 PRTS 作业并自动抄作业{steer_note}！\n\n"
                 "快捷指令（秒回不耗模型）：\n"
-                "• /model [序号|模型名|default] — 查看或热切换 AGY 模型\n"
-                "• /effort [low|medium|high|xhigh|default] — 调整推理深度\n"
+                f"• /model [序号|模型名|default] — 查看或热切换 {backend_lbl} 模型\n"
+                "• /effort [选项|default] — 调整推理深度\n"
                 "• /stream [on|off] — 开关 QQ 原生打字机流式回复\n"
                 "• /md [auto|native|image|text] — 切换 QQ Markdown 渲染模式\n"
-                "• /usage — 查看当前 AGY 模型配额\n"
-                "• /status — 查看后台挂机任务与 AGY 会话状态\n"
-                "• /stop — 立即中止当前后台 MAA 任务及正在运行的 AGY 轮次\n"
+                f"{usage_line}"
+                f"• /status — 查看后台挂机任务与 {backend_lbl} 会话状态\n"
+                f"• /stop — 立即中止当前后台 MAA 任务及正在运行的 {backend_lbl} 轮次\n"
                 "• /restart [force] — 优雅重启本服务（仅白名单管理员）\n"
-                "• /update [force] — 一键 git pull + 同步插件 + 自动重启（仅白名单管理员）\n"
-                "• /compact — 压缩当前 AGY 上下文以恢复秒回速度\n"
-                "• /new — 开启全新 AGY 对话（清除上下文）\n"
+                "• /update [force] — 一键 git pull + 自动同步 + 重启（仅白名单管理员）\n"
+                "• /compact — 压缩当前上下文以恢复秒回速度\n"
+                f"• /new — 开启全新 {backend_lbl} 对话（清除上下文）\n"
                 "• /help — 显示本帮助"
             )
         if head in ("/restart", "重启"):
@@ -651,26 +720,35 @@ class AgyQQBridgeService:
             self.qq.set_markdown_mode(arg_md)
             return f"✅ Markdown 渲染模式已切换为：{arg_md}"
         if head in ("/usage", "/credits"):
-            return await self._handle_usage_command(head)
+            return await self._handle_usage_command(msg.user_openid, head)
         if head in ("/status", "状态"):
             active = self.task_manager.active_task()
             recent = self.task_manager.list_recent(limit=2)
-            conv_id = self.agy.get_conversation_id(msg.user_openid) or "（尚未创建）"
-            keep_mode = "常驻热启动" if int(self.config.agy_bridge.idle_timeout_seconds) < 0 else f"空闲 {self.config.agy_bridge.idle_timeout_seconds}s 休眠"
-            proto_label = "ACP 随时插话" if self.agy.use_acp else "stream-json"
-            warm = f"热进程在线（{proto_label} / {keep_mode}）" if self.agy.is_process_warm(msg.user_openid) else f"待命（{proto_label} / {keep_mode}）"
-            cur_model = self.agy.effective_model(msg.user_openid) or "AGY 默认"
-            cur_effort = self.agy.effective_effort(msg.user_openid) or "默认"
+            conv_id = self.acp.get_conversation_id(msg.user_openid) or "（尚未创建）"
+            keep_mode = "常驻热启动" if int(self.config.acp_bridge.idle_timeout_seconds) < 0 else f"空闲 {self.config.acp_bridge.idle_timeout_seconds}s 休眠"
+            if self.acp.use_acp:
+                proto_label = "ACP 随时插话" if self.acp.supports_steering else "ACP 顺序执行"
+            else:
+                proto_label = "stream-json"
+            warm = f"热进程在线（{proto_label} / {keep_mode}）" if self.acp.is_process_warm(msg.user_openid) else f"待命（{proto_label} / {keep_mode}）"
+            cur_model_raw = self.acp.effective_model(msg.user_openid)
+            cur_model = _format_model_slug_hint(cur_model_raw) if cur_model_raw else f"{backend_lbl} 默认"
+            cur_effort = self.acp.effective_effort(msg.user_openid) or "默认"
             stream_lbl = "开启" if self.qq.effective_streaming_enabled else "关闭"
-            persona_lbl = self.agy.active_persona_label(msg.user_openid)
+            persona_lbl = self.acp.active_persona_label(msg.user_openid)
+            ctx_usage = self.acp.get_context_usage(msg.user_openid)
             lines = [
-                f"🧠 AGY 会话: {warm} | ID={conv_id[:12]}",
+                f"🧠 {backend_lbl} 会话: {warm} | ID={conv_id[:12]}",
                 f"🤖 当前模型: {cur_model} | 推理深度: {cur_effort} | 流式: {stream_lbl} | Markdown: {self.qq.effective_markdown_mode}",
             ]
+            if ctx_usage:
+                used, size = ctx_usage
+                pct = (used / size * 100.0) if size > 0 else 0.0
+                lines.append(f"📐 上下文占用: {used:,} / {size:,} tokens ({pct:.1f}%)")
             if persona_lbl:
                 lines.append(f"🎭 当前人设: {persona_lbl}")
             lines.append(
-                f"🔄 自动回调计数: {self._auto_callback_counts.get(msg.user_openid, 0)}/{self.config.agy_bridge.max_auto_callbacks}"
+                f"🔄 自动回调计数: {self._auto_callback_counts.get(msg.user_openid, 0)}/{self.config.acp_bridge.max_auto_callbacks}"
             )
             if active:
                 lines.append(f"⚙️ 运行中任务: [{active.task_id}] {active.name} ({active.status.value})")
@@ -681,21 +759,21 @@ class AgyQQBridgeService:
                 lines.append(f"🕘 最近任务: [{last['task_id']}] {last['name']} -> {last['status']}")
             return "\n".join(lines)
         if head in ("/stop", "停止"):
-            aborted_agy = await self.agy.abort(msg.user_openid)
+            aborted_acp = await self.acp.abort(msg.user_openid)
             stopped_task, task_msg = await self.task_manager.cancel_task()
             self._auto_callback_counts[msg.user_openid] = 0
             parts_msg = []
             if stopped_task:
                 parts_msg.append(task_msg)
-            if aborted_agy:
+            if aborted_acp:
                 parts_msg.append("已中止当前运行中的对话轮次。")
             if not parts_msg:
                 parts_msg.append("当前没有正在运行的后台任务或推理轮次。")
             return "⏹️ " + " ".join(parts_msg)
         if head in ("/new", "/reset", "新对话"):
-            await self.agy.reset(msg.user_openid)
+            await self.acp.reset(msg.user_openid)
             self._auto_callback_counts[msg.user_openid] = 0
-            return "✨ 已重置你的 AGY 对话上下文，下一条消息将开启全新会话。"
+            return f"✨ 已重置你的 {backend_lbl} 对话上下文，下一条消息将开启全新会话。"
         return None
 
     async def _handle_qq_message(self, msg: OfficialQQMessage) -> None:
@@ -771,9 +849,9 @@ class AgyQQBridgeService:
 
             # 4. Direct-push fallback if reverse-wakeup is disabled or circuit breaker tripped
             count = self._auto_callback_counts.get(openid, 0)
-            limit = max(0, int(self.config.agy_bridge.max_auto_callbacks))
-            if not self.config.agy_bridge.reverse_wakeup_enabled or count >= limit:
-                reason = "已触发连续自动回调熔断保护" if count >= limit and self.config.agy_bridge.reverse_wakeup_enabled else "反向回调已关闭"
+            limit = max(0, int(self.config.acp_bridge.max_auto_callbacks))
+            if not self.config.acp_bridge.reverse_wakeup_enabled or count >= limit:
+                reason = "已触发连续自动回调熔断保护" if count >= limit and self.config.acp_bridge.reverse_wakeup_enabled else "反向回调已关闭"
                 summary_msg = (
                     f"📢 后台任务完成（{reason}，直接汇报）：\n"
                     f"{record.result_summary or record.error or record.status.value}"
@@ -847,7 +925,7 @@ class AgyQQBridgeService:
     ) -> None:
         # In ACP mode, user messages steer the live conversation immediately without waiting on a per-user lock;
         # background callbacks still serialize politely so they never interrupt an active user turn.
-        if self.agy.supports_steering and not is_callback:
+        if self.acp.supports_steering and not is_callback:
             await self._execute_locked_agy_turn(
                 user_openid=user_openid,
                 prompt=prompt,
@@ -904,7 +982,7 @@ class AgyQQBridgeService:
             if stream is not None and self._active_turn_token == my_token:
                 await stream.update(full_text)
 
-        hint_delay = int(self.config.agy_bridge.progress_hint_seconds)
+        hint_delay = int(self.config.acp_bridge.progress_hint_seconds)
         if not is_callback and hint_delay > 0:
             async def _send_progress_hint() -> None:
                 try:
@@ -927,7 +1005,7 @@ class AgyQQBridgeService:
             hint_task = asyncio.create_task(_send_progress_hint(), name=f"qq:hint:{user_openid[:8]}")
 
         try:
-            result = await self.agy.ask(
+            result = await self.acp.ask(
                 user_openid,
                 prompt,
                 allow_steer=allow_steer,
@@ -935,7 +1013,7 @@ class AgyQQBridgeService:
                 on_text=_on_text if stream is not None else None,
             )
         except Exception as exc:
-            logger.exception("AGY turn execution failed for openid=%s", user_openid)
+            logger.exception("%s turn execution failed for openid=%s", self.acp.backend_display_name, user_openid)
             if stream is not None:
                 if stream.has_sent_chunks:
                     await stream.complete()
@@ -944,7 +1022,7 @@ class AgyQQBridgeService:
             if self._active_turn_token == my_token:
                 await self.qq.send_c2c_text(
                     user_openid,
-                    f"⚠️ 唤起 AGY 执行失败：{type(exc).__name__}: {exc}",
+                    f"⚠️ 唤起 {self.acp.backend_display_name} 执行失败：{type(exc).__name__}: {exc}",
                     reply_msg_id=reply_msg_id,
                 )
             return
@@ -1040,3 +1118,6 @@ class AgyQQBridgeService:
                     await self.qq.send_c2c_image_file(user_openid, p, reply_msg_id=reply_msg_id)
                 except Exception as exc:
                     logger.warning("Failed to auto-send settlement screenshot %s: %s", p, exc)
+
+
+AgyQQBridgeService = AcpQQBridgeService

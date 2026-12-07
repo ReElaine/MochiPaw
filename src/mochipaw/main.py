@@ -12,7 +12,7 @@ from typing import Callable
 
 from mochipaw.bot.onebot_v11 import IncomingQQMessage, OneBotV11Server, download_qq_images
 from mochipaw.bot.router import MessageRouter
-from mochipaw.bridge.agy_runner import resolve_agy_binary
+from mochipaw.bridge.acp_runner import resolve_agy_binary, resolve_dsh_command
 from mochipaw.bridge.lifecycle import (
     ENV_SUPERVISED,
     EXIT_CODE_RESTART,
@@ -20,7 +20,7 @@ from mochipaw.bridge.lifecycle import (
     spawn_detached_relaunch,
 )
 from mochipaw.bridge.plugin_installer import install_agy_plugin
-from mochipaw.bridge.service import AgyQQBridgeService
+from mochipaw.bridge.service import AcpQQBridgeService
 from mochipaw.config import AppConfig, load_config
 from mochipaw.core.agent import GameAgent
 from mochipaw.core.registry import ToolRegistry
@@ -163,9 +163,16 @@ def run_check(config: AppConfig) -> int:
     print(f"Access Token : {'已配置' if config.onebot.access_token else '未配置（建议设置强随机 Token）'}")
     print(f"QQ 白名单    : users={config.onebot.allowed_users}, groups={config.onebot.allowed_groups}")
     print(f"QQ 官方 Bot  : app_id={'已配置' if config.qq_official.app_id else '未配置'}, sandbox={config.qq_official.sandbox}, allowed_openids={config.qq_official.allowed_openids}")
-    agy_path = resolve_agy_binary(config.agy_bridge.agy_bin)
-    agy_found = Path(agy_path).is_file() or (agy_path != config.agy_bridge.agy_bin)
-    print(f"AGY CLI      : {agy_path} ({'OK' if agy_found else '未找到，请先安装 agy CLI'})")
+    backend = (config.acp_bridge.backend or "agy").strip().lower() or "agy"
+    print(f"ACP 后端     : {backend}")
+    if backend == "dsh":
+        dsh_cmd = resolve_dsh_command(config.acp_bridge.dsh_bin, profile=config.acp_bridge.dsh_profile)
+        dsh_found = Path(dsh_cmd[0]).is_file() or (dsh_cmd[0] != config.acp_bridge.dsh_bin and dsh_cmd[0] != "cmd.exe")
+        print(f"DSH CLI      : {' '.join(dsh_cmd)} ({'OK' if dsh_found else '未找到，请先安装 @deepseek-ai/dsh'})")
+    else:
+        agy_path = resolve_agy_binary(config.acp_bridge.agy_bin)
+        agy_found = Path(agy_path).is_file() or (agy_path != config.acp_bridge.agy_bin)
+        print(f"AGY CLI      : {agy_path} ({'OK' if agy_found else '未找到，请先安装 agy CLI'})")
     skland_status = (
         "已配置 (cred,token)"
         if config.arknights.skland_cred
@@ -241,13 +248,13 @@ def _resolve_venv_python() -> str:
     return sys.executable
 
 
-async def run_agy_qq(config: AppConfig, config_path: Path | str = "config.yaml") -> int:
-    service = AgyQQBridgeService(config=config, config_path=config_path)
+async def run_acp_qq(config: AppConfig, config_path: Path | str = "config.yaml") -> int:
+    service = AcpQQBridgeService(config=config, config_path=config_path)
     await service.start()
     try:
         await service.wait_until_stopped()
     except (KeyboardInterrupt, asyncio.CancelledError):
-        logger.info("Received stop signal; shutting down AGY-QQ bridge...")
+        logger.info("Received stop signal; shutting down ACP-QQ bridge...")
     finally:
         await service.stop()
 
@@ -255,13 +262,16 @@ async def run_agy_qq(config: AppConfig, config_path: Path | str = "config.yaml")
         if is_running_under_supervisor():
             logger.info("Exiting worker with restart code %d for supervisor respawn.", EXIT_CODE_RESTART)
             return EXIT_CODE_RESTART
-        relaunch_cmd = [_resolve_venv_python(), "-m", "mochipaw", "agy-qq", "-c", str(config_path)]
+        relaunch_cmd = [_resolve_venv_python(), "-m", "mochipaw", "acp-qq", "-c", str(config_path)]
         if config.arknights.mock_mode:
             relaunch_cmd.append("--mock")
         logger.info("No outer supervisor detected; spawning detached relaunch helper.")
         spawn_detached_relaunch(relaunch_cmd, cwd=Path.cwd(), delay_seconds=2.0)
         return 0
     return 0
+
+
+run_agy_qq = run_acp_qq
 
 
 def run_supervised_worker(
@@ -324,12 +334,12 @@ def main(argv: list[str] | None = None) -> int:
                 pass
     parser = argparse.ArgumentParser(
         prog="mochipaw",
-        description="MochiPaw — 通用游戏自动化 MCP Server、AGY × 官方 QQ Bot 桥接与 OneBot v11 助手",
+        description="MochiPaw — 通用游戏自动化 MCP Server、ACP (AGY / DSH) × 官方 QQ Bot 桥接与 OneBot v11 助手",
     )
     parser.add_argument(
         "command",
-        choices=["mcp", "agy-qq", "install-agy-plugin", "serve", "cli", "check"],
-        help="agy-qq: 启动常驻官方 QQ Bot + 本地 HTTP MCP + 按需唤起 agy 桥接（含反向回调）; install-agy-plugin: 安装 AGY 插件并写入 CLI MCP 权限; mcp: 启动通用 MCP Server; serve: 独立 OneBot v11; cli: 本地调试; check: 环境自检",
+        choices=["mcp", "acp-qq", "agy-qq", "install-agy-plugin", "serve", "cli", "check"],
+        help="acp-qq (兼容别名 agy-qq): 启动常驻官方 QQ Bot + 本地 HTTP MCP + 通用 ACP 桥接 (AGY/DSH); install-agy-plugin: 安装 AGY 插件并写入 CLI MCP 权限; mcp: 启动通用 MCP Server; serve: 独立 OneBot v11; cli: 本地调试; check: 环境自检",
     )
     parser.add_argument(
         "-c",
@@ -364,9 +374,14 @@ def main(argv: list[str] | None = None) -> int:
         help="仅用于 install-agy-plugin：跳过自动向 ~/.gemini/antigravity-cli/settings.json 写入 MCP 白名单",
     )
     parser.add_argument(
+        "--only-when-agy",
+        action="store_true",
+        help="仅用于 install-agy-plugin：当 acp_bridge.backend 不是 agy（例如 dsh）时跳过安装并正常返回",
+    )
+    parser.add_argument(
         "--no-supervisor",
         action="store_true",
-        help="仅用于 agy-qq / serve：直接单进程运行，不启用内置自重启守护循环",
+        help="仅用于 acp-qq / agy-qq / serve：直接单进程运行，不启用内置自重启守护循环",
     )
     args = parser.parse_args(argv)
 
@@ -385,6 +400,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "check":
         return run_check(config)
     if args.command == "install-agy-plugin":
+        if args.only_when_agy and config.acp_bridge.backend != "agy":
+            print(f"[SKIP] 当前 acp_bridge.backend={config.acp_bridge.backend}，无需安装 AGY 插件。")
+            return 0
         info = install_agy_plugin(
             config=config,
             config_path=config_path,
@@ -397,10 +415,10 @@ def main(argv: list[str] | None = None) -> int:
             if info["added_permissions"]:
                 print(f"     新增放行规则: {', '.join(info['added_permissions'])}")
         return 0
-    if args.command == "agy-qq":
+    if args.command in ("acp-qq", "agy-qq"):
         if not args.no_supervisor and not is_running_under_supervisor():
-            return run_supervised_worker("agy-qq", config_path=config_path, mock=args.mock)
-        return asyncio.run(run_agy_qq(config, config_path=config_path))
+            return run_supervised_worker("acp-qq", config_path=config_path, mock=args.mock)
+        return asyncio.run(run_acp_qq(config, config_path=config_path))
     if args.command == "mcp":
         asyncio.run(
             run_mcp(

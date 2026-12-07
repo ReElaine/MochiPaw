@@ -266,7 +266,7 @@ class MessageRouter:
                 return AgentReply(text="❌ 未定位到 Git 仓库根目录，无法执行 /update。")
 
             self._restart_in_progress = True
-            res = await run_git_pull_ff_only(repo_root, proxy_url=self.config.agy_bridge.proxy_url, timeout=60.0)
+            res = await run_git_pull_ff_only(repo_root, proxy_url=self.config.acp_bridge.proxy_url, timeout=60.0)
             if not res.ok:
                 self._restart_in_progress = False
                 return AgentReply(text=f"❌ 拉取更新失败，已中止更新：\n{res.error_output[:1200]}")
@@ -285,7 +285,7 @@ class MessageRouter:
 
             deps_note = ""
             if res.deps_changed:
-                _, deps_note = await sync_dependencies_if_needed(repo_root, proxy_url=self.config.agy_bridge.proxy_url)
+                _, deps_note = await sync_dependencies_if_needed(repo_root, proxy_url=self.config.acp_bridge.proxy_url)
 
             lines = [f"⬆️ 已拉取最新代码（{res.old_commit} → {res.new_commit}）："]
             if res.commits_summary:

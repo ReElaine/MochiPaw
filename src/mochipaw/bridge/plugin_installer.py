@@ -59,9 +59,9 @@ def install_agy_plugin(
 
     # Generate mcp_config.json matching the chosen transport mode
     if mode == "http":
-        host = config.agy_bridge.mcp_host or "127.0.0.1"
-        port = int(config.agy_bridge.mcp_port or 8765)
-        path = config.agy_bridge.mcp_path or "/mcp"
+        host = config.acp_bridge.mcp_host or "127.0.0.1"
+        port = int(config.acp_bridge.mcp_port or 8765)
+        path = config.acp_bridge.mcp_path or "/mcp"
         mcp_cfg: dict[str, Any] = {
             "mcpServers": {
                 "mochipaw": {

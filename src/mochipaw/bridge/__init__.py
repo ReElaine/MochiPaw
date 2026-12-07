@@ -1,4 +1,11 @@
-from mochipaw.bridge.agy_runner import AgyRunner, AgyTurnResult
-from mochipaw.bridge.service import AgyQQBridgeService
+from mochipaw.bridge.acp_runner import AcpRunner, AcpTurnResult, AgyRunner, AgyTurnResult
+from mochipaw.bridge.service import AcpQQBridgeService, AgyQQBridgeService
 
-__all__ = ["AgyRunner", "AgyTurnResult", "AgyQQBridgeService"]
+__all__ = [
+    "AcpRunner",
+    "AcpTurnResult",
+    "AcpQQBridgeService",
+    "AgyRunner",
+    "AgyTurnResult",
+    "AgyQQBridgeService",
+]

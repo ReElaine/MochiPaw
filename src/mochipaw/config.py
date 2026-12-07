@@ -131,8 +131,12 @@ class QQOfficialConfig:
 
 
 @dataclass
-class AgyBridgeConfig:
+class AcpBridgeConfig:
+    backend: str = "agy"  # "agy" (Antigravity CLI) or "dsh" (DeepSeek Harness ACP)
     agy_bin: str = "agy"
+    dsh_bin: str = "dsh"
+    dsh_profile: str = "acp"
+    dsh_patch: str = ""  # Optional extra Cordis YAML patch file for DSH (--patch)
     protocol: str = "acp"  # "acp" (live mid-turn steering + hot model switch) or "stream-json"
     workdir: str = "."
     proxy_url: str = "auto"  # "auto" (read Windows system proxy), explicit URL, or "none"
@@ -150,8 +154,11 @@ class AgyBridgeConfig:
     mcp_token: str = ""
     reverse_wakeup_enabled: bool = True
     max_auto_callbacks: int = 8
-    sessions_file: str = r"data\agy_sessions.json"
+    sessions_file: str = r"data\acp_sessions.json"
     personas: dict[str, str] = field(default_factory=dict)  # e.g. {"gemini": "personas/gemini.md", "claude": "personas/claude.md"}
+
+
+AgyBridgeConfig = AcpBridgeConfig
 
 
 @dataclass
@@ -161,15 +168,48 @@ class RuntimeConfig:
     log_level: str = "INFO"
 
 
-@dataclass
+@dataclass(init=False)
 class AppConfig:
     llm: LLMConfig = field(default_factory=LLMConfig)
     onebot: OneBotConfig = field(default_factory=OneBotConfig)
     qq_official: QQOfficialConfig = field(default_factory=QQOfficialConfig)
-    agy_bridge: AgyBridgeConfig = field(default_factory=AgyBridgeConfig)
+    acp_bridge: AcpBridgeConfig = field(default_factory=AcpBridgeConfig)
     emulator: EmulatorConfig = field(default_factory=EmulatorConfig)
     arknights: ArknightsConfig = field(default_factory=ArknightsConfig)
     runtime: RuntimeConfig = field(default_factory=RuntimeConfig)
+
+    def __init__(
+        self,
+        llm: LLMConfig | None = None,
+        onebot: OneBotConfig | None = None,
+        qq_official: QQOfficialConfig | None = None,
+        acp_bridge: AcpBridgeConfig | None = None,
+        emulator: EmulatorConfig | None = None,
+        arknights: ArknightsConfig | None = None,
+        runtime: RuntimeConfig | None = None,
+        *,
+        agy_bridge: AcpBridgeConfig | None = None,
+    ) -> None:
+        self.llm = llm if llm is not None else LLMConfig()
+        self.onebot = onebot if onebot is not None else OneBotConfig()
+        self.qq_official = qq_official if qq_official is not None else QQOfficialConfig()
+        if acp_bridge is not None:
+            self.acp_bridge = acp_bridge
+        elif agy_bridge is not None:
+            self.acp_bridge = agy_bridge
+        else:
+            self.acp_bridge = AcpBridgeConfig()
+        self.emulator = emulator if emulator is not None else EmulatorConfig()
+        self.arknights = arknights if arknights is not None else ArknightsConfig()
+        self.runtime = runtime if runtime is not None else RuntimeConfig()
+
+    @property
+    def agy_bridge(self) -> AcpBridgeConfig:
+        return self.acp_bridge
+
+    @agy_bridge.setter
+    def agy_bridge(self, value: AcpBridgeConfig) -> None:
+        self.acp_bridge = value
 
     def ensure_directories(self) -> None:
         Path(self.runtime.data_dir).mkdir(parents=True, exist_ok=True)
@@ -226,16 +266,31 @@ def load_config(
     if "client_secret" in qq_raw and qq_raw["client_secret"] is not None:
         qq_raw["client_secret"] = str(qq_raw["client_secret"]).strip()
 
-    agy_raw = dict(expanded.get("agy_bridge") or {})
-    if "personas" in agy_raw:
-        if isinstance(agy_raw["personas"], dict):
-            agy_raw["personas"] = {
+    legacy_agy = expanded.get("agy_bridge")
+    modern_acp = expanded.get("acp_bridge")
+    bridge_raw: dict[str, Any] = {}
+    if isinstance(legacy_agy, dict):
+        bridge_raw.update(legacy_agy)
+    if isinstance(modern_acp, dict):
+        bridge_raw.update(modern_acp)
+
+    backend = str(bridge_raw.get("backend") or "agy").strip().lower() or "agy"
+    if backend not in ("agy", "dsh"):
+        raise ValueError(f"Unsupported acp_bridge.backend: {backend!r} (expected 'agy' or 'dsh').")
+    bridge_raw["backend"] = backend
+    for key in ("agy_bin", "dsh_bin", "dsh_profile", "dsh_patch", "protocol", "workdir", "proxy_url", "model", "effort", "mode"):
+        if key in bridge_raw and bridge_raw[key] is not None:
+            bridge_raw[key] = str(bridge_raw[key]).strip()
+
+    if "personas" in bridge_raw:
+        if isinstance(bridge_raw["personas"], dict):
+            bridge_raw["personas"] = {
                 str(k).strip().lower(): str(v).strip()
-                for k, v in agy_raw["personas"].items()
+                for k, v in bridge_raw["personas"].items()
                 if str(k).strip() and str(v).strip()
             }
         else:
-            agy_raw.pop("personas", None)
+            bridge_raw.pop("personas", None)
 
     ark_raw = dict(expanded.get("arknights") or {})
     for secret_key in ("skland_cred", "skland_sign_token", "skland_hg_token", "skland_uid", "skland_channel", "default_uploader_id"):
@@ -246,7 +301,7 @@ def load_config(
         llm=_construct(LLMConfig, expanded.get("llm")),
         onebot=_construct(OneBotConfig, onebot_raw),
         qq_official=_construct(QQOfficialConfig, qq_raw),
-        agy_bridge=_construct(AgyBridgeConfig, agy_raw),
+        acp_bridge=_construct(AcpBridgeConfig, bridge_raw),
         emulator=_construct(EmulatorConfig, expanded.get("emulator")),
         arknights=_construct(ArknightsConfig, ark_raw),
         runtime=_construct(RuntimeConfig, expanded.get("runtime")),

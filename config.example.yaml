@@ -68,7 +68,7 @@ arknights:
   copilot_cache_dir: "data\\copilots"
   # 是否自动检测桌面版 MAA.exe 运行冲突（防止与 Windows 定时任务抢模拟器）
   guard_maa_gui_process: true
-  # 启动 MCP Server 时是否静默自动热更新 MAA 游戏资源（默认 false，可按需通过 arknights_update_maa 工具触发）
+  # 启动 MCP Server 时是否静默自动热更新 MAA 游戏资源（默认 false，可按需通过 arknights_maa_update 工具触发）
   auto_update_resource_on_startup: false
 
   # --- 干员培养规划闭环（森空岛实时练度与仓库 / 国服解包 / 企鹅物流） ---
@@ -97,7 +97,7 @@ runtime:
   screenshot_dir: "data\\screenshots"
   log_level: "INFO"
 
-# 官方 QQ 机器人（WebSocket 私聊 C2C 模式，配合 mochipaw agy-qq 使用）
+# 官方 QQ 机器人（WebSocket 私聊 C2C 模式，配合 mochipaw acp-qq 使用）
 qq_official:
   # 在 QQ 开放平台 -> 开发管理中获取（也可用环境变量 QQ_BOT_APP_ID / QQ_BOT_CLIENT_SECRET）
   app_id: "${QQ_BOT_APP_ID:-}"
@@ -125,44 +125,53 @@ qq_official:
   # 流式刷新节流间隔（毫秒，官方建议 >= 500，最低 300）
   stream_throttle_ms: 500
 
-# Antigravity CLI (agy) 常驻热启动 + 本地 HTTP MCP + 后台任务反向回调配置
-agy_bridge:
+# 通用 ACP Agent 常驻热启动 + 本地 HTTP MCP + 后台任务反向回调配置（支持 AGY / DSH 双后端；兼容旧版 agy_bridge 配置节）
+acp_bridge:
+  # ACP 后端类型："agy"（Antigravity CLI）或 "dsh"（DeepSeek Harness `dsh --profile acp`）
+  backend: "agy"
   # agy 可执行文件（留 "agy" 会自动查找 PATH 及 %LOCALAPPDATA%\agy\bin\agy.exe）
   agy_bin: "agy"
-  # 通信协议："acp"（默认，支持随时中途插话引导、不重启热切模型与快速取消）或 "stream-json"
+  # dsh 可执行文件（留 "dsh" 会自动查找 PATH 及 %APPDATA%\npm\dsh.cmd，并直连 Node 进程）
+  dsh_bin: "dsh"
+  # DSH 启动使用的 profile（默认 "acp"）
+  dsh_profile: "acp"
+  # 可选：追加给 DSH 的额外 Cordis YAML patch 文件路径（--patch）
+  dsh_patch: ""
+  # AGY 通信协议："acp"（默认，支持随时中途插话引导、不重启热切模型与快速取消）或 "stream-json"；DSH 后端固定使用标准 ACP
   protocol: "acp"
-  # agy 启动时的工作目录（建议设为 MochiPaw 项目根目录）
+  # Agent 启动时的工作目录（建议设为 MochiPaw 项目根目录）
   workdir: "."
   # 代理配置："auto" 自动读取 Windows 系统代理（同时保证 127.0.0.1 本地 MCP 不走代理）；也可手填 "http://127.0.0.1:7897" 或 "none"
   proxy_url: "auto"
-  # 可选：固定模型 slug（留空使用 agy 默认模型，例如 gemini-3.6-pro 等，运行 agy models 查看）
+  # 可选：固定模型（AGY 填 slug 如 gemini-4-neon-high；DSH 可填模型名如 deepseek-v4-pro 或 JSON 值；留空用后端默认模型）
   model: ""
-  # 可选：推理深度（low / medium / high / xhigh / max）
+  # 可选：推理深度（AGY: low/medium/high/xhigh/max；DSH: off/low/high/max）
   effort: ""
-  # agy 执行模式（推荐 auto，配合 install-agy-plugin 自动写入 mcp(mochipaw/*) 白名单）
+  # AGY 执行模式（推荐 auto，配合 install-agy-plugin 自动写入 mcp(mochipaw/*) 白名单；DSH 不使用此项）
   mode: "auto"
-  # 是否跳过所有权限检查（不推荐，默认 false；建议仅用 permissions.allow 白名单）
+  # AGY 是否跳过所有权限检查（不推荐，默认 false；DSH 会在桥接层自动批准来自本地 MCP 的权限请求）
   dangerously_skip_permissions: false
-  # agy 热进程保活策略（秒）：-1（默认，一直保持热启动挂着，零冷启动）；0（单轮用完即关）；>0（空闲 N 秒后休眠）
+  # 热进程保活策略（秒）：-1（默认，一直保持热启动挂着，零冷启动）；0（单轮用完即关）；>0（空闲 N 秒后休眠）
   idle_timeout_seconds: -1
-  # 启动 QQ 桥接服务时是否立即预热拉起 agy 热进程（默认 true）
+  # 启动 QQ 桥接服务时是否立即预热拉起 ACP 热进程（默认 true）
   prewarm_on_startup: true
   # 单轮思考/调工具超过多少秒未完成时自动给 QQ 发一条轻量进度提示（默认 0 关闭，避免出戏）
   progress_hint_seconds: 0
-  # 单轮 agy 回复最大等待时间（秒）
+  # 单轮 Agent 回复最大等待时间（秒）
   turn_timeout_seconds: 600
-  # 常驻本地 Streamable HTTP MCP 监听配置（供 agy 零冷启动连接并持久化后台 MAA 任务）
+  # 常驻本地 Streamable HTTP MCP 监听配置（供 ACP Agent 零冷启动连接并持久化后台 MAA 任务）
   mcp_host: "127.0.0.1"
   mcp_port: 8765
   mcp_path: "/mcp"
   mcp_token: ""
-  # 后台任务（抄作业/日常）结束时，若 agy 未在 task_wait 中等待，则自动反向唤起 agy 验图并汇报/续推
+  # 后台任务（抄作业/日常）结束时，若 Agent 未在 task_manage(wait) 中等待，则自动反向唤起汇报/续推
   reverse_wakeup_enabled: true
   # 熔断上限：无用户新指令时最多连续自动反向唤起次数（每次用户发新消息重置）
   max_auto_callbacks: 8
-  # 会话持久化文件（记录 openid -> agy conversation_id）
-  sessions_file: "data\\agy_sessions.json"
-  # 按模型家族动态切换人设提示词（ACP 模式下自动注入 _meta.antigravity.systemPrompt.append，跨人设自动隔离会话不串戏）
+  # 会话持久化文件（自动兼容并迁入旧版 data\agy_sessions.json，且按后端与人设自动隔离会话）
+  sessions_file: "data\\acp_sessions.json"
+  # 按模型家族/关键词自动切换人设提示词（支持 AGY 私有 systemPrompt 与 DSH 临时 --patch personaPrefix 注入）
   personas:
     gemini: "personas\\gemini.md"
     claude: "personas\\claude.md"
+    # deepseek: "personas\\gemini.md"

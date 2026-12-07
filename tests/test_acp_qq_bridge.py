@@ -12,10 +12,15 @@ from urllib.parse import urlsplit
 import websockets
 
 from mochipaw.bot.qq_official import INTENT_GROUP_AND_C2C_EVENT, OP_DISPATCH, OP_HELLO, OP_IDENTIFY
+from mochipaw.bridge.acp_runner import (
+    AcpRunner,
+    parse_acp_config_options,
+    resolve_dsh_command,
+)
 from mochipaw.bridge.agy_runner import AgyRunner, build_agy_subprocess_env, parse_windows_proxy_server
 from mochipaw.bridge.plugin_installer import install_agy_plugin
-from mochipaw.bridge.service import AgyQQBridgeService
-from mochipaw.config import AgyBridgeConfig, AppConfig, ArknightsConfig, QQOfficialConfig, RuntimeConfig
+from mochipaw.bridge.service import AcpQQBridgeService, AgyQQBridgeService
+from mochipaw.config import AcpBridgeConfig, AgyBridgeConfig, AppConfig, ArknightsConfig, QQOfficialConfig, RuntimeConfig
 from mochipaw.core.task_manager import TaskRecord
 from mochipaw.core.types import SessionContext
 
@@ -1374,6 +1379,7 @@ for raw in sys.stdin:
                     deps_sync_override=_fake_deps,
                 )
                 await svc.start()
+                await asyncio.wait_for(platform.ws_ready.wait(), timeout=5.0)
                 try:
                     await asyncio.wait_for(platform.ws_ready.wait(), timeout=5.0)
 
@@ -1654,6 +1660,7 @@ for raw in sys.stdin:
 
                 svc = AgyQQBridgeService(cfg, agy_command_override=[sys.executable, str(mock_script)])
                 await svc.start()
+                await asyncio.wait_for(platform.ws_ready.wait(), timeout=5.0)
                 try:
                     await asyncio.wait_for(platform.ws_ready.wait(), timeout=5.0)
 
@@ -1776,6 +1783,400 @@ for raw in sys.stdin:
                     self.assertNotIn("/downloads/evil_exe", platform.download_requests)
                     # No new files saved to disk for rejected attachments
                     self.assertEqual(set(inbound_dir.iterdir()), files_before)
+                finally:
+                    await svc.stop()
+            finally:
+                await platform.stop()
+
+    def test_resolve_dsh_command_and_parse_acp_config_options(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Parse grouped DSH configOptions (models + reasoning_effort)
+            raw_opts = [
+                {
+                    "id": "model",
+                    "name": "Model",
+                    "category": "model",
+                    "type": "select",
+                    "currentValue": '["deepseek-official","deepseek-v4-flash"]',
+                    "options": [
+                        {
+                            "group": "deepseek-official",
+                            "name": "DeepSeek",
+                            "options": [
+                                {"value": '["deepseek-official","deepseek-v4-flash"]', "name": "deepseek-v4-flash"},
+                                {"value": '["deepseek-official","deepseek-v4-pro"]', "name": "DeepSeek-V4-Pro"},
+                            ],
+                        },
+                        {
+                            "group": "deepseek-account",
+                            "name": "DeepSeek Account",
+                            "options": [
+                                {"value": '["deepseek-account","deepseek-v4-pro"]', "name": "DeepSeek-V4-Pro"},
+                            ],
+                        },
+                    ],
+                },
+                {
+                    "id": "reasoning_effort",
+                    "name": "Reasoning effort",
+                    "category": "thought_level",
+                    "type": "select",
+                    "currentValue": "high",
+                    "options": [
+                        {"value": "off", "name": "Off"},
+                        {"value": "low", "name": "Low"},
+                        {"value": "high", "name": "High"},
+                        {"value": "max", "name": "Max"},
+                    ],
+                },
+            ]
+            parsed = parse_acp_config_options(raw_opts)
+            self.assertEqual(parsed["model_config_id"], "model")
+            self.assertEqual(parsed["current_model"], '["deepseek-official","deepseek-v4-flash"]')
+            self.assertEqual(len(parsed["models"]), 3)
+            self.assertIn(('["deepseek-official","deepseek-v4-pro"]', "DeepSeek-V4-Pro (DeepSeek)"), parsed["models"])
+            self.assertIn(('["deepseek-account","deepseek-v4-pro"]', "DeepSeek-V4-Pro (DeepSeek Account)"), parsed["models"])
+            self.assertEqual(parsed["effort_config_id"], "reasoning_effort")
+            self.assertEqual(parsed["current_effort"], "high")
+            self.assertEqual([e[0] for e in parsed["efforts"]], ["off", "low", "high", "max"])
+
+            # Fake npm layout on Windows: dsh.cmd + sibling node.exe + node_modules/@deepseek-ai/dsh/lib/bin.js
+            if sys.platform.startswith("win"):
+                npm_dir = root / "npm"
+                bin_js = npm_dir / "node_modules" / "@deepseek-ai" / "dsh" / "lib" / "bin.js"
+                bin_js.parent.mkdir(parents=True)
+                bin_js.write_text("// stub", encoding="utf-8")
+                node_exe = npm_dir / "node.exe"
+                node_exe.write_text("stub", encoding="utf-8")
+                dsh_cmd = npm_dir / "dsh.cmd"
+                dsh_cmd.write_text("@echo off", encoding="utf-8")
+
+                argv = resolve_dsh_command(str(dsh_cmd), profile="acp", extra_patches=["p1.yml"])
+                self.assertEqual(
+                    argv,
+                    [str(node_exe.resolve()), str(bin_js.resolve()), "--profile", "acp", "--patch", "p1.yml"],
+                )
+
+    async def test_sessions_migration_from_agy_sessions_and_backend_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            legacy_file = root / "agy_sessions.json"
+            new_file = root / "acp_sessions.json"
+            legacy_file.write_text(
+                json.dumps(
+                    {
+                        "conversations": {"USER1": "agy-conv-1", "USER1::persona:claude": "agy-conv-claude"},
+                        "models": {"USER1": "claude-sonnet-5-5-high"},
+                        "efforts": {"USER1": "high"},
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+
+            agy_cfg = AcpBridgeConfig(backend="agy", sessions_file=str(new_file))
+            agy_runner = AcpRunner(agy_cfg)
+            self.assertEqual(agy_runner.get_conversation_id("USER1"), "agy-conv-1")
+            self.assertEqual(agy_runner.effective_model("USER1"), "claude-sonnet-5-5-high")
+            self.assertEqual(agy_runner.known_session_keys(), ["USER1"])
+
+            # DSH backend sees the migrated session file but isolates its own conversations/models/efforts
+            dsh_cfg = AcpBridgeConfig(backend="dsh", prewarm_on_startup=False, sessions_file=str(new_file))
+            dsh_runner = AcpRunner(dsh_cfg)
+            self.assertIsNone(dsh_runner.get_conversation_id("USER1"))
+            self.assertEqual(dsh_runner.effective_model("USER1"), "")
+            dsh_runner._conversations[dsh_runner._conv_storage_key("USER1", "deepseek")] = "dsh-conv-99"
+            await dsh_runner.set_model("USER1", '["deepseek-official","deepseek-v4-pro"]')
+            await dsh_runner.set_effort("USER1", "max")
+            # Persisted under ::backend:dsh without disturbing legacy AGY keys
+            saved = json.loads(new_file.read_text(encoding="utf-8"))
+            self.assertEqual(saved["conversations"]["USER1"], "agy-conv-1")
+            self.assertEqual(saved["models"]["USER1"], "claude-sonnet-5-5-high")
+            self.assertIn("USER1::backend:dsh", saved["models"])
+            self.assertEqual(AcpRunner(agy_cfg).get_conversation_id("USER1"), "agy-conv-1")
+
+    async def test_dsh_acp_bridge_end_to_end_mcp_permission_models_and_callback(self) -> None:
+        mock_dsh_acp_script = r'''
+import json, sys, urllib.request, uuid
+if hasattr(sys.stdin, "reconfigure"):
+    sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+args = sys.argv[1:]
+profile = args[args.index("--profile") + 1] if "--profile" in args else ""
+patches = [args[i + 1] for i, a in enumerate(args) if a == "--patch" and i + 1 < len(args)]
+patch_contents = []
+for p in patches:
+    try:
+        with open(p, encoding="utf-8") as fh:
+            patch_contents.append(fh.read())
+    except Exception:
+        patch_contents.append("")
+
+mcp_url = ""
+cur_model = '["deepseek-official","deepseek-v4-flash"]'
+cur_effort = "high"
+sessions = {}
+closed_sessions = []
+
+def _config_options():
+    return [
+        {
+            "id": "model",
+            "name": "Model",
+            "category": "model",
+            "type": "select",
+            "currentValue": cur_model,
+            "options": [
+                {
+                    "group": "deepseek-official",
+                    "name": "DeepSeek",
+                    "options": [
+                        {"value": '["deepseek-official","deepseek-v4-flash"]', "name": "DeepSeek-V4-Flash"},
+                        {"value": '["deepseek-official","deepseek-v4-pro"]', "name": "DeepSeek-V4-Pro"},
+                    ],
+                },
+            ],
+        },
+        {
+            "id": "reasoning_effort",
+            "name": "Reasoning effort",
+            "category": "thought_level",
+            "type": "select",
+            "currentValue": cur_effort,
+            "options": [
+                {"value": "off", "name": "Off"},
+                {"value": "low", "name": "Low"},
+                {"value": "high", "name": "High"},
+                {"value": "max", "name": "Max"},
+            ],
+        },
+    ]
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    rid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+
+    if method == "initialize":
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "deepseek-harness-acp", "version": "0.0.1"},
+                "agentCapabilities": {"mcpCapabilities": {"http": True}, "sessionCapabilities": {"close": {}, "list": {}, "resume": {}}},
+            },
+        }), flush=True)
+    elif method == "session/new":
+        # Validate standard DSH ACP contract: HTTP mcpServers list headers, NO _meta
+        if "_meta" in params:
+            print(json.dumps({"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "_meta unsupported"}}), flush=True)
+            continue
+        servers = params.get("mcpServers") or []
+        for s in servers:
+            if s.get("type") == "http":
+                assert isinstance(s.get("headers"), list), "DSH requires list of {name, value} headers"
+                mcp_url = s["url"]
+        sid = "dsh-sess-" + uuid.uuid4().hex[:6]
+        sessions[sid] = True
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": sid, "configOptions": _config_options()}}), flush=True)
+    elif method == "session/set_mode":
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "mode unsupported"}}), flush=True)
+    elif method == "session/set_config_option":
+        cid = params.get("configId")
+        val = params.get("value")
+        if cid == "model":
+            cur_model = val
+        elif cid == "reasoning_effort":
+            cur_effort = val
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"configOptions": _config_options()}}), flush=True)
+    elif method == "session/close":
+        closed_sessions.append(params.get("sessionId"))
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {}}), flush=True)
+    elif method == "session/prompt":
+        sid = params.get("sessionId")
+        text = "\n".join(b.get("text", "") for b in (params.get("prompt") or []) if isinstance(b, dict))
+        if "截屏" in text and mcp_url:
+            # Ask ACP client permission just like @deepseek-ai/dsh-acp does
+            perm_id = 9001
+            print(json.dumps({
+                "jsonrpc": "2.0",
+                "id": perm_id,
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": sid,
+                    "toolCall": {"toolCallId": "tc1", "title": "screen_capture"},
+                    "options": [{"optionId": "allow-once", "name": "Allow", "kind": "allow_once"}],
+                },
+            }), flush=True)
+            perm_resp = json.loads(sys.stdin.readline())
+            assert perm_resp["result"]["outcome"]["optionId"] == "allow-once"
+            print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "tool_call", "toolCallId": "tc1", "title": "screen_capture", "status": "in_progress"}}}), flush=True)
+            req_body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "screen_capture", "arguments": {"send_to_qq": True, "include_ocr": False}}}).encode("utf-8")
+            req = urllib.request.Request(mcp_url, data=req_body, headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=10) as resp:
+                resp.read()
+            reply = f"DSH已通过HTTP-MCP截屏(profile={profile},model={cur_model},effort={cur_effort},patches={len(patches)},persona_ok={'哈基米' in ''.join(patch_contents)})"
+        elif "[系统后台任务完成回调]" in text:
+            reply = f"DSH收到后台回调(model={cur_model})"
+        else:
+            reply = f"DSH回复:{text}"
+
+        print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}}}}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "usage_update", "used": 1200, "size": 64000}}}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}}), flush=True)
+'''
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mock_script = root / "mock_dsh_acp.py"
+            mock_script.write_text(mock_dsh_acp_script, encoding="utf-8")
+            persona_file = root / "deepseek.md"
+            persona_file.write_text("# 角色设定：哈基米\n【身份】你是「哈基米」", encoding="utf-8")
+            extra_patch = root / "extra.yml"
+            extra_patch.write_text("- id: test\n", encoding="utf-8")
+
+            platform = _MockQQPlatform(allow_stream_messages=True)
+            await platform.start()
+            base_url = f"http://127.0.0.1:{platform.http_port}"
+            try:
+                cfg = AppConfig(
+                    qq_official=QQOfficialConfig(
+                        app_id="APP1",
+                        client_secret="SEC1",
+                        allowed_openids=["OPENID_DSH"],
+                        api_base_url=base_url,
+                        token_url=f"{base_url}/app/getAppAccessToken",
+                        streaming_enabled=True,
+                        stream_throttle_ms=300,
+                    ),
+                    acp_bridge=AcpBridgeConfig(
+                        backend="dsh",
+                        dsh_profile="acp",
+                        dsh_patch=str(extra_patch),
+                        workdir=str(root),
+                        mcp_host="127.0.0.1",
+                        mcp_port=0,
+                        idle_timeout_seconds=-1,
+                        prewarm_on_startup=False,
+                        sessions_file=str(root / "data" / "acp_sessions.json"),
+                        personas={"deepseek": str(persona_file)},
+                    ),
+                    arknights=ArknightsConfig(maa_dir=str(root / "maa"), mock_mode=True),
+                    runtime=RuntimeConfig(data_dir=str(root / "data"), screenshot_dir=str(root / "shots")),
+                )
+
+                async def _fake_git_pull(_repo: Path) -> Any:
+                    from mochipaw.bridge.lifecycle import GitUpdateResult
+
+                    return GitUpdateResult(ok=True, updated=True, old_commit="aaa", new_commit="bbb", new_oneline="bbb test")
+
+                plugin_sync_calls: list[bool] = []
+                svc = AcpQQBridgeService(
+                    config=cfg,
+                    acp_command_override=[sys.executable, str(mock_script)],
+                    repo_dir=root,
+                    git_pull_override=_fake_git_pull,
+                )
+                self.assertEqual(svc.acp.backend, "dsh")
+                self.assertFalse(svc.acp.supports_steering)
+                await svc.start()
+                await asyncio.wait_for(platform.ws_ready.wait(), timeout=5.0)
+                try:
+                    # 1. Pre-warmed via /model list command -> fetches live models from DSH configOptions
+                    await platform.push_c2c_event("m1", "OPENID_DSH", "/model", seq=1)
+                    for _ in range(80):
+                        if len(platform.sent_messages) >= 1:
+                            break
+                        await asyncio.sleep(0.05)
+                    model_list_msg = platform.sent_messages[0]["payload"]["content"]
+                    self.assertIn("DSH", model_list_msg)
+                    self.assertIn("DeepSeek-V4-Pro", model_list_msg)
+                    self.assertIn("reasoning_effort" if False else "off|low|high|max", model_list_msg)
+
+                    # 2. Switch model & effort via standard session/set_config_option
+                    await platform.push_c2c_event("m2", "OPENID_DSH", "/model 2", seq=2)
+                    await platform.push_c2c_event("m3", "OPENID_DSH", "/effort max", seq=3)
+                    for _ in range(80):
+                        if len(platform.sent_messages) >= 3:
+                            break
+                        await asyncio.sleep(0.05)
+                    self.assertIn("DeepSeek-V4-Pro", platform.sent_messages[1]["payload"]["content"])
+                    self.assertIn("max", platform.sent_messages[2]["payload"]["content"])
+
+                    # 3. User prompt triggers permission approval + real HTTP MCP screen_capture(send_to_qq=True)
+                    await platform.push_c2c_event("m4", "OPENID_DSH", "截屏给我看", seq=4)
+                    for _ in range(100):
+                        has_media = any("media" in m["payload"] for m in platform.sent_messages)
+                        has_txt = any(
+                            "DSH已通过HTTP-MCP截屏" in (f["payload"].get("content_raw") or "")
+                            and f["payload"].get("input_state") == 10
+                            for f in platform.stream_frames
+                        )
+                        if has_media and has_txt:
+                            break
+                        await asyncio.sleep(0.05)
+                    stream_txt = " ".join((f["payload"].get("content_raw") or "") for f in platform.stream_frames)
+                    self.assertIn("profile=acp", stream_txt)
+                    self.assertIn("deepseek-v4-pro", stream_txt)
+                    self.assertIn("effort=max", stream_txt)
+                    self.assertIn("patches=2", stream_txt)
+                    self.assertIn("persona_ok=True", stream_txt)
+                    self.assertTrue(any("media" in m["payload"] for m in platform.sent_messages))
+
+                    # 4. /usage prints token context usage cleanly on DSH backend
+                    before_cnt = len(platform.sent_messages)
+                    await platform.push_c2c_event("m5", "OPENID_DSH", "/usage", seq=5)
+                    for _ in range(60):
+                        if len(platform.sent_messages) > before_cnt:
+                            break
+                        await asyncio.sleep(0.05)
+                    usage_reply = platform.sent_messages[-1]["payload"]["content"]
+                    self.assertIn("1,200 / 64,000 tokens", usage_reply)
+
+                    # 5. Background task completion triggers DSH reverse-wakeup
+                    async def _bg_job(rec: TaskRecord, _ev: asyncio.Event) -> str:
+                        await asyncio.sleep(0.08)
+                        rec.metadata["qq_openid"] = "OPENID_DSH"
+                        return "DSH后台完成"
+
+                    before_cb = len(platform.sent_messages)
+                    svc.task_manager.start_background_task(
+                        name="DSH背景任务",
+                        runner=_bg_job,
+                        ctx=SessionContext(session_id="mcp:acp-qq"),
+                        exclusive=True,
+                    )
+                    def _msg_txt(m: dict[str, Any]) -> str:
+                        pl = m.get("payload") or {}
+                        md = pl.get("markdown") or {}
+                        return str(md.get("content") or pl.get("content") or "")
+
+                    for _ in range(80):
+                        if any("DSH收到后台回调" in _msg_txt(m) for m in platform.sent_messages[before_cb:]):
+                            break
+                        await asyncio.sleep(0.05)
+                    self.assertTrue(
+                        any("DSH收到后台回调" in _msg_txt(m) for m in platform.sent_messages[before_cb:]),
+                        f"Missing callback reply in {platform.sent_messages[before_cb:]}",
+                    )
+
+                    # 6. /update skips install_agy_plugin cleanly on DSH backend
+                    before_upd = len(platform.sent_messages)
+                    await platform.push_c2c_event("m6", "OPENID_DSH", "/update", seq=6)
+                    for _ in range(60):
+                        if len(platform.sent_messages) > before_upd:
+                            break
+                        await asyncio.sleep(0.05)
+                    upd_reply = platform.sent_messages[-1]["payload"]["content"]
+                    self.assertIn("无需插件同步", upd_reply)
+                    self.assertEqual(plugin_sync_calls, [])
                 finally:
                     await svc.stop()
             finally:

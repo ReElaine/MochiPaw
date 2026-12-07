@@ -12,7 +12,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from mochipaw.bridge.agy_runner import build_agy_subprocess_env
+from mochipaw.bridge.acp_runner import build_subprocess_env
 
 logger = logging.getLogger(__name__)
 
@@ -187,6 +187,7 @@ def cleanup_stale_managed_pids(data_dir: Path | str) -> list[int]:
         allowed_img = (
             os.name != "nt"
             or (kind == "agy" and "agy" in img)
+            or (kind == "dsh" and ("node" in img or "dsh" in img))
             or (kind in ("mcp", "worker") and "python" in img)
         )
         if not allowed_img:
@@ -226,7 +227,7 @@ def find_git_repo_root(start_dir: Path | str | None = None) -> Path | None:
 
 
 def _build_git_env(proxy_url: str = "auto") -> dict[str, str]:
-    env = build_agy_subprocess_env(proxy_url=proxy_url)
+    env = build_subprocess_env(proxy_url=proxy_url)
     env["GIT_TERMINAL_PROMPT"] = "0"
     env.setdefault("PYTHONUTF8", "1")
     if os.name == "nt":
