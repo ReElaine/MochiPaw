@@ -6,7 +6,7 @@
 
 **面向多游戏插件化扩展的 AI 自动化 MCP Server × 通用 ACP Agent（`agy` / `dsh`）× 官方 QQ Bot 桥接助手**
 
-在手机 QQ 里用自然语言远程推图抄作业、跑 MAA 日常、规划全流程干员培养与一键热更新服务（原 `AutoArkKnights` 全面升级版）。
+在手机 QQ 里用自然语言远程推图抄作业、跑 MAA 日常、规划全流程干员培养与一键热更新服务。
 
 <p>
   <img alt="Version" src="https://img.shields.io/badge/version-v0.2.0-6366f1?style=flat-square" />
