@@ -123,6 +123,8 @@ Register-ScheduledTask -TaskName "MochiPaw_AGY_QQ" -Action $action -Trigger $tri
 
 ## 独立 MCP Server / 其他模式
 
+> DSH（DeepSeek Harness）完整挂载与提示词说明见 [integrations/dsh/README.md](integrations/dsh/README.md)（含 [cordis.patch.mcp.example.yml](integrations/dsh/cordis.patch.mcp.example.yml) 与 [dsh_arknights_prompt.md](integrations/dsh/dsh_arknights_prompt.md)）。
+
 ```powershell
 # 标准 stdio MCP（适用于本地 IDE / CLI 客户端）
 python -m mochipaw mcp -c config.yaml --transport stdio
