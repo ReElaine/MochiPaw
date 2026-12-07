@@ -4,7 +4,7 @@
 
 <br />
 
-**面向多游戏插件化扩展的 AI 自动化 MCP Server × 通用 ACP Agent（`agy` / `dsh`）× 官方 QQ Bot 桥接助手**
+**官方 QQ Bot 接入 × 通用 Agent CLI 桥接（`agy` / `dsh`）× 可扩展多游戏 MCP Server（目前支持《明日方舟》）**
 
 在手机 QQ 里用自然语言远程推图抄作业、跑 MAA 日常、规划全流程干员培养与一键热更新服务。
 
@@ -18,8 +18,8 @@
 </p>
 
 <p>
+  <a href="#-功能介绍">功能介绍</a> ·
   <a href="#-在-qq-里怎么玩">使用场景</a> ·
-  <a href="#-核心特性">核心特性</a> ·
   <a href="#%EF%B8%8F-系统架构">系统架构</a> ·
   <a href="#%EF%B8%8F-内置-mcp-工具">MCP 工具</a> ·
   <a href="#%EF%B8%8F-qq-快捷指令">QQ 快捷指令</a> ·
@@ -28,6 +28,38 @@
 </p>
 
 </div>
+
+---
+
+## ✨ 功能介绍
+
+MochiPaw 采用清晰的三层解耦架构：**`QQ Bot（交互入口）` → `Agent CLI（推理与调度）` → `MCP Server（执行与游戏插件）`**，每一层均可独立演进与替换：
+
+### 1. 💬 QQ Bot 交互层
+
+- **官方 QQ Bot 原生流式 & 自适应渲染**：基于 QQ 官方 C2C WebSocket 网关，支持原生打字机流式 Markdown（`/stream`）；未开放原生 Markdown 权限时自动无感降级为高清 Markdown 卡片图或去星号美化纯文本（`/md`），同时保留独立 OneBot v11 模式（`mochipaw serve`）。
+- **双向多模态与受限文件附件**：支持自动把挂机机截图推送到 QQ、接收用户发图看图排障，以及受扩展名 + MIME 双重白名单与三层大小上限保护的非图片文件附件（`.json` / `.txt` / `.md` / `.yaml` / `.csv` / `.log` / `.pdf` / `.zip` 等）。
+- **零配额快捷指令 & 后台反向唤醒**：桥接层秒级响应 `/model`、`/effort`、`/status`、`/stop`、`/compact`、`/new` 等高频指令；长耗时挂机结束后自动携带结算截图 / OCR 或日志摘要反向唤醒汇报。
+- **白名单远程热更新**：管理员可直接发送 `/restart` 或 `/update`，由外层守护进程自动执行 `git pull --ff-only`、按需同步插件、优雅重启并在就绪后主动推送 QQ 回执（存在活跃任务或 `MAA.exe` 运行中时默认拦截防撞车）。
+
+### 2. 🤖 Agent CLI 桥接层（目前支持 AGY / DSH）
+
+- **通用 ACP v1 常驻热引擎**：直接调用本机已安装的**官方版本** Agent CLI（仓库不打包任何第三方 Agent 本体），在 `config.yaml` 中修改 `acp_bridge.backend` 为 `"agy"` 或 `"dsh"` 即可切换后端，复用全套 QQ 流式、反向唤醒与自重启守护能力：
+  - **Antigravity CLI（`agy acp`）**：启动即预热、常驻保活，支持对话中途**实时插话引导（Mid-turn Steering）**、自动同步插件与受限 CLI 权限、`/usage` 配额查询。
+  - **DeepSeek Harness（`dsh --profile acp`）**：自动通过标准 `mcpServers` 挂载本地 Streamable HTTP MCP 并自动审批工具权限、通过 `--patch` 注入人设、`/usage` 查看会话上下文 Token 占用。
+- **热切模型、推理深度与人设隔离**：支持 `/model` 秒切模型、`/effort` 调整推理深度，并按模型家族自动切换人设提示词（如 [personas/gemini.md](personas/gemini.md)、[personas/claude.md](personas/claude.md)），跨后端、跨人设独立持久化会话记忆不串戏；同时完整兼容旧版 `agy-qq` CLI、`agy_bridge:` 配置节与 `data/agy_sessions.json` 自动迁移。
+
+### 3. 🛠️ MCP Server 能力层（目前支持《明日方舟》）
+
+- **标准 MCP 协议与多游戏插件底座**：同时提供 `stdio` 与 `Streamable HTTP`（`http://127.0.0.1:8765/mcp`）传输，除供上方 `acp-qq` 桥接调用外，也可直接接入 Claude Code、Codex、Cursor 等任意标准 MCP 客户端；底层通过 `ToolRegistry` + 互斥 `TaskManager` 解耦，方便后续扩展更多游戏插件。
+- **通用模拟器与 OCR-first 轻量化视觉操控**：
+  - `emulator_control` 一步巡检并启停 MuMu 12 / ADB / 前台应用 / `MAA.exe` 占用与 Windows 计划任务倒计时。
+  - `screen_capture` 与 `screen_act` 默认**只返回紧凑的 Windows 原生 WinRT OCR 文字与 `0~1000` 中心坐标**，绝不向 AI 上下文塞历史截图；仅在无文字图标、异常弹窗或需要核验星级时显式 `include_image=True`。
+- **《明日方舟》自动化插件（当前内置）**：
+  - **日常与抄作业双轨解耦**：`arknights_run_daily` 直接异步拉起本机 `MAA.exe` 复用完整周计划、备选关卡、`OperProgress` 养成与 `ExitEmulator, ExitSelf` 设置，退出后增量解析 `debug/gui.log` 汇报；`arknights_copilot` 在独立隔离 Worker 子进程中运行 `MaaCore.dll` 抄 PRTS 作业（自动补载 `cache/resource`、帧间稳定抓拍结算图），跑完即刻释放句柄，支持**不停服在线更新 MAA**（`arknights_maa_update`）。
+  - **零幻觉全流程干员培养规划闭环**：
+    - **作业边际收益推荐（`arknights_training_recommend`）**：实时拉取森空岛全 Box（支持 `cred,token` 与 `skland_hg_token` 鹰角通行证 OAuth 自动续期，兼容官服 / B 服与三形态阿米娅），结合 PRTS 作业站（默认萨拉托加 `7661`）计算边际解锁收益。
+    - **精确算料 × 实时仓库 × 企鹅物流求解（`arknights_farming_plan`）**：国服一手解包表（`Kengxxiao/ArknightsGameData`）累加 5 段养成消耗，直连森空岛 `/api/v1/game/cultivate/player` 拉取 100+ 种实时仓库物资（无需模拟器扫仓，自动识别芯片组 `32x2` 合成双芯片并提示红票换助剂），直喂企鹅物流全局 LP（含离线掉落矩阵与加工站配方兜底），并支持通过 `arknights_maa_config` 原子写回 MAA `Fight` 与 `OperProgress`（[maa_config.py](src/mochipaw/games/arknights/maa_config.py) 自动 `.bak` 备份 + 回读校验）。
 
 ---
 
@@ -42,40 +74,14 @@
 
 ---
 
-## ✨ 核心特性
-
-- **🔌 通用 ACP v1 常驻热引擎（官方 `agy` & `@deepseek-ai/dsh`）**
-  - 直接调用挂机机上已安装的**官方版本** `agy acp` 或 `dsh --profile acp`（仓库不打包任何第三方 Agent 本体），在 `config.yaml` 的 `acp_bridge.backend` 配置 `"agy"` 或 `"dsh"` 即可复用全套 QQ 流式、反向回调与任务互斥锁。
-  - 启动即预热、常驻保活，零冷启动；AGY 后端支持对话中途**实时插话引导（Mid-turn Steering）**，DSH 后端自动通过标准 `mcpServers` 挂载本地 HTTP MCP 并自动批准权限请求。
-  - 支持 `/model` 热切模型、`/effort` 调推理深度，以及**按模型家族自动切换人设提示词**（如 [personas/gemini.md](personas/gemini.md)、[personas/claude.md](personas/claude.md)）并跨后端、跨人设隔离会话不串戏。
-  - 完整保留 `agy-qq` CLI 别名、`agy_bridge:` 配置节兼容与旧版 `data/agy_sessions.json` 自动迁移，现有环境可直接无缝热更新。
-
-- **💬 QQ 官方 Bot 原生流式 & 多模态体验**
-  - 支持 QQ C2C 原生打字机流式 Markdown（`/stream`），在未开放原生 Markdown 权限的环境下自动无感降级为高清 Markdown 卡片图或去星号美化纯文本（`/md`）。
-  - 支持自动截屏推送到 QQ、用户发送截图看图排障，以及受限白名单保护的非图片文件附件接收（`.json` / `.txt` / `.md` / `.yaml` / `.csv` / `.log` / `.pdf` / `.zip` 等）。
-
-- **👁️ OCR-first 轻量化视觉操控**
-  - `screen_capture` 与 `screen_act` 默认**只返回紧凑的 Windows 原生 WinRT OCR 文字与 `0~1000` 中心坐标**，绝不向 AI 上下文塞历史截图导致越聊越慢；仅在无文字图标、异常弹窗或需要核验星级时显式 `include_image=True`。
-  - 抄作业结算抓拍内置等待与**帧间稳定检测**，确保三星评价与掉落动画完全展开后再落盘推送。
-
-- **⚙️ 日常与抄作业双轨解耦**
-  - **原生日常（`arknights_run_daily`）**：直接异步拉起本机 `MAA.exe`，完整复用桌面版周计划、备选关卡、干员养成与 `ExitEmulator, ExitSelf` 后置动作，退出后增量解析 `debug/gui.log` 汇报结果。
-  - **PRTS 抄作业（`arknights_copilot`）**：在独立隔离 Worker 子进程中加载 `MaaCore.dll`（自动补载 `cache/resource` 热更资源），跑完即刻释放句柄，支持**不停服直接在线更新 MAA 本体与资源**（`arknights_maa_update`）。
-
-- **📊 零幻觉全流程干员培养规划闭环**
-  - **作业边际收益推荐（`arknights_training_recommend`）**：实时拉取森空岛全 Box（支持 `cred,token` 与 `skland_hg_token` 鹰角通行证 OAuth 自动续期，兼容官服/B 服与多形态阿米娅），叠加 PRTS 作业站（默认萨拉托加 `7661`）计算边际解锁作业收益。
-  - **精确算料 × 实时仓库 × 企鹅物流求解（`arknights_farming_plan`）**：国服一手解包表（`Kengxxiao/ArknightsGameData` 多镜像）累加 5 段养成消耗，直连森空岛 `/api/v1/game/cultivate/player` 实时拉取 100+ 种仓库物资（无需模拟器扫仓，自动识别芯片组 `32x2` 合成双芯片并提示红票换助剂），直喂企鹅物流全局 LP（含离线掉落矩阵与加工站配方兜底），并支持写回 MAA `Fight` 与 `OperProgress`（[maa_config.py](src/mochipaw/games/arknights/maa_config.py) 原子编辑 + `.bak` 备份 + 回读校验）。
-
----
-
 ## 🗺️ 系统架构
 
 ```mermaid
 flowchart LR
     QQ["QQ 客户端（手机 / PC）"] <--> QQBot["QQ 官方 Bot 网关\nWebSocket C2C · 原生流式 / 卡片图"]
     QQBot <--> Bridge["MochiPaw Bridge (mochipaw acp-qq)\n自重启守护 · 快捷指令 · 反向唤醒 · 人设隔离"]
-    Bridge <== "ACP v1 JSON-RPC" ==> ACP["官方 ACP Agent 后端\nagy acp 或 dsh --profile acp"]
-    ACP <== "Streamable HTTP MCP\nhttp://127.0.0.1:8765/mcp" ==> MCP["MochiPaw MCP Server\nToolRegistry + TaskManager"]
+    Bridge <== "ACP v1 JSON-RPC" ==> ACP["官方 Agent CLI（ACP v1）\nagy acp 或 dsh --profile acp"]
+    ACP <== "Streamable HTTP MCP\nhttp://127.0.0.1:8765/mcp" ==> MCP["MochiPaw MCP Server\nToolRegistry + TaskManager · 明日方舟插件"]
     MCP --> Screen["ADB + WinRT OCR\nOCR-first 导航 · 稳定帧抓拍"]
     MCP --> Daily["原生 MAA.exe 日常\ngui.new.json 编辑 · gui.log 解析"]
     MCP --> Copilot["独立 Worker MaaCore.dll\nPRTS 作业执行 · 不停服热更"]
