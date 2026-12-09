@@ -164,15 +164,13 @@ def run_check(config: AppConfig) -> int:
     print(f"QQ 白名单    : users={config.onebot.allowed_users}, groups={config.onebot.allowed_groups}")
     print(f"QQ 官方 Bot  : app_id={'已配置' if config.qq_official.app_id else '未配置'}, sandbox={config.qq_official.sandbox}, allowed_openids={config.qq_official.allowed_openids}")
     backend = (config.acp_bridge.backend or "agy").strip().lower() or "agy"
-    print(f"ACP 后端     : {backend}")
-    if backend == "dsh":
-        dsh_cmd = resolve_dsh_command(config.acp_bridge.dsh_bin, profile=config.acp_bridge.dsh_profile)
-        dsh_found = Path(dsh_cmd[0]).is_file() or (dsh_cmd[0] != config.acp_bridge.dsh_bin and dsh_cmd[0] != "cmd.exe")
-        print(f"DSH CLI      : {' '.join(dsh_cmd)} ({'OK' if dsh_found else '未找到，请先安装 @deepseek-ai/dsh'})")
-    else:
-        agy_path = resolve_agy_binary(config.acp_bridge.agy_bin)
-        agy_found = Path(agy_path).is_file() or (agy_path != config.acp_bridge.agy_bin)
-        print(f"AGY CLI      : {agy_path} ({'OK' if agy_found else '未找到，请先安装 agy CLI'})")
+    print(f"默认 ACP 后端: {backend}")
+    agy_path = resolve_agy_binary(config.acp_bridge.agy_bin)
+    agy_found = Path(agy_path).is_file() or (agy_path != config.acp_bridge.agy_bin)
+    print(f"AGY CLI      : {agy_path} ({'OK' if agy_found else '未找到'})")
+    dsh_cmd = resolve_dsh_command(config.acp_bridge.dsh_bin, profile=config.acp_bridge.dsh_profile)
+    dsh_found = Path(dsh_cmd[0]).is_file() or (dsh_cmd[0] != config.acp_bridge.dsh_bin and dsh_cmd[0] != "cmd.exe")
+    print(f"DSH CLI      : {' '.join(dsh_cmd)} ({'OK' if dsh_found else '未找到'})")
     skland_status = (
         "已配置 (cred,token)"
         if config.arknights.skland_cred

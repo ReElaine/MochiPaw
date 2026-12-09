@@ -153,15 +153,10 @@ def resolve_agy_binary(configured: str = "agy") -> str:
     return raw
 
 
-def resolve_dsh_command(
-    configured: str = "dsh",
-    *,
-    profile: str = "acp",
-    extra_patches: list[str] | None = None,
-) -> list[str]:
-    """Resolve the `dsh` CLI launch argv for `dsh --profile <profile> [--patch ...]`.
+def resolve_dsh_base_command(configured: str = "dsh") -> list[str]:
+    """Resolve base `dsh` launch argv without profile/patch flags.
 
-    On Windows, resolves npm `.cmd` shims directly to `[node.exe, bin.js, ...]` when available
+    On Windows, resolves npm `.cmd` shims directly to `[node.exe, bin.js]` when available
     so stdin EOF shutdown, stdout JSON-RPC piping, and PID termination act directly on Node.js
     without a `cmd.exe` wrapper.
     """
@@ -187,20 +182,25 @@ def resolve_dsh_command(
     if not resolved:
         resolved = raw
 
-    base_cmd: list[str]
     resolved_path = Path(resolved)
     if os.name == "nt" and resolved_path.suffix.lower() in (".cmd", ".bat"):
         bin_js = resolved_path.parent / "node_modules" / "@deepseek-ai" / "dsh" / "lib" / "bin.js"
         sibling_node = resolved_path.parent / "node.exe"
         node_exe = str(sibling_node) if sibling_node.is_file() else (shutil.which("node") or "")
         if bin_js.is_file() and node_exe:
-            base_cmd = [node_exe, str(bin_js)]
-        else:
-            base_cmd = ["cmd.exe", "/c", resolved]
-    else:
-        base_cmd = [resolved]
+            return [node_exe, str(bin_js)]
+        return ["cmd.exe", "/c", resolved]
+    return [resolved]
 
-    cmd = [*base_cmd, "--profile", (profile or "acp").strip() or "acp"]
+
+def resolve_dsh_command(
+    configured: str = "dsh",
+    *,
+    profile: str = "acp",
+    extra_patches: list[str] | None = None,
+) -> list[str]:
+    """Resolve the `dsh` CLI launch argv for `dsh --profile <profile> [--patch ...]`."""
+    cmd = [*resolve_dsh_base_command(configured), "--profile", (profile or "acp").strip() or "acp"]
     for patch in extra_patches or []:
         p = str(patch or "").strip()
         if p:
@@ -931,6 +931,41 @@ class AcpRunner:
             return True
         live = self._processes.get(session_key)
         return isinstance(live, _LiveAcpProcess) and live.active_turn is not None
+
+    def is_backend_busy(self, backend: str) -> bool:
+        b = (backend or "agy").strip().lower()
+        for key in list(self._busy_keys):
+            if self.effective_backend(key) == b:
+                return True
+        for live in self._processes.values():
+            if isinstance(live, _LiveAcpProcess) and live.backend == b and live.active_turn is not None:
+                return True
+        return False
+
+    def invalidate_backend_cache(self, backend: str) -> None:
+        b = (backend or "agy").strip().lower()
+        self._cached_models_by_backend.pop(b, None)
+        self._cached_models_ts_by_backend.pop(b, None)
+        self._cached_default_model_by_backend.pop(b, None)
+        self._cached_efforts_by_backend.pop(b, None)
+
+    async def shutdown_backend(self, backend: str) -> list[str]:
+        b = (backend or "agy").strip().lower()
+        affected: list[str] = []
+        for key, live in list(self._processes.items()):
+            live_b = getattr(live, "backend", self.effective_backend(key))
+            if live_b != b:
+                continue
+            affected.append(key)
+            lock = self._lock_for(key)
+            async with lock:
+                cur = self._processes.get(key)
+                if cur is live:
+                    self._processes.pop(key, None)
+                    pid = live.proc.pid
+                    await live.close_gracefully(wait_timeout=3.0)
+                    self._untrack_child_pid(pid, backend=b)
+        return affected
 
     @staticmethod
     def _extract_persona_name(text: str, fallback: str) -> str:

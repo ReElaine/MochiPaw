@@ -16,6 +16,17 @@ from mochipaw.bot.qq_official import (
     format_file_size,
 )
 from mochipaw.bridge.acp_runner import AcpRunner
+from mochipaw.bridge.cli_updater import (
+    CliCheckResult,
+    CliUpdateResult,
+    check_agy_update,
+    check_dsh_update,
+    check_repo_update,
+    format_cli_check_summary,
+    format_cli_update_summary,
+    update_agy_cli,
+    update_dsh_cli,
+)
 from mochipaw.bridge.lifecycle import (
     GitUpdateResult,
     RestartNotice,
@@ -112,6 +123,8 @@ class AcpQQBridgeService:
         deps_sync_override: Callable[[Path], Awaitable[tuple[bool, str]]] | None = None,
         acp_command_override: list[str] | None = None,
         acp_command_overrides: dict[str, list[str]] | None = None,
+        cli_check_override: Callable[[str], Awaitable[CliCheckResult]] | None = None,
+        cli_update_override: Callable[[str], Awaitable[CliUpdateResult]] | None = None,
     ) -> None:
         self.config = config
         self.config.ensure_directories()
@@ -121,10 +134,13 @@ class AcpQQBridgeService:
         self._git_pull_override = git_pull_override
         self._plugin_sync_override = plugin_sync_override
         self._deps_sync_override = deps_sync_override
+        self._cli_check_override = cli_check_override
+        self._cli_update_override = cli_update_override
 
         self._shutdown_event = asyncio.Event()
         self.restart_requested: bool = False
         self._restart_lock = asyncio.Lock()
+        self._cli_update_lock = asyncio.Lock()
         self._restart_in_progress: bool = False
         self._pending_restart_trigger: bool = False
 
@@ -390,12 +406,131 @@ class AcpQQBridgeService:
             self._pending_restart_trigger = True
             return "🔄 正在重启 MochiPaw 服务，重启就绪后会自动通知你，请稍候…"
 
+    async def _handle_check_updates_command(self, openid: str, arg: str) -> str:
+        q = (arg or "").strip().lower()
+        if q in ("agy", "antigravity"):
+            targets = ["agy"]
+            include_repo = False
+        elif q in ("dsh", "deepseek"):
+            targets = ["dsh"]
+            include_repo = False
+        elif q in ("cli", "tools", "backends"):
+            targets = ["agy", "dsh"]
+            include_repo = False
+        elif q in ("", "all", "全部"):
+            targets = ["agy", "dsh"]
+            include_repo = True
+        else:
+            return "⚠️ 不支持的检查目标，可选：/update check [agy|dsh|cli] 或 /version"
+
+        async def _check_one(target: str) -> CliCheckResult:
+            if self._cli_check_override is not None:
+                return await self._cli_check_override(target)
+            if target == "agy":
+                return await check_agy_update(
+                    self.config.acp_bridge,
+                    agy_bin_override=self.acp._command_overrides_by_backend.get("agy"),
+                )
+            return await check_dsh_update(
+                self.config.acp_bridge,
+                dsh_cmd_override=self.acp._command_overrides_by_backend.get("dsh"),
+            )
+
+        repo_task = (
+            check_repo_update(
+                self._repo_dir or self.config.acp_bridge.workdir,
+                proxy_url=self.config.acp_bridge.proxy_url,
+            )
+            if include_repo
+            else None
+        )
+        cli_tasks = [_check_one(t) for t in targets]
+        if repo_task is not None:
+            gathered = await asyncio.gather(repo_task, *cli_tasks)
+            repo_info = gathered[0]
+            cli_results = list(gathered[1:])
+        else:
+            repo_info = None
+            cli_results = list(await asyncio.gather(*cli_tasks))
+
+        return format_cli_check_summary(cli_results, repo_info=repo_info, app_version=__version__)
+
+    async def _handle_cli_update_command(
+        self,
+        msg: OfficialQQMessage,
+        targets: list[str],
+        *,
+        force: bool = False,
+    ) -> str:
+        cmd_label = "/update " + ("cli" if len(targets) > 1 else targets[0])
+        if not self._is_admin_openid(msg.user_openid):
+            return self._admin_denied_message(msg.user_openid, cmd_label)
+
+        async with self._cli_update_lock:
+            if not force:
+                busy_targets = [t for t in targets if self.acp.is_backend_busy(t)]
+                if busy_targets:
+                    lbl = " / ".join(t.upper() for t in busy_targets)
+                    return (
+                        f"⚠️ {lbl} 当前有正在进行的对话轮次，已暂停更新以免打断推理。\n"
+                        f"请先发 /stop 或稍后重试（或发送：{cmd_label} force）。"
+                    )
+
+            results: list[CliUpdateResult] = []
+            for target in targets:
+                affected = await self.acp.shutdown_backend(target)
+                if affected:
+                    await asyncio.sleep(0.3)
+
+                if self._cli_update_override is not None:
+                    res = await self._cli_update_override(target)
+                elif target == "agy":
+                    res = await update_agy_cli(
+                        self.config.acp_bridge,
+                        agy_bin_override=self.acp._command_overrides_by_backend.get("agy"),
+                    )
+                else:
+                    res = await update_dsh_cli(
+                        self.config.acp_bridge,
+                        dsh_cmd_override=self.acp._command_overrides_by_backend.get("dsh"),
+                    )
+                results.append(res)
+                self.acp.invalidate_backend_cache(target)
+
+                if res.ok and self.config.acp_bridge.prewarm_on_startup and int(self.config.acp_bridge.idle_timeout_seconds) < 0:
+                    prewarm_keys = list(affected)
+                    if self.acp.effective_backend(msg.user_openid) == target and msg.user_openid not in prewarm_keys:
+                        prewarm_keys.append(msg.user_openid)
+                    for sk in prewarm_keys:
+                        if self.acp.effective_backend(sk) == target:
+                            asyncio.create_task(
+                                self.acp._safe_prewarm(sk),
+                                name=f"{target}:post_update_prewarm:{sk[:8]}",
+                            )
+
+            return format_cli_update_summary(results)
+
     async def _handle_update_command(self, msg: OfficialQQMessage, arg: str) -> str:
+        tokens = [t.strip() for t in arg.split() if t.strip()]
+        force_tokens = {"force", "-f", "--force", "强制"}
+        force = any(t.lower() in force_tokens for t in tokens)
+        non_force = [t.lower() for t in tokens if t.lower() not in force_tokens]
+
+        if non_force:
+            head = non_force[0]
+            sub = non_force[1] if len(non_force) > 1 else ""
+            if head in ("check", "检查", "status"):
+                return await self._handle_check_updates_command(msg.user_openid, sub)
+            if head in ("agy", "antigravity"):
+                return await self._handle_cli_update_command(msg, ["agy"], force=force)
+            if head in ("dsh", "deepseek"):
+                return await self._handle_cli_update_command(msg, ["dsh"], force=force)
+            if head in ("cli", "tools", "backends"):
+                return await self._handle_cli_update_command(msg, ["agy", "dsh"], force=force)
+            return f"⚠️ 未知 /update 子命令 '{head}'。可用：/update [force] | /update check | /update agy | /update dsh | /update cli"
+
         if not self._is_admin_openid(msg.user_openid):
             return self._admin_denied_message(msg.user_openid, "/update")
-
-        tokens = {t.lower() for t in arg.split() if t.strip()}
-        force = bool(tokens & {"force", "-f", "--force", "强制"})
 
         async with self._restart_lock:
             if self._restart_in_progress:
@@ -731,13 +866,16 @@ class AcpQQBridgeService:
                 f"• /status — 查看后台挂机任务与 {backend_lbl} 会话状态\n"
                 f"• /stop — 立即中止当前后台 MAA 任务及正在运行的 {backend_lbl} 轮次\n"
                 "• /restart [force] — 优雅重启本服务（仅白名单管理员）\n"
-                "• /update [force] — 一键 git pull + 自动同步 + 重启（仅白名单管理员）\n"
+                "• /version [agy|dsh] — 检查 MochiPaw、AGY 与 DSH 版本及可用更新\n"
+                "• /update [check|agy|dsh|cli|force] — 一键更新本服务或 AGY/DSH CLI（仅白名单管理员）\n"
                 "• /compact — 压缩当前上下文以恢复秒回速度\n"
                 f"• /new — 开启全新 {backend_lbl} 对话（清除上下文）\n"
                 "• /help — 显示本帮助"
             )
         if head in ("/backend", "/agent", "切换后端"):
             return await self._handle_backend_command(msg.user_openid, rest)
+        if head in ("/checkupdate", "/version", "/versions", "检查更新"):
+            return await self._handle_check_updates_command(msg.user_openid, rest)
         if head in ("/restart", "重启"):
             return await self._handle_restart_command(msg, rest)
         if head in ("/update", "更新服务"):
