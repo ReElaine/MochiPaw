@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 from urllib.parse import urlsplit
 
 import websockets
@@ -22,6 +24,7 @@ from mochipaw.bridge.acp_runner import (
     AcpRunner,
     parse_acp_config_options,
     resolve_dsh_command,
+    select_dsh_account_fallback_model,
 )
 from mochipaw.bridge.agy_runner import AgyRunner, build_agy_subprocess_env, parse_windows_proxy_server
 from mochipaw.bridge.plugin_installer import install_agy_plugin
@@ -2682,6 +2685,111 @@ for raw in sys.stdin:
                 self.assertTrue(any(c["params"].get("modelId") == "gemini-4-neon-xhigh" for c in set_model_calls))
             finally:
                 await svc.acp.shutdown()
+
+    async def test_dsh_auto_prefers_deepseek_account_when_no_api_key(self) -> None:
+        # 1. Pure helper checks
+        avail = [
+            ('["deepseek-official","deepseek-v4-flash"]', "deepseek-v4-flash (DeepSeek)"),
+            ('["deepseek-account","deepseek-flash"]', "DeepSeek-V4.1-Flash (DeepSeek Account)"),
+            ('["deepseek-account","deepseek-v4-pro"]', "DeepSeek-V4-Pro (DeepSeek Account)"),
+        ]
+        self.assertEqual(
+            select_dsh_account_fallback_model(avail, '["deepseek-official","deepseek-v4-flash"]', {}),
+            '["deepseek-account","deepseek-flash"]',
+        )
+        self.assertEqual(
+            select_dsh_account_fallback_model(avail, '["deepseek-official","deepseek-v4-pro"]', {}),
+            '["deepseek-account","deepseek-v4-pro"]',
+        )
+        self.assertEqual(
+            select_dsh_account_fallback_model(
+                avail,
+                '["deepseek-official","deepseek-v4-flash"]',
+                {"DEEPSEEK_API_KEY": "sk-test-123"},
+            ),
+            "",
+        )
+        self.assertEqual(
+            select_dsh_account_fallback_model(
+                [('["deepseek-official","deepseek-v4-flash"]', "deepseek-v4-flash")],
+                '["deepseek-official","deepseek-v4-flash"]',
+                {},
+            ),
+            "",
+        )
+
+        # 2. End-to-end with AcpRunner spawning mock DSH process
+        mock_dsh = r'''
+import json, sys
+cur_model = '["deepseek-official","deepseek-v4-flash"]'
+def _opts():
+    return [{
+        "id": "model",
+        "category": "model",
+        "currentValue": cur_model,
+        "options": [
+            {
+                "group": "deepseek-official",
+                "name": "DeepSeek",
+                "options": [{"value": '["deepseek-official","deepseek-v4-flash"]', "name": "deepseek-v4-flash"}],
+            },
+            {
+                "group": "deepseek-account",
+                "name": "DeepSeek Account",
+                "options": [
+                    {"value": '["deepseek-account","deepseek-flash"]', "name": "DeepSeek-V4.1-Flash"},
+                    {"value": '["deepseek-account","deepseek-v4-pro"]', "name": "DeepSeek-V4-Pro"},
+                ],
+            },
+        ],
+    }]
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    rid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "dsh-acc-1", "configOptions": _opts()}}), flush=True)
+    elif method == "session/set_config_option":
+        if params.get("configId") == "model":
+            cur_model = params.get("value")
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"configOptions": _opts()}}), flush=True)
+    elif method == "session/close":
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {}}), flush=True)
+    elif method == "session/prompt":
+        print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "dsh-acc-1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"MODEL={cur_model}"}}}}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}}), flush=True)
+'''
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            script = root / "mock_dsh_account.py"
+            script.write_text(mock_dsh, encoding="utf-8")
+            cfg = AcpBridgeConfig(
+                backend="dsh",
+                workdir=str(root),
+                idle_timeout_seconds=-1,
+                prewarm_on_startup=False,
+                sessions_file=str(root / "data" / "acp_sessions.json"),
+            )
+            cleaned_env = {k: v for k, v in os.environ.items() if k != "DEEPSEEK_API_KEY"}
+            with mock.patch.dict(os.environ, cleaned_env, clear=True):
+                runner = AcpRunner(cfg, command_overrides_by_backend={"dsh": [sys.executable, str(script)]})
+                try:
+                    await runner.prewarm("U_ACC")
+                    def_slug, def_disp = await runner.get_default_model(session_key="U_ACC")
+                    self.assertEqual(def_slug, '["deepseek-account","deepseek-flash"]')
+                    self.assertIn("DeepSeek-V4.1-Flash", def_disp)
+                    turn = await runner.ask("U_ACC", "ping")
+                    self.assertTrue(turn.ok)
+                    self.assertEqual(turn.response, 'MODEL=["deepseek-account","deepseek-flash"]')
+                finally:
+                    await runner.shutdown()
 
 
 if __name__ == "__main__":

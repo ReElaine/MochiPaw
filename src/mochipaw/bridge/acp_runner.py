@@ -300,6 +300,40 @@ def parse_acp_config_options(config_options: Any) -> dict[str, Any]:
     return out
 
 
+def select_dsh_account_fallback_model(
+    available_models: list[tuple[str, str]],
+    current_model: str,
+    env: dict[str, str] | None = None,
+) -> str:
+    """When DSH ACP boots on `deepseek-official` without DEEPSEEK_API_KEY, prefer logged-in `deepseek-account`."""
+    active_env = os.environ if env is None else env
+    if (active_env.get("DEEPSEEK_API_KEY") or "").strip():
+        return ""
+
+    cur = (current_model or "").strip()
+    if '"deepseek-official"' not in cur and not cur.startswith("deepseek-official/"):
+        return ""
+
+    account_models = [
+        slug
+        for slug, _ in available_models
+        if '"deepseek-account"' in slug or slug.startswith("deepseek-account/")
+    ]
+    if not account_models:
+        return ""
+
+    cur_low = cur.lower()
+    if "pro" in cur_low:
+        for slug in account_models:
+            if "pro" in slug.lower():
+                return slug
+    elif "flash" in cur_low:
+        for slug in account_models:
+            if "flash" in slug.lower():
+                return slug
+    return account_models[0]
+
+
 @dataclass
 class _AcpTurnState:
     rpc_id: int
@@ -1560,6 +1594,18 @@ class AcpRunner:
                     await self._apply_live_model(live, model_val)
                 except Exception as exc:
                     logger.warning("ACP model select(%s) failed: %s", model_val, exc)
+            elif eff_backend == "dsh":
+                auto_model = select_dsh_account_fallback_model(live.available_models, live.current_model, env)
+                if auto_model:
+                    try:
+                        await self._apply_live_model(live, auto_model)
+                        self._cached_default_model_by_backend["dsh"] = live.current_model or auto_model
+                        logger.info(
+                            "Auto-switched DSH ACP default from deepseek-official to logged-in account model: %s",
+                            live.current_model or auto_model,
+                        )
+                    except Exception as exc:
+                        logger.warning("Auto-switching DSH ACP to deepseek-account model (%s) failed: %s", auto_model, exc)
 
             effort_val = self.effective_effort(session_key)
             if effort_val:

@@ -14,7 +14,7 @@
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows-0078d4?style=flat-square" />
   <img alt="Protocol" src="https://img.shields.io/badge/protocol-MCP%20%7C%20ACP%20v1-0ea5e9?style=flat-square" />
   <img alt="Backends" src="https://img.shields.io/badge/ACP%20backends-AGY%20%7C%20DSH-8b5cf6?style=flat-square" />
-  <img alt="Tests" src="https://img.shields.io/badge/tests-72%20passed-10b981?style=flat-square" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-73%20passed-10b981?style=flat-square" />
 </p>
 
 <p>
@@ -258,7 +258,7 @@ MochiPaw/
 │   │   ├── emulator/                       # MuMu 12 · ADB 稳定帧抓拍 · WinRT OCR · Windows 计划任务查询
 │   │   └── arknights/                      # PRTS 抄作业 · MaaCore 隔离 Worker · MAA 配置/日志/更新 · 森空岛/解包/企鹅物流规划
 │   └── mcp/                                # 标准 stdio & Streamable HTTP MCP Server
-└── tests/                                  # 覆盖桥接、MCP、OCR、PRTS、森空岛与规划求解的 72 项单元测试
+└── tests/                                  # 覆盖桥接、MCP、OCR、PRTS、森空岛与规划求解的 73 项单元测试
 ```
 
 </details>
@@ -272,7 +272,7 @@ MochiPaw/
 - **热更新防撞车**：`/restart` 与 `/update` 仅限 `qq_official.allowed_openids` 白名单管理员触发；存在活跃任务或 `MAA.exe` 运行中时默认拦截，防止误杀挂机。
 - **入站附件安全**：QQ 文件附件接收执行扩展名与 MIME 双重白名单、文件名穿越与保留字清洗，以及元数据 / `Content-Length` / 流式分块三层大小上限拦截。
 
-运行全量单元测试（共 72 项，Mock 全链路覆盖 QQ、ACP 双后端、MCP、OCR、PRTS 与企鹅物流求解）：
+运行全量单元测试（共 73 项，Mock 全链路覆盖 QQ、ACP 双后端、MCP、OCR、PRTS 与企鹅物流求解）：
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
