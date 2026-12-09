@@ -11,7 +11,13 @@ from urllib.parse import urlsplit
 
 import websockets
 
-from mochipaw.bot.qq_official import INTENT_GROUP_AND_C2C_EVENT, OP_DISPATCH, OP_HELLO, OP_IDENTIFY
+from mochipaw.bot.qq_official import (
+    INTENT_GROUP_AND_C2C_EVENT,
+    OP_DISPATCH,
+    OP_HELLO,
+    OP_IDENTIFY,
+    OfficialQQMessage,
+)
 from mochipaw.bridge.acp_runner import (
     AcpRunner,
     parse_acp_config_options,
@@ -2511,6 +2517,171 @@ for raw in sys.stdin:
                     await svc.stop()
             finally:
                 await platform.stop()
+
+    async def test_agy_model_list_not_clobbered_by_config_options_and_uses_set_model(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rpc_log = root / "rpc_calls.jsonl"
+            mock_agy_1525 = root / "mock_agy_1525.py"
+            full_models = [
+                ("gemini-4-neon-high", "Gemini 4 Neon (High)"),
+                ("gemini-4-neon-xhigh", "Gemini 4 Neon (XHigh)"),
+                ("gemini-4-neon-medium", "Gemini 4 Neon (Medium)"),
+                ("gemini-4-neon-low", "Gemini 4 Neon (Low)"),
+                ("gemini-4-carbon-high", "Gemini 4 Carbon (High)"),
+                ("gemini-4-hydrogen-high", "Gemini 4 Hydrogen (High)"),
+                ("gemini-4-hydrogen-xhigh", "Gemini 4 Hydrogen (XHigh)"),
+                ("claude-opus-5-5-high", "Claude Opus 5.5 (High)"),
+                ("claude-sonnet-5-5-medium", "Claude Sonnet 5.5 (Medium)"),
+                ("claude-sonnet-5-5-high", "Claude Sonnet 5.5 (High)"),
+            ]
+            mock_agy_1525.write_text(
+                f'''import json, sys
+from pathlib import Path
+
+log_file = Path({str(rpc_log)!r})
+FULL_MODELS = {full_models!r}
+args = sys.argv[1:]
+if "models" in args:
+    print("Fetching available models...", file=sys.stderr, flush=True)
+    for slug, disp in FULL_MODELS:
+        print(f"{{slug}}\\t{{disp}}", flush=True)
+    sys.exit(0)
+if "-p" in args and "/model" in args:
+    print("gemini-4-neon-high\\tGemini 4 Neon (High)", flush=True)
+    sys.exit(0)
+
+base_config_options = [
+    {{
+        "id": "model",
+        "name": "Model",
+        "category": "model",
+        "type": "select",
+        "currentValue": "gemini-4-neon",
+        "options": [
+            {{"value": "gemini-4-neon", "name": "Gemini 4 Neon"}},
+            {{"value": "gemini-4-carbon", "name": "Gemini 4 Carbon"}},
+            {{"value": "claude-opus-5-5", "name": "Claude Opus 5.5"}},
+            {{"value": "claude-sonnet-5-5", "name": "Claude Sonnet 5.5"}},
+        ],
+    }},
+    {{
+        "id": "thought_level",
+        "name": "Thinking Level",
+        "category": "thought_level",
+        "type": "select",
+        "currentValue": "high",
+        "options": [
+            {{"value": "low", "name": "Low"}},
+            {{"value": "medium", "name": "Medium"}},
+            {{"value": "high", "name": "High"}},
+            {{"value": "xhigh", "name": "Extra"}},
+        ],
+    }},
+]
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    rid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {{}}
+    with log_file.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({{"method": method, "params": params}}, ensure_ascii=False) + "\\n")
+
+    if method == "initialize":
+        print(json.dumps({{"jsonrpc": "2.0", "id": rid, "result": {{"protocolVersion": 1}}}}), flush=True)
+    elif method in ("session/new", "session/resume"):
+        sid = params.get("sessionId") or "agy-1525-sess"
+        print(json.dumps({{
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {{
+                "sessionId": sid,
+                "configOptions": base_config_options,
+                "models": {{
+                    "currentModelId": "gemini-4-neon-high",
+                    "availableModels": [{{"modelId": s, "name": d}} for s, d in FULL_MODELS],
+                }},
+            }},
+        }}), flush=True)
+        # Emit async config_option_update right after session init, just like live ACP servers can do
+        print(json.dumps({{
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {{"sessionId": sid, "update": {{"sessionUpdate": "config_option_update", "configOptions": base_config_options}}}},
+        }}), flush=True)
+    elif method == "session/set_config_option":
+        print(json.dumps({{"jsonrpc": "2.0", "id": rid, "result": {{"configOptions": base_config_options}}}}), flush=True)
+    elif method in ("session/set_mode", "session/set_model"):
+        print(json.dumps({{"jsonrpc": "2.0", "id": rid, "result": {{}}}}), flush=True)
+''',
+                encoding="utf-8",
+            )
+
+            cfg = AppConfig(
+                qq_official=QQOfficialConfig(app_id="APP1", client_secret="SEC1", allowed_openids=["U_AGY"]),
+                acp_bridge=AcpBridgeConfig(
+                    backend="agy",
+                    workdir=str(root),
+                    idle_timeout_seconds=-1,
+                    prewarm_on_startup=False,
+                    sessions_file=str(root / "data" / "acp_sessions.json"),
+                ),
+                arknights=ArknightsConfig(maa_dir=str(root / "maa"), mock_mode=True),
+                runtime=RuntimeConfig(data_dir=str(root / "data"), screenshot_dir=str(root / "shots")),
+            )
+            svc = AcpQQBridgeService(
+                config=cfg,
+                acp_command_overrides={"agy": [sys.executable, str(mock_agy_1525)]},
+                repo_dir=root,
+            )
+            try:
+                # 1. Prewarm AGY -> harvests 10 full models AND 4 base configOptions without clobbering
+                await svc.acp.prewarm("U_AGY")
+                await asyncio.sleep(0.05)  # allow async config_option_update notification to process
+                self.assertEqual(len(svc.acp._cached_models_by_backend["agy"]), 10)
+                live = svc.acp._processes["U_AGY"]
+                self.assertEqual(len(live.available_models), 10)
+                self.assertEqual(live.model_config_id, "")
+
+                # 2. /model lists all 10 entries
+                list_msg = await svc._handle_quick_command(OfficialQQMessage(msg_id="m1", user_openid="U_AGY", text="/model"))
+                assert list_msg is not None
+                self.assertIn("9. Claude Sonnet 5.5 (Medium)", list_msg)
+                self.assertIn("10. Claude Sonnet 5.5 (High)", list_msg)
+
+                # 3. /effort xhigh updates thought_level and MUST NOT overwrite AGY's 10-item model cache
+                eff_msg = await svc._handle_quick_command(OfficialQQMessage(msg_id="m2", user_openid="U_AGY", text="/effort xhigh"))
+                assert eff_msg is not None
+                self.assertIn("xhigh", eff_msg)
+                self.assertEqual(len(svc.acp._cached_models_by_backend["agy"]), 10)
+                self.assertEqual(len(svc.acp._processes["U_AGY"].available_models), 10)
+
+                # 4. Selecting index 2 (same persona) selects EXACTLY gemini-4-neon-xhigh (NOT 2nd base family gemini-4-carbon!)
+                #    and uses session/set_model instead of session/set_config_option(configId="model")
+                sel2 = await svc._handle_quick_command(OfficialQQMessage(msg_id="m3", user_openid="U_AGY", text="/model 2"))
+                assert sel2 is not None
+                self.assertIn("Gemini 4 Neon (XHigh) [gemini-4-neon-xhigh]", sel2)
+                self.assertNotIn("Carbon", sel2)
+
+                # 5. Selecting index 9 (>8!) works and picks claude-sonnet-5-5-medium
+                sel9 = await svc._handle_quick_command(OfficialQQMessage(msg_id="m4", user_openid="U_AGY", text="/model 9"))
+                assert sel9 is not None
+                self.assertNotIn("超出范围", sel9)
+                self.assertIn("Claude Sonnet 5.5 (Medium) [claude-sonnet-5-5-medium]", sel9)
+
+                recorded = [json.loads(ln) for ln in rpc_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                set_model_calls = [c for c in recorded if c["method"] == "session/set_model"]
+                bad_cfg_model_calls = [
+                    c for c in recorded if c["method"] == "session/set_config_option" and c["params"].get("configId") == "model"
+                ]
+                self.assertEqual(bad_cfg_model_calls, [])
+                self.assertTrue(any(c["params"].get("modelId") == "gemini-4-neon-xhigh" for c in set_model_calls))
+            finally:
+                await svc.acp.shutdown()
 
 
 if __name__ == "__main__":

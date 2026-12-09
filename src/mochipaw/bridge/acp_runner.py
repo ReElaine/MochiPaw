@@ -350,14 +350,16 @@ class _LiveAcpProcess:
         self._next_rpc_id += 1
         return rid
 
-    def apply_config_options(self, config_options: Any) -> dict[str, Any]:
+    def apply_config_options(self, config_options: Any, *, update_models: bool | None = None) -> dict[str, Any]:
         parsed = parse_acp_config_options(config_options)
-        if parsed["model_config_id"]:
-            self.model_config_id = parsed["model_config_id"]
-        if parsed["current_model"]:
-            self.current_model = parsed["current_model"]
-        if parsed["models"]:
-            self.available_models = list(parsed["models"])
+        should_update_models = (self.backend == "dsh") if update_models is None else bool(update_models)
+        if should_update_models:
+            if parsed["model_config_id"]:
+                self.model_config_id = parsed["model_config_id"]
+            if parsed["current_model"]:
+                self.current_model = parsed["current_model"]
+            if parsed["models"]:
+                self.available_models = list(parsed["models"])
         if parsed["effort_config_id"]:
             self.effort_config_id = parsed["effort_config_id"]
         if parsed["current_effort"] is not None and parsed["effort_config_id"]:
@@ -1262,7 +1264,7 @@ class AcpRunner:
                 raise RuntimeError(str(resp["error"]))
             res_body = resp.get("result") or {}
             if isinstance(res_body, dict) and "configOptions" in res_body:
-                live.apply_config_options(res_body.get("configOptions"))
+                live.apply_config_options(res_body.get("configOptions"), update_models=True)
                 self._cache_config_metadata(live)
             else:
                 live.current_model = resolved
@@ -1288,7 +1290,7 @@ class AcpRunner:
             raise RuntimeError(str(resp["error"]))
         res_body = resp.get("result") or {}
         if isinstance(res_body, dict) and "configOptions" in res_body:
-            live.apply_config_options(res_body.get("configOptions"))
+            live.apply_config_options(res_body.get("configOptions"), update_models=(live.backend == "dsh"))
             self._cache_config_metadata(live)
         else:
             live.current_effort = effort_val
@@ -1516,12 +1518,8 @@ class AcpRunner:
                 self._conversations[conv_key] = sid
                 self._save_sessions()
 
-            # Harvest available models/efforts from standard ACP configOptions AND AGY models metadata
-            if "configOptions" in res_body:
-                live.apply_config_options(res_body.get("configOptions"))
-                if live.current_model:
-                    self._cached_default_model_by_backend[eff_backend] = live.current_model
-
+            # Harvest full model list from ACP models metadata first, then apply configOptions
+            # (AGY configOptions only lists 8 base families without effort suffixes, whereas models.availableModels has all 20 slugs)
             models_obj = res_body.get("models")
             if isinstance(models_obj, dict):
                 avail = models_obj.get("availableModels") or []
@@ -1537,6 +1535,14 @@ class AcpRunner:
                 cur_m = str(models_obj.get("currentModelId") or "").strip()
                 if cur_m and not live.current_model:
                     live.current_model = cur_m
+
+            if "configOptions" in res_body:
+                live.apply_config_options(
+                    res_body.get("configOptions"),
+                    update_models=(eff_backend == "dsh" or not live.available_models),
+                )
+                if eff_backend == "dsh" and live.current_model:
+                    self._cached_default_model_by_backend["dsh"] = live.current_model
 
             self._cache_config_metadata(live)
 

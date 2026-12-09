@@ -169,6 +169,7 @@ class AcpQQBridgeService:
         self._turn_explicit_image_sent: bool = False
         self._auto_callback_counts: dict[str, int] = {}
         self._turn_locks: dict[str, asyncio.Lock] = {}
+        self._last_shown_models: dict[tuple[str, str], list[tuple[str, str]]] = {}
 
         # Register bridge-specific QQ screenshot push tool so ACP agent can push saved screenshots anytime
         self._register_qq_bridge_tools()
@@ -496,6 +497,8 @@ class AcpQQBridgeService:
                     )
                 results.append(res)
                 self.acp.invalidate_backend_cache(target)
+                for k in [k for k in self._last_shown_models if k[1] == target]:
+                    self._last_shown_models.pop(k, None)
 
                 if res.ok and self.config.acp_bridge.prewarm_on_startup and int(self.config.acp_bridge.idle_timeout_seconds) < 0:
                     prewarm_keys = list(affected)
@@ -685,6 +688,7 @@ class AcpQQBridgeService:
         return "\n".join(lines)
 
     async def _handle_model_command(self, openid: str, arg: str) -> str:
+        eff_backend = self.acp.effective_backend(openid)
         backend_lbl = self.acp.backend_display_name_for(openid)
         arg_clean = arg.strip()
         if arg_clean.lower() in ("default", "reset", "auto", "默认"):
@@ -700,13 +704,18 @@ class AcpQQBridgeService:
                 return f"✅ 已恢复为默认模型：{shown}\n🎭 已同步切换人设：{persona_lbl}（独立对话上下文，不串戏）。"
             return f"✅ 已恢复为默认模型：{shown}（保留当前对话上下文，下一条消息生效）。"
 
-        try:
-            models = await self.acp.list_models(session_key=openid, force_refresh=(not arg_clean))
-        except Exception as exc:
-            return f"⚠️ 获取 {backend_lbl} 可用模型列表失败：{exc}"
+        cache_key = (openid, eff_backend)
+        if arg_clean.isdigit() and cache_key in self._last_shown_models:
+            models = list(self._last_shown_models[cache_key])
+        else:
+            try:
+                models = await self.acp.list_models(session_key=openid, force_refresh=(not arg_clean))
+            except Exception as exc:
+                return f"⚠️ 获取 {backend_lbl} 可用模型列表失败：{exc}"
 
         current_override = self.acp.effective_model(openid)
         if not arg_clean:
+            self._last_shown_models[cache_key] = list(models)
             active_slug = current_override
             active_label = ""
             if not active_slug:
