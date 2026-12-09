@@ -14,7 +14,7 @@
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows-0078d4?style=flat-square" />
   <img alt="Protocol" src="https://img.shields.io/badge/protocol-MCP%20%7C%20ACP%20v1-0ea5e9?style=flat-square" />
   <img alt="Backends" src="https://img.shields.io/badge/ACP%20backends-AGY%20%7C%20DSH-8b5cf6?style=flat-square" />
-  <img alt="Tests" src="https://img.shields.io/badge/tests-65%20passed-10b981?style=flat-square" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-67%20passed-10b981?style=flat-square" />
 </p>
 
 <p>
@@ -44,7 +44,7 @@ MochiPaw 采用清晰的三层解耦架构：**`QQ Bot（交互入口）` → `A
 
 ### 2. 🤖 Agent CLI 桥接层（目前支持 AGY / DSH）
 
-- **通用 ACP v1 常驻热引擎**：直接调用本机已安装的**官方版本** Agent CLI（仓库不打包任何第三方 Agent 本体），在 `config.yaml` 中修改 `acp_bridge.backend` 为 `"agy"` 或 `"dsh"` 即可切换后端，复用全套 QQ 流式、反向唤醒与自重启守护能力：
+- **通用 ACP v1 常驻热引擎**：直接调用本机已安装的**官方版本** Agent CLI（仓库不打包任何第三方 Agent 本体），除在 `config.yaml` 中配置默认 `acp_bridge.backend` 外，也可随时在 QQ 发送 `/backend agy` 或 `/backend dsh` **原地热切换后端**（不重启 QQ Bot 与 MCP Server，双边会话、模型与推理深度独立保留），复用全套 QQ 流式、反向唤醒与自重启守护能力：
   - **Antigravity CLI（`agy acp`）**：启动即预热、常驻保活，支持对话中途**实时插话引导（Mid-turn Steering）**、自动同步插件与受限 CLI 权限、`/usage` 配额查询。
   - **DeepSeek Harness（`dsh --profile acp`）**：自动通过标准 `mcpServers` 挂载本地 Streamable HTTP MCP 并自动审批工具权限、通过 `--patch` 注入人设、`/usage` 查看会话上下文 Token 占用。
 - **热切模型、推理深度与人设隔离**：支持 `/model` 秒切模型、`/effort` 调整推理深度，并按模型家族自动切换人设提示词（如 [personas/gemini.md](personas/gemini.md)、[personas/claude.md](personas/claude.md)），跨后端、跨人设独立持久化会话记忆不串戏；同时完整兼容旧版 `agy-qq` CLI、`agy_bridge:` 配置节与 `data/agy_sessions.json` 自动迁移。
@@ -140,6 +140,7 @@ flowchart LR
 
 | 指令 | 说明 |
 |---|---|
+| `/backend [agy\|dsh\|default]` | 查看或热切换 Agent 后端（`AGY` ↔ `DSH`，不重启 QQ/MCP，双边会话与模型独立保留） |
 | `/model [序号\|关键词\|default]` | 查看后端可用模型列表，或热切换模型（跨模型家族自动切换人设与独立会话） |
 | `/effort [选项\|default]` | 调整推理深度（AGY：`low / medium / high / xhigh / max`；DSH：`off / low / high / max`） |
 | `/stream [on\|off]` | 开关 QQ 官方 C2C 原生打字机流式回复 |
@@ -256,7 +257,7 @@ MochiPaw/
 │   │   ├── emulator/                       # MuMu 12 · ADB 稳定帧抓拍 · WinRT OCR · Windows 计划任务查询
 │   │   └── arknights/                      # PRTS 抄作业 · MaaCore 隔离 Worker · MAA 配置/日志/更新 · 森空岛/解包/企鹅物流规划
 │   └── mcp/                                # 标准 stdio & Streamable HTTP MCP Server
-└── tests/                                  # 覆盖桥接、MCP、OCR、PRTS、森空岛与规划求解的 65 项单元测试
+└── tests/                                  # 覆盖桥接、MCP、OCR、PRTS、森空岛与规划求解的 67 项单元测试
 ```
 
 </details>
@@ -270,7 +271,7 @@ MochiPaw/
 - **热更新防撞车**：`/restart` 与 `/update` 仅限 `qq_official.allowed_openids` 白名单管理员触发；存在活跃任务或 `MAA.exe` 运行中时默认拦截，防止误杀挂机。
 - **入站附件安全**：QQ 文件附件接收执行扩展名与 MIME 双重白名单、文件名穿越与保留字清洗，以及元数据 / `Content-Length` / 流式分块三层大小上限拦截。
 
-运行全量单元测试（共 65 项，Mock 全链路覆盖 QQ、ACP 双后端、MCP、OCR、PRTS 与企鹅物流求解）：
+运行全量单元测试（共 67 项，Mock 全链路覆盖 QQ、ACP 双后端、MCP、OCR、PRTS 与企鹅物流求解）：
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v

@@ -2064,7 +2064,7 @@ for raw in sys.stdin:
                         mcp_host="127.0.0.1",
                         mcp_port=0,
                         idle_timeout_seconds=-1,
-                        prewarm_on_startup=False,
+                        prewarm_on_startup=True,
                         sessions_file=str(root / "data" / "acp_sessions.json"),
                         personas={"deepseek": str(persona_file)},
                     ),
@@ -2177,6 +2177,336 @@ for raw in sys.stdin:
                     upd_reply = platform.sent_messages[-1]["payload"]["content"]
                     self.assertIn("无需插件同步", upd_reply)
                     self.assertEqual(plugin_sync_calls, [])
+                finally:
+                    await svc.stop()
+            finally:
+                await platform.stop()
+
+    async def test_acp_backend_hot_switch_persistence_and_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sess_file = root / "acp_sessions.json"
+            cfg = AcpBridgeConfig(
+                backend="agy",
+                model="gemini-4-neon-high",
+                effort="xhigh",
+                prewarm_on_startup=False,
+                sessions_file=str(sess_file),
+            )
+            overrides = {
+                "agy": [sys.executable, "-c", "pass"],
+                "dsh": [sys.executable, "-c", "pass"],
+            }
+            runner = AcpRunner(cfg, command_overrides_by_backend=overrides)
+
+            # Default config -> AGY inherits config.model & config.effort
+            self.assertEqual(runner.effective_backend("U1"), "agy")
+            self.assertEqual(runner.get_backend_override("U1"), "")
+            self.assertEqual(runner.effective_model("U1"), "gemini-4-neon-high")
+            self.assertEqual(runner.effective_effort("U1"), "xhigh")
+            self.assertTrue(runner.supports_steering_for("U1"))
+            self.assertTrue(runner.supports_usage_cli_for("U1"))
+            self.assertIn("xhigh", [e[0] for e in runner.available_efforts("U1")])
+
+            # Switch to DSH -> AGY config.model/effort do NOT leak into DSH
+            info = await runner.set_backend("U1", "dsh")
+            self.assertTrue(info["changed"])
+            self.assertEqual(info["old_backend"], "agy")
+            self.assertEqual(info["new_backend"], "dsh")
+            self.assertEqual(runner.effective_backend("U1"), "dsh")
+            self.assertEqual(runner.get_backend_override("U1"), "dsh")
+            self.assertEqual(runner.effective_model("U1"), "")
+            self.assertEqual(runner.effective_effort("U1"), "")
+            self.assertFalse(runner.supports_steering_for("U1"))
+            self.assertFalse(runner.supports_usage_cli_for("U1"))
+            self.assertEqual([e[0] for e in runner.available_efforts("U1")], ["off", "low", "high", "max"])
+
+            # Reloaded runner restores persisted backend override
+            saved = json.loads(sess_file.read_text(encoding="utf-8"))
+            self.assertEqual(saved["backends"]["U1"], "dsh")
+            runner2 = AcpRunner(cfg, command_overrides_by_backend=overrides)
+            self.assertEqual(runner2.effective_backend("U1"), "dsh")
+            self.assertEqual(runner2.effective_model("U1"), "")
+
+            # /backend default resets override cleanly
+            info_def = await runner2.set_backend("U1", "default")
+            self.assertTrue(info_def["changed"])
+            self.assertEqual(info_def["new_backend"], "agy")
+            self.assertEqual(runner2.get_backend_override("U1"), "")
+            self.assertEqual(runner2.effective_model("U1"), "gemini-4-neon-high")
+
+    async def test_acp_qq_bridge_live_hot_switch_between_agy_and_dsh(self) -> None:
+        mock_agy_script = r'''
+import json, sys
+if hasattr(sys.stdin, "reconfigure"):
+    sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+assert "acp" in sys.argv[1:]
+sid = "agy-sess-1"
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    rid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1}}), flush=True)
+    elif method in ("session/new", "session/resume"):
+        used_sid = params.get("sessionId") or sid
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "sessionId": used_sid,
+                "models": {
+                    "currentModelId": "gemini-4-neon-high",
+                    "availableModels": [{"modelId": "gemini-4-neon-high", "name": "Gemini 4 Neon"}],
+                },
+            },
+        }), flush=True)
+    elif method in ("session/set_mode", "session/set_model", "session/set_config_option"):
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {}}), flush=True)
+    elif method == "session/prompt":
+        cur_sid = params.get("sessionId") or sid
+        txt = "\n".join(b.get("text", "") for b in (params.get("prompt") or []) if isinstance(b, dict))
+        reply = f"AGY_REPLY:{cur_sid}:{txt}"
+        print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": cur_sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}}}}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}}), flush=True)
+'''
+        mock_dsh_script = r'''
+import json, sys
+if hasattr(sys.stdin, "reconfigure"):
+    sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+assert "--profile" in sys.argv[1:]
+sid = "dsh-sess-1"
+mcp_url = ""
+cur_model = '["deepseek-official","deepseek-v4-pro"]'
+cur_effort = "high"
+
+def _opts():
+    return [
+        {
+            "id": "model",
+            "category": "model",
+            "currentValue": cur_model,
+            "options": [
+                {"value": '["deepseek-official","deepseek-v4-flash"]', "name": "DeepSeek-V4-Flash"},
+                {"value": '["deepseek-official","deepseek-v4-pro"]', "name": "DeepSeek-V4-Pro"},
+            ],
+        },
+        {
+            "id": "reasoning_effort",
+            "category": "thought_level",
+            "currentValue": cur_effort,
+            "options": [
+                {"value": "off", "name": "Off"},
+                {"value": "low", "name": "Low"},
+                {"value": "high", "name": "High"},
+                {"value": "max", "name": "Max"},
+            ],
+        },
+    ]
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    rid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1}}), flush=True)
+    elif method in ("session/new", "session/resume"):
+        for s in params.get("mcpServers") or []:
+            if s.get("type") == "http":
+                mcp_url = s["url"]
+        used_sid = params.get("sessionId") or sid
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": used_sid, "configOptions": _opts()}}), flush=True)
+    elif method == "session/close":
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {}}), flush=True)
+    elif method == "session/prompt":
+        cur_sid = params.get("sessionId") or sid
+        txt = "\n".join(b.get("text", "") for b in (params.get("prompt") or []) if isinstance(b, dict))
+        reply = f"DSH_REPLY:{cur_sid}:{txt}|mcp={mcp_url}"
+        print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": cur_sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}}}}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}}), flush=True)
+'''
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            agy_script = root / "mock_agy.py"
+            dsh_script = root / "mock_dsh.py"
+            agy_script.write_text(mock_agy_script, encoding="utf-8")
+            dsh_script.write_text(mock_dsh_script, encoding="utf-8")
+
+            platform = _MockQQPlatform(allow_stream_messages=False)
+            await platform.start()
+            base_url = f"http://127.0.0.1:{platform.http_port}"
+            try:
+                cfg = AppConfig(
+                    qq_official=QQOfficialConfig(
+                        app_id="APP1",
+                        client_secret="SEC1",
+                        allowed_openids=["OPENID_HOT"],
+                        api_base_url=base_url,
+                        token_url=f"{base_url}/app/getAppAccessToken",
+                        streaming_enabled=False,
+                        markdown_mode="text",
+                    ),
+                    acp_bridge=AcpBridgeConfig(
+                        backend="agy",
+                        model="gemini-4-neon-high",
+                        effort="high",
+                        workdir=str(root),
+                        mcp_host="127.0.0.1",
+                        mcp_port=0,
+                        idle_timeout_seconds=-1,
+                        prewarm_on_startup=True,
+                        sessions_file=str(root / "data" / "acp_sessions.json"),
+                    ),
+                    arknights=ArknightsConfig(maa_dir=str(root / "maa"), mock_mode=True),
+                    runtime=RuntimeConfig(data_dir=str(root / "data"), screenshot_dir=str(root / "shots")),
+                )
+                svc = AcpQQBridgeService(
+                    config=cfg,
+                    acp_command_overrides={
+                        "agy": [sys.executable, str(agy_script)],
+                        "dsh": [sys.executable, str(dsh_script)],
+                    },
+                    repo_dir=root,
+                )
+                await svc.start()
+                await asyncio.wait_for(platform.ws_ready.wait(), timeout=5.0)
+                mcp_port_before = svc.mcp_server.bound_port
+                try:
+                    def _msg_txt(m: dict[str, Any]) -> str:
+                        pl = m.get("payload") or {}
+                        md = pl.get("markdown") or {}
+                        return str(md.get("content") or pl.get("content") or "")
+
+                    # 1. Chat on AGY initially
+                    await platform.push_c2c_event("h1", "OPENID_HOT", "你好AGY", seq=1)
+                    for _ in range(80):
+                        if len(platform.sent_messages) >= 1:
+                            break
+                        await asyncio.sleep(0.05)
+                    self.assertIn("AGY_REPLY:agy-sess-1:你好AGY", _msg_txt(platform.sent_messages[-1]))
+
+                    # 2. Query /backend
+                    cnt = len(platform.sent_messages)
+                    await platform.push_c2c_event("h2", "OPENID_HOT", "/backend", seq=2)
+                    for _ in range(60):
+                        if len(platform.sent_messages) > cnt:
+                            break
+                        await asyncio.sleep(0.05)
+                    q_txt = _msg_txt(platform.sent_messages[-1])
+                    self.assertIn("当前 Agent 后端：AGY", q_txt)
+                    self.assertIn("dsh — DeepSeek Harness（✅ 可用）", q_txt)
+
+                    # 3. Invalid backend
+                    cnt = len(platform.sent_messages)
+                    await platform.push_c2c_event("h3", "OPENID_HOT", "/backend invalid_one", seq=3)
+                    for _ in range(60):
+                        if len(platform.sent_messages) > cnt:
+                            break
+                        await asyncio.sleep(0.05)
+                    self.assertIn("不支持的后端", _msg_txt(platform.sent_messages[-1]))
+
+                    # 4. Hot-switch AGY -> DSH without restarting MCP Server
+                    cnt = len(platform.sent_messages)
+                    await platform.push_c2c_event("h4", "OPENID_HOT", "/backend dsh", seq=4)
+                    for _ in range(80):
+                        if len(platform.sent_messages) > cnt:
+                            break
+                        await asyncio.sleep(0.05)
+                    sw_txt = _msg_txt(platform.sent_messages[-1])
+                    self.assertIn("从 AGY 热切换为：DSH", sw_txt)
+                    self.assertIn("热进程已预热就绪", sw_txt)
+                    self.assertEqual(svc.acp.effective_backend("OPENID_HOT"), "dsh")
+                    self.assertEqual(svc.mcp_server.bound_port, mcp_port_before)
+
+                    # 5. /model shows DSH live models, NOT AGY
+                    cnt = len(platform.sent_messages)
+                    await platform.push_c2c_event("h5", "OPENID_HOT", "/model", seq=5)
+                    for _ in range(60):
+                        if len(platform.sent_messages) > cnt:
+                            break
+                        await asyncio.sleep(0.05)
+                    m_txt = _msg_txt(platform.sent_messages[-1])
+                    self.assertIn("当前模型（DSH）", m_txt)
+                    self.assertIn("DeepSeek-V4-Pro", m_txt)
+
+                    # 6. Chat on DSH verifies isolated session ID + live HTTP MCP endpoint
+                    cnt = len(platform.sent_messages)
+                    await platform.push_c2c_event("h6", "OPENID_HOT", "你好DSH", seq=6)
+                    for _ in range(80):
+                        if len(platform.sent_messages) > cnt:
+                            break
+                        await asyncio.sleep(0.05)
+                    dsh_reply = _msg_txt(platform.sent_messages[-1])
+                    self.assertIn("DSH_REPLY:dsh-sess-1:你好DSH", dsh_reply)
+                    self.assertIn(f"mcp=http://127.0.0.1:{mcp_port_before}/mcp", dsh_reply)
+
+                    # 7. /status shows DSH & sequential ACP
+                    cnt = len(platform.sent_messages)
+                    await platform.push_c2c_event("h7", "OPENID_HOT", "/status", seq=7)
+                    for _ in range(60):
+                        if len(platform.sent_messages) > cnt:
+                            break
+                        await asyncio.sleep(0.05)
+                    st_txt = _msg_txt(platform.sent_messages[-1])
+                    self.assertIn("DSH 会话:", st_txt)
+                    self.assertIn("ACP 顺序执行", st_txt)
+
+                    # 8. Busy guard prevents switching mid-turn
+                    svc.acp._busy_keys.add("OPENID_HOT")
+                    try:
+                        cnt = len(platform.sent_messages)
+                        await platform.push_c2c_event("h8", "OPENID_HOT", "/backend agy", seq=8)
+                        for _ in range(60):
+                            if len(platform.sent_messages) > cnt:
+                                break
+                            await asyncio.sleep(0.05)
+                        self.assertIn("正在进行的推理轮次", _msg_txt(platform.sent_messages[-1]))
+                    finally:
+                        svc.acp._busy_keys.discard("OPENID_HOT")
+
+                    # 9. Hot-switch back to AGY and resume original agy-sess-1!
+                    cnt = len(platform.sent_messages)
+                    await platform.push_c2c_event("h9", "OPENID_HOT", "/backend agy", seq=9)
+                    for _ in range(80):
+                        if len(platform.sent_messages) > cnt:
+                            break
+                        await asyncio.sleep(0.05)
+                    self.assertIn("从 DSH 热切换为：AGY", _msg_txt(platform.sent_messages[-1]))
+
+                    cnt = len(platform.sent_messages)
+                    await platform.push_c2c_event("h10", "OPENID_HOT", "回来了", seq=10)
+                    for _ in range(80):
+                        if len(platform.sent_messages) > cnt:
+                            break
+                        await asyncio.sleep(0.05)
+                    self.assertIn("AGY_REPLY:agy-sess-1:回来了", _msg_txt(platform.sent_messages[-1]))
+
+                    # 10. Broken target backend rolls back cleanly to AGY
+                    svc.acp._command_overrides_by_backend["dsh"] = [sys.executable, "-c", "import sys; sys.exit(2)"]
+                    cnt = len(platform.sent_messages)
+                    await platform.push_c2c_event("h11", "OPENID_HOT", "/backend dsh", seq=11)
+                    for _ in range(80):
+                        if len(platform.sent_messages) > cnt:
+                            break
+                        await asyncio.sleep(0.05)
+                    err_txt = _msg_txt(platform.sent_messages[-1])
+                    self.assertIn("切换后端失败", err_txt)
+                    self.assertIn("已自动保留原后端 AGY", err_txt)
+                    self.assertEqual(svc.acp.effective_backend("OPENID_HOT"), "agy")
                 finally:
                     await svc.stop()
             finally:

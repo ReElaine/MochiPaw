@@ -127,7 +127,7 @@ qq_official:
 
 # 通用 ACP Agent 常驻热启动 + 本地 HTTP MCP + 后台任务反向回调配置（支持 AGY / DSH 双后端；兼容旧版 agy_bridge 配置节）
 acp_bridge:
-  # ACP 后端类型："agy"（Antigravity CLI）或 "dsh"（DeepSeek Harness `dsh --profile acp`）
+  # 默认 ACP 后端类型："agy"（Antigravity CLI）或 "dsh"（DeepSeek Harness `dsh --profile acp`）；运行时也可在 QQ 发 /backend agy|dsh 热切换
   backend: "agy"
   # agy 可执行文件（留 "agy" 会自动查找 PATH 及 %LOCALAPPDATA%\agy\bin\agy.exe）
   agy_bin: "agy"

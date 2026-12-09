@@ -111,6 +111,7 @@ class AcpQQBridgeService:
         plugin_sync_override: Callable[[], dict[str, Any]] | None = None,
         deps_sync_override: Callable[[Path], Awaitable[tuple[bool, str]]] | None = None,
         acp_command_override: list[str] | None = None,
+        acp_command_overrides: dict[str, list[str]] | None = None,
     ) -> None:
         self.config = config
         self.config.ensure_directories()
@@ -135,7 +136,11 @@ class AcpQQBridgeService:
             self.registry.register_plugin(self.ark_plugin)
 
         cmd_override = acp_command_override if acp_command_override is not None else agy_command_override
-        self.acp = AcpRunner(config=config.acp_bridge, command_override=cmd_override)
+        self.acp = AcpRunner(
+            config=config.acp_bridge,
+            command_override=cmd_override,
+            command_overrides_by_backend=acp_command_overrides,
+        )
         self.qq = QQOfficialBotClient(config=config.qq_official, on_message=self._handle_qq_message)
 
         # Active turn routing state (maps MCP side effects back to the triggering QQ user)
@@ -244,7 +249,7 @@ class AcpQQBridgeService:
             try:
                 if self._plugin_sync_override is not None:
                     self._plugin_sync_override()
-                elif self.acp.backend == "agy" and not self.config.arknights.mock_mode:
+                elif (self.acp.backend == "agy" or "agy" in self.acp._backends.values()) and not self.config.arknights.mock_mode:
                     install_agy_plugin(config=self.config, config_path=self._config_path, mode="http")
             except Exception as exc:
                 logger.warning("Post-update plugin sync skipped: %s", exc)
@@ -264,7 +269,10 @@ class AcpQQBridgeService:
                     targets.append(oid)
             for oid in targets[:3]:
                 prewarm_tasks.append(
-                    asyncio.create_task(self.acp._safe_prewarm(oid), name=f"{self.acp.backend}:startup_prewarm:{oid[:8]}")
+                    asyncio.create_task(
+                        self.acp._safe_prewarm(oid),
+                        name=f"{self.acp.effective_backend(oid)}:startup_prewarm:{oid[:8]}",
+                    )
                 )
         if notice is not None and notice.openid:
             asyncio.create_task(
@@ -430,7 +438,7 @@ class AcpQQBridgeService:
 
             plugin_synced = False
             plugin_note = ""
-            if self._plugin_sync_override is not None or self.acp.backend == "agy":
+            if self._plugin_sync_override is not None or self.acp.backend == "agy" or "agy" in self.acp._backends.values():
                 try:
                     if self._plugin_sync_override is not None:
                         self._plugin_sync_override()
@@ -492,8 +500,57 @@ class AcpQQBridgeService:
         await self.mcp_server.stop()
         await self.registry.shutdown_all()
 
+    async def _handle_backend_command(self, openid: str, arg: str) -> str:
+        arg_clean = arg.strip()
+        if not arg_clean:
+            cur_lbl = self.acp.backend_display_name_for(openid)
+            ov = self.acp.get_backend_override(openid)
+            src_note = "会话热切换" if ov else "config.yaml 默认"
+            warm = "热进程在线" if self.acp.is_process_warm(openid) else "待命"
+            cur_model_raw = self.acp.effective_model(openid)
+            cur_model = _format_model_slug_hint(cur_model_raw) if cur_model_raw else f"{cur_lbl} 默认"
+            persona_lbl = self.acp.active_persona_label(openid)
+            agy_ok, _ = self.acp.check_backend_available("agy")
+            dsh_ok, _ = self.acp.check_backend_available("dsh")
+            lines = [
+                f"🔌 当前 Agent 后端：{cur_lbl}（{src_note} | {warm}）",
+                f"🤖 当前模型：{cur_model}" + (f" | 🎭 人设：{persona_lbl}" if persona_lbl else ""),
+                f"• agy — Antigravity CLI（{'✅ 可用' if agy_ok else '❌ 未检测到'}）",
+                f"• dsh — DeepSeek Harness（{'✅ 可用' if dsh_ok else '❌ 未检测到'}）",
+                "",
+                "用法：/backend agy  |  /backend dsh  |  /backend default",
+            ]
+            return "\n".join(lines)
+
+        if self.acp.is_busy(openid):
+            return "⚠️ 当前有正在进行的推理轮次，请等待回复完成或先发 /stop 后再切换后端。"
+
+        try:
+            info = await self.acp.set_backend(openid, arg_clean)
+        except ValueError:
+            return f"⚠️ 不支持的后端 '{arg_clean}'，可选：agy | dsh | default。"
+        except (FileNotFoundError, RuntimeError, Exception) as exc:
+            return f"⚠️ 切换后端失败：{exc}"
+
+        new_b = info["new_backend"]
+        old_b = info["old_backend"]
+        new_lbl = "DSH" if new_b == "dsh" else "AGY"
+        old_lbl = "DSH" if old_b == "dsh" else "AGY"
+        status_note = "热进程已预热就绪" if info["warm"] else "已就绪（下一条消息按需拉起）"
+        model_txt = _format_model_slug_hint(info["model"]) if info["model"] else f"{new_lbl} 默认"
+        persona_txt = info["persona"]
+        if not info["changed"]:
+            return f"ℹ️ 当前已在使用 {new_lbl} 后端（{status_note}，模型：{model_txt}）。"
+
+        lines = [
+            f"✅ 已将后端从 {old_lbl} 热切换为：{new_lbl}（{status_note}，QQ 与 MCP 服务保持不重启）",
+            f"🤖 当前模型：{model_txt}" + (f" | 🎭 人设：{persona_txt}" if persona_txt else ""),
+            f"💡 {old_lbl} 与 {new_lbl} 的对话上下文与模型设置相互独立保留，随时可再切回。",
+        ]
+        return "\n".join(lines)
+
     async def _handle_model_command(self, openid: str, arg: str) -> str:
-        backend_lbl = self.acp.backend_display_name
+        backend_lbl = self.acp.backend_display_name_for(openid)
         arg_clean = arg.strip()
         if arg_clean.lower() in ("default", "reset", "auto", "默认"):
             persona_changed = await self.acp.set_model(openid, "")
@@ -614,16 +671,17 @@ class AcpQQBridgeService:
         return f"✅ 已将推理深度设为：{matched}（保留当前对话上下文，下一条消息生效）。"
 
     async def _handle_usage_command(self, openid: str, cli_cmd: str = "/usage") -> str:
-        if not self.acp.supports_usage_cli:
+        if not self.acp.supports_usage_cli_for(openid):
+            backend_lbl = self.acp.backend_display_name_for(openid)
             ctx_usage = self.acp.get_context_usage(openid)
             if ctx_usage:
                 used, size = ctx_usage
                 pct = (used / size * 100.0) if size > 0 else 0.0
                 return (
-                    f"ℹ️ 当前使用 {self.acp.backend_display_name} 后端，无 AGY 账号配额统计。\n"
+                    f"ℹ️ 当前使用 {backend_lbl} 后端，无 AGY 账号配额统计。\n"
                     f"📊 当前会话上下文占用：{used:,} / {size:,} tokens（{pct:.1f}%）"
                 )
-            return f"ℹ️ 当前使用 {self.acp.backend_display_name} 后端，不支持 AGY 账号配额查询。"
+            return f"ℹ️ 当前使用 {backend_lbl} 后端，不支持 AGY 账号配额查询。"
         try:
             rc, out, err = await self.acp.run_cli_oneshot(["-p", cli_cmd], timeout=25.0)
         except Exception as exc:
@@ -652,18 +710,19 @@ class AcpQQBridgeService:
         head = parts[0].lower()
         rest = parts[1].strip() if len(parts) > 1 else ""
 
-        backend_lbl = self.acp.backend_display_name
+        backend_lbl = self.acp.backend_display_name_for(msg.user_openid)
         if head in ("/help", "help", "帮助"):
             usage_line = (
                 "• /usage — 查看当前 AGY 模型配额\n"
-                if self.acp.supports_usage_cli
+                if self.acp.supports_usage_cli_for(msg.user_openid)
                 else "• /usage — 查看当前会话上下文占用（DSH）\n"
             )
-            steer_note = "（对话中途随时可发消息插话引导）" if self.acp.supports_steering else ""
+            steer_note = "（对话中途随时可发消息插话引导）" if self.acp.supports_steering_for(msg.user_openid) else ""
             return (
                 f"🎮 MochiPaw × {backend_lbl} 通用 ACP 助手\n"
                 f"直接发自然语言即可控制模拟器、搜 PRTS 作业并自动抄作业{steer_note}！\n\n"
                 "快捷指令（秒回不耗模型）：\n"
+                "• /backend [agy|dsh|default] — 查看或热切换 Agent 后端（AGY / DSH）\n"
                 f"• /model [序号|模型名|default] — 查看或热切换 {backend_lbl} 模型\n"
                 "• /effort [选项|default] — 调整推理深度\n"
                 "• /stream [on|off] — 开关 QQ 原生打字机流式回复\n"
@@ -677,6 +736,8 @@ class AcpQQBridgeService:
                 f"• /new — 开启全新 {backend_lbl} 对话（清除上下文）\n"
                 "• /help — 显示本帮助"
             )
+        if head in ("/backend", "/agent", "切换后端"):
+            return await self._handle_backend_command(msg.user_openid, rest)
         if head in ("/restart", "重启"):
             return await self._handle_restart_command(msg, rest)
         if head in ("/update", "更新服务"):
@@ -726,8 +787,8 @@ class AcpQQBridgeService:
             recent = self.task_manager.list_recent(limit=2)
             conv_id = self.acp.get_conversation_id(msg.user_openid) or "（尚未创建）"
             keep_mode = "常驻热启动" if int(self.config.acp_bridge.idle_timeout_seconds) < 0 else f"空闲 {self.config.acp_bridge.idle_timeout_seconds}s 休眠"
-            if self.acp.use_acp:
-                proto_label = "ACP 随时插话" if self.acp.supports_steering else "ACP 顺序执行"
+            if self.acp.use_acp_for(msg.user_openid):
+                proto_label = "ACP 随时插话" if self.acp.supports_steering_for(msg.user_openid) else "ACP 顺序执行"
             else:
                 proto_label = "stream-json"
             warm = f"热进程在线（{proto_label} / {keep_mode}）" if self.acp.is_process_warm(msg.user_openid) else f"待命（{proto_label} / {keep_mode}）"
@@ -925,7 +986,7 @@ class AcpQQBridgeService:
     ) -> None:
         # In ACP mode, user messages steer the live conversation immediately without waiting on a per-user lock;
         # background callbacks still serialize politely so they never interrupt an active user turn.
-        if self.acp.supports_steering and not is_callback:
+        if self.acp.supports_steering_for(user_openid) and not is_callback:
             await self._execute_locked_agy_turn(
                 user_openid=user_openid,
                 prompt=prompt,
@@ -1013,7 +1074,8 @@ class AcpQQBridgeService:
                 on_text=_on_text if stream is not None else None,
             )
         except Exception as exc:
-            logger.exception("%s turn execution failed for openid=%s", self.acp.backend_display_name, user_openid)
+            backend_lbl = self.acp.backend_display_name_for(user_openid)
+            logger.exception("%s turn execution failed for openid=%s", backend_lbl, user_openid)
             if stream is not None:
                 if stream.has_sent_chunks:
                     await stream.complete()
@@ -1022,7 +1084,7 @@ class AcpQQBridgeService:
             if self._active_turn_token == my_token:
                 await self.qq.send_c2c_text(
                     user_openid,
-                    f"⚠️ 唤起 {self.acp.backend_display_name} 执行失败：{type(exc).__name__}: {exc}",
+                    f"⚠️ 唤起 {backend_lbl} 执行失败：{type(exc).__name__}: {exc}",
                     reply_msg_id=reply_msg_id,
                 )
             return

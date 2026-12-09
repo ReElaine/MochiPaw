@@ -751,9 +751,19 @@ class AcpRunner:
         *,
         mcp_url: str = "",
         mcp_token: str = "",
+        command_overrides_by_backend: dict[str, list[str]] | None = None,
     ) -> None:
         self.config = config
         self._command_override = list(command_override) if command_override else None
+        self._command_overrides_by_backend: dict[str, list[str]] = (
+            {
+                str(k).strip().lower(): list(v)
+                for k, v in command_overrides_by_backend.items()
+                if str(k).strip() and v
+            }
+            if command_overrides_by_backend
+            else {}
+        )
         self._mcp_url = str(mcp_url or "").strip()
         self._mcp_token = str(mcp_token or "").strip()
 
@@ -761,10 +771,11 @@ class AcpRunner:
         self._conversations: dict[str, str] = {}
         self._models: dict[str, str] = {}
         self._efforts: dict[str, str] = {}
-        self._cached_models: list[tuple[str, str]] = []
-        self._cached_models_ts: float = 0.0
-        self._cached_default_model: str = ""
-        self._cached_efforts: list[tuple[str, str]] = []
+        self._backends: dict[str, str] = {}
+        self._cached_models_by_backend: dict[str, list[tuple[str, str]]] = {}
+        self._cached_models_ts_by_backend: dict[str, float] = {}
+        self._cached_default_model_by_backend: dict[str, str] = {}
+        self._cached_efforts_by_backend: dict[str, list[tuple[str, str]]] = {}
         self._processes: dict[str, _LiveLegacyAgyProcess | _LiveAcpProcess] = {}
         self._locks: dict[str, asyncio.Lock] = {}
         self._busy_keys: set[str] = set()
@@ -775,6 +786,17 @@ class AcpRunner:
         self._mcp_url = str(url or "").strip()
         self._mcp_token = str(token or "").strip()
 
+    @staticmethod
+    def normalize_backend_name(raw: str) -> str:
+        val = (raw or "").strip().lower()
+        if val in ("", "default", "reset", "auto", "默认"):
+            return ""
+        if val in ("agy", "antigravity"):
+            return "agy"
+        if val in ("dsh", "deepseek", "deepseek-harness"):
+            return "dsh"
+        raise ValueError(f"Unsupported ACP backend: {raw!r}")
+
     @property
     def backend(self) -> str:
         val = (self.config.backend or "agy").strip().lower()
@@ -784,9 +806,28 @@ class AcpRunner:
     def backend_display_name(self) -> str:
         return "DSH" if self.backend == "dsh" else "AGY"
 
+    def effective_backend(self, session_key: str | None = None) -> str:
+        if session_key:
+            ov = (self._backends.get(session_key) or "").strip().lower()
+            if ov in ("agy", "dsh"):
+                return ov
+        return self.backend
+
+    def get_backend_override(self, session_key: str) -> str:
+        ov = (self._backends.get(session_key) or "").strip().lower()
+        return ov if ov in ("agy", "dsh") else ""
+
+    def backend_display_name_for(self, session_key: str | None = None) -> str:
+        return "DSH" if self.effective_backend(session_key) == "dsh" else "AGY"
+
     @property
     def use_acp(self) -> bool:
         if self.backend == "dsh":
+            return True
+        return (self.config.protocol or "acp").strip().lower() == "acp"
+
+    def use_acp_for(self, session_key: str | None = None) -> bool:
+        if self.effective_backend(session_key) == "dsh":
             return True
         return (self.config.protocol or "acp").strip().lower() == "acp"
 
@@ -795,22 +836,30 @@ class AcpRunner:
         # dsh-acp strictly enforces one prompt per session at a time; AGY supports concurrent mid-turn steering.
         return self.use_acp and self.backend == "agy"
 
+    def supports_steering_for(self, session_key: str | None = None) -> bool:
+        return self.use_acp_for(session_key) and self.effective_backend(session_key) == "agy"
+
     @property
     def supports_usage_cli(self) -> bool:
         return self.backend == "agy"
 
-    def _track_child_pid(self, pid: int | None) -> None:
-        if not pid or self._command_override is not None:
+    def supports_usage_cli_for(self, session_key: str | None = None) -> bool:
+        return self.effective_backend(session_key) == "agy"
+
+    def _track_child_pid(self, pid: int | None, *, backend: str | None = None) -> None:
+        eff = (backend or self.backend).strip().lower()
+        if not pid or self._command_override is not None or eff in self._command_overrides_by_backend:
             return
         try:
             from mochipaw.bridge.lifecycle import record_managed_pid
 
-            record_managed_pid(self._sessions_path.parent, pid, kind=self.backend)
+            record_managed_pid(self._sessions_path.parent, pid, kind=eff)
         except Exception:
             pass
 
-    def _untrack_child_pid(self, pid: int | None) -> None:
-        if not pid or self._command_override is not None:
+    def _untrack_child_pid(self, pid: int | None, *, backend: str | None = None) -> None:
+        eff = (backend or self.backend).strip().lower()
+        if not pid or self._command_override is not None or eff in self._command_overrides_by_backend:
             return
         try:
             from mochipaw.bridge.lifecycle import remove_managed_pid
@@ -842,6 +891,12 @@ class AcpRunner:
                     for k, v in data["efforts"].items():
                         if isinstance(k, str) and isinstance(v, str) and v.strip():
                             self._efforts[k] = v.strip()
+                if isinstance(data.get("backends"), dict):
+                    for k, v in data["backends"].items():
+                        if isinstance(k, str) and isinstance(v, str):
+                            bv = v.strip().lower()
+                            if bv in ("agy", "dsh"):
+                                self._backends[k] = bv
         except Exception as exc:
             logger.warning("Failed to load ACP sessions file %s: %s", load_path, exc)
 
@@ -854,6 +909,7 @@ class AcpRunner:
                         "conversations": self._conversations,
                         "models": self._models,
                         "efforts": self._efforts,
+                        "backends": self._backends,
                     },
                     ensure_ascii=False,
                     indent=2,
@@ -886,14 +942,21 @@ class AcpRunner:
             return m_id.group(1).strip()
         return fallback
 
-    def _model_storage_key(self, session_key: str) -> str:
-        if self.backend == "agy":
+    def _model_storage_key(self, session_key: str, backend: str | None = None) -> str:
+        b = (backend or self.effective_backend(session_key)).strip().lower()
+        if b == "agy":
             return session_key
-        return f"{session_key}::backend:{self.backend}"
+        return f"{session_key}::backend:{b}"
 
-    def _conv_storage_key(self, session_key: str, persona_key: str = "") -> str:
-        base = self._model_storage_key(session_key)
-        if self.backend == "agy" and (not persona_key or persona_key in ("default", "gemini")):
+    def _conv_storage_key(
+        self,
+        session_key: str,
+        persona_key: str = "",
+        backend: str | None = None,
+    ) -> str:
+        b = (backend or self.effective_backend(session_key)).strip().lower()
+        base = self._model_storage_key(session_key, backend=b)
+        if b == "agy" and (not persona_key or persona_key in ("default", "gemini")):
             return base
         if not persona_key or persona_key == "default":
             return base
@@ -903,12 +966,14 @@ class AcpRunner:
         self,
         session_key: str | None = None,
         model_slug: str | None = None,
+        backend: str | None = None,
     ) -> tuple[str, str, str]:
         """Resolve active (persona_key, display_name, system_prompt_text) for session_key's active model."""
         personas = self.config.personas or {}
         if not personas:
             return "", "", ""
 
+        eff_backend = (backend or self.effective_backend(session_key)).strip().lower()
         slug = (model_slug if model_slug is not None else self.effective_model(session_key)).strip().lower()
         matched_key = ""
         if slug:
@@ -921,7 +986,7 @@ class AcpRunner:
                 elif "default" in personas:
                     matched_key = "default"
         else:
-            if self.backend == "dsh":
+            if eff_backend == "dsh":
                 for cand in ("dsh", "deepseek", "default"):
                     if cand in personas:
                         matched_key = cand
@@ -976,7 +1041,7 @@ class AcpRunner:
 
     def known_session_keys(self) -> list[str]:
         keys: list[str] = []
-        for raw_k in list(self._conversations.keys()) + list(self._models.keys()):
+        for raw_k in list(self._conversations.keys()) + list(self._models.keys()) + list(self._backends.keys()):
             base_k = raw_k.split("::persona:", 1)[0].split("::backend:", 1)[0]
             if base_k and base_k not in keys:
                 keys.append(base_k)
@@ -993,6 +1058,8 @@ class AcpRunner:
             ov = self._models.get(self._model_storage_key(session_key))
             if ov:
                 return ov
+        if self.effective_backend(session_key) != self.backend:
+            return ""
         return self.config.model.strip()
 
     def effective_effort(self, session_key: str | None = None) -> str:
@@ -1000,6 +1067,8 @@ class AcpRunner:
             ov = self._efforts.get(self._model_storage_key(session_key))
             if ov:
                 return ov
+        if self.effective_backend(session_key) != self.backend:
+            return ""
         return self.config.effort.strip()
 
     def get_context_usage(self, session_key: str) -> tuple[int, int] | None:
@@ -1009,13 +1078,20 @@ class AcpRunner:
         return None
 
     def available_efforts(self, session_key: str | None = None) -> list[tuple[str, str]]:
+        eff_backend = self.effective_backend(session_key)
         if session_key:
             live = self._processes.get(session_key)
-            if isinstance(live, _LiveAcpProcess) and live.alive and live.available_efforts:
+            if (
+                isinstance(live, _LiveAcpProcess)
+                and live.alive
+                and live.backend == eff_backend
+                and live.available_efforts
+            ):
                 return list(live.available_efforts)
-        if self._cached_efforts:
-            return list(self._cached_efforts)
-        if self.backend == "dsh":
+        cached = self._cached_efforts_by_backend.get(eff_backend)
+        if cached:
+            return list(cached)
+        if eff_backend == "dsh":
             return [("off", "Off"), ("low", "Low"), ("high", "High"), ("max", "Max")]
         return [("low", "low"), ("medium", "medium"), ("high", "high"), ("xhigh", "xhigh"), ("max", "max")]
 
@@ -1023,7 +1099,10 @@ class AcpRunner:
         live = self._processes.get(session_key)
         return bool(live and live.alive)
 
-    def _base_cli_cmd(self) -> list[str]:
+    def _base_cli_cmd(self, backend: str = "agy") -> list[str]:
+        b = (backend or "agy").strip().lower()
+        if b in self._command_overrides_by_backend:
+            return list(self._command_overrides_by_backend[b])
         if self._command_override is not None:
             return list(self._command_override)
         return [resolve_agy_binary(self.config.agy_bin)]
@@ -1060,8 +1139,16 @@ class AcpRunner:
             patch_path.write_text(patch_text, encoding="utf-8")
         return str(patch_path)
 
-    def _build_acp_command(self, *, persona_key: str = "", persona_prompt: str = "") -> list[str]:
-        if self.backend == "dsh":
+    def _build_acp_command(
+        self,
+        *,
+        backend: str | None = None,
+        persona_key: str = "",
+        persona_prompt: str = "",
+    ) -> list[str]:
+        eff_backend = (backend or self.backend).strip().lower()
+        override = self._command_overrides_by_backend.get(eff_backend) or self._command_override
+        if eff_backend == "dsh":
             extra_patches: list[str] = []
             if persona_prompt:
                 try:
@@ -1077,8 +1164,8 @@ class AcpRunner:
                 extra_patches.append(str(p))
 
             profile = (self.config.dsh_profile or "acp").strip() or "acp"
-            if self._command_override is not None:
-                cmd = [*self._command_override, "--profile", profile]
+            if override is not None:
+                cmd = [*override, "--profile", profile]
                 for patch in extra_patches:
                     cmd.extend(["--patch", patch])
                 return cmd
@@ -1088,14 +1175,15 @@ class AcpRunner:
                 extra_patches=extra_patches,
             )
 
-        cmd = self._base_cli_cmd()
+        cmd = self._base_cli_cmd("agy")
         cmd.append("acp")
         if self.config.dangerously_skip_permissions:
             cmd.append("--dangerously-skip-permissions")
         return cmd
 
-    def _build_acp_mcp_servers(self) -> list[dict[str, Any]]:
-        if self.backend != "dsh" or not self._mcp_url:
+    def _build_acp_mcp_servers(self, backend: str | None = None) -> list[dict[str, Any]]:
+        eff_backend = (backend or self.backend).strip().lower()
+        if eff_backend != "dsh" or not self._mcp_url:
             return []
         headers: list[dict[str, str]] = []
         if self._mcp_token:
@@ -1155,7 +1243,7 @@ class AcpRunner:
         live.current_model = resolved
 
     async def _apply_live_effort(self, live: _LiveAcpProcess, effort_val: str) -> None:
-        cfg_id = live.effort_config_id or ("reasoning_effort" if self.backend == "dsh" else "thought_level")
+        cfg_id = live.effort_config_id or ("reasoning_effort" if live.backend == "dsh" else "thought_level")
         resp = await live.rpc(
             "session/set_config_option",
             {"sessionId": live.conversation_id, "configId": cfg_id, "value": effort_val},
@@ -1171,22 +1259,25 @@ class AcpRunner:
             live.current_effort = effort_val
 
     def _cache_config_metadata(self, live: _LiveAcpProcess) -> None:
+        b = (live.backend or self.backend).strip().lower()
         if live.available_models:
-            self._cached_models = list(live.available_models)
-            self._cached_models_ts = time.monotonic()
+            self._cached_models_by_backend[b] = list(live.available_models)
+            self._cached_models_ts_by_backend[b] = time.monotonic()
         if live.current_model and not self.get_model_override_any(live):
-            self._cached_default_model = live.current_model
-        elif live.current_model and not self._cached_default_model:
-            self._cached_default_model = live.current_model
+            self._cached_default_model_by_backend[b] = live.current_model
+        elif live.current_model and not self._cached_default_model_by_backend.get(b):
+            self._cached_default_model_by_backend[b] = live.current_model
         if live.available_efforts:
-            self._cached_efforts = list(live.available_efforts)
+            self._cached_efforts_by_backend[b] = list(live.available_efforts)
 
     def get_model_override_any(self, live: _LiveAcpProcess) -> bool:
+        if live.backend != self.backend:
+            return False
         return bool(live.current_model and self.config.model.strip() == live.current_model)
 
     async def run_cli_oneshot(self, args: list[str], timeout: float = 30.0) -> tuple[int, str, str]:
         """Run a standalone non-streaming `agy` CLI command (e.g. `models`, `-p /model`, `-p /usage`)."""
-        cmd = self._base_cli_cmd() + list(args)
+        cmd = self._base_cli_cmd("agy") + list(args)
         cwd = str(Path(self.config.workdir).resolve()) if self.config.workdir else None
         env = build_subprocess_env(proxy_url=self.config.proxy_url)
         proc = await asyncio.create_subprocess_exec(
@@ -1221,50 +1312,61 @@ class AcpRunner:
         session_key: str | None = None,
         force_refresh: bool = False,
     ) -> list[tuple[str, str]]:
+        eff_backend = self.effective_backend(session_key)
         now = time.monotonic()
-        if not force_refresh and self._cached_models and (now - self._cached_models_ts) < 300.0:
-            return list(self._cached_models)
+        cached_models = self._cached_models_by_backend.get(eff_backend) or []
+        cached_ts = self._cached_models_ts_by_backend.get(eff_backend, 0.0)
+        if not force_refresh and cached_models and (now - cached_ts) < 300.0:
+            return list(cached_models)
 
         if session_key:
             live = self._processes.get(session_key)
-            if isinstance(live, _LiveAcpProcess) and live.alive and live.available_models and not force_refresh:
-                self._cached_models = list(live.available_models)
-                self._cached_models_ts = now
+            if (
+                isinstance(live, _LiveAcpProcess)
+                and live.alive
+                and live.backend == eff_backend
+                and live.available_models
+                and not force_refresh
+            ):
+                self._cached_models_by_backend[eff_backend] = list(live.available_models)
+                self._cached_models_ts_by_backend[eff_backend] = now
                 return list(live.available_models)
 
-        if self.backend == "dsh":
-            # Ensure a warm DSH ACP session to harvest live configOptions models cleanly
-            target_key = session_key or next(iter(self._processes.keys()), "__probe__")
+        if eff_backend == "dsh":
+            target_key = session_key or next(
+                (k for k, p in self._processes.items() if isinstance(p, _LiveAcpProcess) and p.backend == "dsh"),
+                "__probe__",
+            )
             if force_refresh and target_key in self._processes:
-                # Re-read live process or spawn if needed
                 live = self._processes.get(target_key)
-                if isinstance(live, _LiveAcpProcess) and live.alive and live.available_models:
-                    self._cached_models = list(live.available_models)
-                    self._cached_models_ts = now
+                if isinstance(live, _LiveAcpProcess) and live.alive and live.backend == "dsh" and live.available_models:
+                    self._cached_models_by_backend["dsh"] = list(live.available_models)
+                    self._cached_models_ts_by_backend["dsh"] = now
                     return list(live.available_models)
             live = await self._ensure_acp_session(target_key)
             if live.available_models:
-                self._cached_models = list(live.available_models)
-                self._cached_models_ts = now
+                self._cached_models_by_backend["dsh"] = list(live.available_models)
+                self._cached_models_ts_by_backend["dsh"] = now
                 return list(live.available_models)
-            return list(self._cached_models)
+            return list(self._cached_models_by_backend.get("dsh") or [])
 
         rc, out, err = await self.run_cli_oneshot(["models"], timeout=30.0)
         models = parse_agy_models_output(out)
         if not models and rc != 0:
             raise RuntimeError(err or out or f"agy models exited with code {rc}")
         if models:
-            self._cached_models = models
-            self._cached_models_ts = now
+            self._cached_models_by_backend["agy"] = models
+            self._cached_models_ts_by_backend["agy"] = now
         return list(models)
 
     async def get_default_model(self, *, session_key: str | None = None) -> tuple[str, str]:
-        if self.backend == "dsh":
-            slug = self._cached_default_model
-            models = list(self._cached_models)
+        eff_backend = self.effective_backend(session_key)
+        if eff_backend == "dsh":
+            slug = self._cached_default_model_by_backend.get("dsh", "")
+            models = list(self._cached_models_by_backend.get("dsh") or [])
             if session_key:
                 live = self._processes.get(session_key)
-                if isinstance(live, _LiveAcpProcess) and live.alive:
+                if isinstance(live, _LiveAcpProcess) and live.alive and live.backend == "dsh":
                     slug = live.current_model or slug
                     if live.available_models:
                         models = list(live.available_models)
@@ -1281,14 +1383,16 @@ class AcpRunner:
         return "", ""
 
     async def _spawn_and_init_acp(self, session_key: str) -> _LiveAcpProcess:
-        persona_key, persona_disp, persona_prompt = self.resolve_persona(session_key)
-        cmd = self._build_acp_command(persona_key=persona_key, persona_prompt=persona_prompt)
+        eff_backend = self.effective_backend(session_key)
+        eff_disp = self.backend_display_name_for(session_key)
+        persona_key, persona_disp, persona_prompt = self.resolve_persona(session_key, backend=eff_backend)
+        cmd = self._build_acp_command(backend=eff_backend, persona_key=persona_key, persona_prompt=persona_prompt)
         cwd = str(Path(self.config.workdir).resolve()) if self.config.workdir else str(Path.cwd().resolve())
         env = build_subprocess_env(proxy_url=self.config.proxy_url)
 
         logger.info(
             "Spawning %s ACP subprocess: %s (cwd=%s, HTTPS_PROXY=%s)",
-            self.backend_display_name,
+            eff_disp,
             " ".join(cmd),
             cwd,
             env.get("HTTPS_PROXY") or "direct",
@@ -1302,8 +1406,8 @@ class AcpRunner:
             env=env,
             limit=8 * 1024 * 1024,
         )
-        self._track_child_pid(proc.pid)
-        live = _LiveAcpProcess(proc=proc, backend=self.backend)
+        self._track_child_pid(proc.pid, backend=eff_backend)
+        live = _LiveAcpProcess(proc=proc, backend=eff_backend)
         try:
             init_resp = await live.rpc(
                 "initialize",
@@ -1317,11 +1421,11 @@ class AcpRunner:
             if "error" in init_resp:
                 raise RuntimeError(f"ACP initialize failed: {init_resp['error']}")
 
-            conv_key = self._conv_storage_key(session_key, persona_key)
-            mcp_servers = self._build_acp_mcp_servers()
+            conv_key = self._conv_storage_key(session_key, persona_key, backend=eff_backend)
+            mcp_servers = self._build_acp_mcp_servers(backend=eff_backend)
             meta_arg = (
                 {"antigravity": {"systemPrompt": {"append": persona_prompt}}}
-                if (self.backend == "agy" and persona_prompt)
+                if (eff_backend == "agy" and persona_prompt)
                 else None
             )
 
@@ -1368,7 +1472,7 @@ class AcpRunner:
             if persona_key:
                 logger.info(
                     "Initialized %s ACP session %s with persona=%s (%s).",
-                    self.backend_display_name,
+                    eff_disp,
                     sid[:12],
                     persona_disp,
                     persona_key,
@@ -1381,7 +1485,7 @@ class AcpRunner:
             if "configOptions" in res_body:
                 live.apply_config_options(res_body.get("configOptions"))
                 if live.current_model:
-                    self._cached_default_model = live.current_model
+                    self._cached_default_model_by_backend[eff_backend] = live.current_model
 
             models_obj = res_body.get("models")
             if isinstance(models_obj, dict):
@@ -1403,7 +1507,7 @@ class AcpRunner:
 
             # Apply configured mode (AGY only; DSH omits/rejects mode)
             mode_val = (self.config.mode or "").strip()
-            if self.backend == "agy" and mode_val and not self.config.dangerously_skip_permissions:
+            if eff_backend == "agy" and mode_val and not self.config.dangerously_skip_permissions:
                 try:
                     await live.rpc("session/set_mode", {"sessionId": sid, "modeId": mode_val}, timeout=10.0)
                 except Exception as exc:
@@ -1425,63 +1529,179 @@ class AcpRunner:
 
             return live
         except Exception:
+            pid = live.proc.pid
             await live.terminate()
+            self._untrack_child_pid(pid, backend=eff_backend)
             raise
 
     async def _ensure_acp_session(self, session_key: str) -> _LiveAcpProcess:
-        expected_persona, _, _ = self.resolve_persona(session_key)
+        expected_backend = self.effective_backend(session_key)
+        expected_persona, _, _ = self.resolve_persona(session_key, backend=expected_backend)
         existing = self._processes.get(session_key)
         if (
             isinstance(existing, _LiveAcpProcess)
             and existing.alive
             and existing.conversation_id
+            and existing.backend == expected_backend
             and existing.persona_key == expected_persona
         ):
             return existing
 
         lock = self._lock_for(session_key)
         async with lock:
+            expected_backend = self.effective_backend(session_key)
+            expected_persona, _, _ = self.resolve_persona(session_key, backend=expected_backend)
             existing = self._processes.get(session_key)
             if (
                 isinstance(existing, _LiveAcpProcess)
                 and existing.alive
                 and existing.conversation_id
+                and existing.backend == expected_backend
                 and existing.persona_key == expected_persona
             ):
                 return existing
             if existing is not None:
                 self._processes.pop(session_key, None)
-                await existing.terminate()
+                pid = existing.proc.pid
+                old_b = getattr(existing, "backend", expected_backend)
+                await existing.close_gracefully(wait_timeout=3.0)
+                self._untrack_child_pid(pid, backend=old_b)
             live = await self._spawn_and_init_acp(session_key)
             self._processes[session_key] = live
             return live
 
     async def prewarm(self, session_key: str) -> bool:
         """Eagerly spawn a warm subprocess for session_key so the first user message avoids cold-start."""
-        if self.use_acp:
-            expected_persona, _, _ = self.resolve_persona(session_key)
+        eff_backend = self.effective_backend(session_key)
+        eff_disp = self.backend_display_name_for(session_key)
+        if self.use_acp_for(session_key):
+            expected_persona, _, _ = self.resolve_persona(session_key, backend=eff_backend)
             existing = self._processes.get(session_key)
             if (
                 isinstance(existing, _LiveAcpProcess)
                 and existing.alive
                 and existing.conversation_id
+                and existing.backend == eff_backend
                 and existing.persona_key == expected_persona
             ):
                 return False
             await self._ensure_acp_session(session_key)
-            logger.info("Pre-warmed %s ACP session for session=%s.", self.backend_display_name, session_key)
+            logger.info("Pre-warmed %s ACP session for session=%s.", eff_disp, session_key)
             return True
 
         lock = self._lock_for(session_key)
         async with lock:
             existing = self._processes.get(session_key)
-            if existing is not None and existing.alive:
+            if isinstance(existing, _LiveLegacyAgyProcess) and existing.alive:
                 return False
+            if existing is not None:
+                self._processes.pop(session_key, None)
+                pid = existing.proc.pid
+                old_b = getattr(existing, "backend", eff_backend)
+                await existing.close_gracefully(wait_timeout=3.0)
+                self._untrack_child_pid(pid, backend=old_b)
             saved_cid = self._conversations.get(session_key)
             live = await self._spawn_process(session_key=session_key, resume_conversation_id=saved_cid)
             self._processes[session_key] = live
             logger.info("Pre-warmed agy subprocess for session=%s (resume=%s).", session_key, bool(saved_cid))
             return True
+
+    def check_backend_available(self, backend: str) -> tuple[bool, str]:
+        b = (backend or "agy").strip().lower()
+        if b not in ("agy", "dsh"):
+            return False, f"不支持的后端 '{backend}'"
+        if b in self._command_overrides_by_backend or self._command_override is not None:
+            return True, "override"
+        if b == "agy":
+            exe = resolve_agy_binary(self.config.agy_bin)
+            ok = bool(exe and (Path(exe).is_file() or shutil.which(exe) is not None))
+            if ok:
+                return True, exe
+            return (
+                False,
+                f"未检测到官方 AGY CLI（{self.config.agy_bin}），请先安装并登录 agy，或在 config.yaml 中配置 acp_bridge.agy_bin。",
+            )
+        argv = resolve_dsh_command(
+            self.config.dsh_bin,
+            profile=(self.config.dsh_profile or "acp").strip() or "acp",
+        )
+        if not argv:
+            return False, "未检测到官方 DSH CLI（@deepseek-ai/dsh）。"
+        head = argv[0]
+        head_ok = Path(head).is_file() or shutil.which(head) is not None
+        if head_ok and Path(head).name.lower() == "cmd.exe" and len(argv) >= 3:
+            target = argv[2]
+            head_ok = Path(target).is_file() or shutil.which(target) is not None
+        if head_ok:
+            return True, " ".join(argv[:2])
+        return (
+            False,
+            f"未检测到官方 DSH CLI（{self.config.dsh_bin}）。"
+            "请先在宿主机安装 npm i -g @deepseek-ai/dsh 并完成登录，或在 config.yaml 中设置 acp_bridge.dsh_bin。",
+        )
+
+    async def set_backend(
+        self,
+        session_key: str,
+        backend: str,
+        *,
+        prewarm_now: bool | None = None,
+    ) -> dict[str, Any]:
+        """Hot-switch active agent backend ('agy' or 'dsh', or ''/'default') for session_key."""
+        norm = self.normalize_backend_name(backend)
+        old_override = self._backends.get(session_key, "")
+        old_backend = self.effective_backend(session_key)
+        target_backend = norm or self.backend
+
+        ok, detail = self.check_backend_available(target_backend)
+        if not ok:
+            raise FileNotFoundError(detail)
+
+        if norm:
+            self._backends[session_key] = norm
+        else:
+            self._backends.pop(session_key, None)
+
+        changed = old_backend != target_backend
+        if changed:
+            lock = self._lock_for(session_key)
+            async with lock:
+                live = self._processes.pop(session_key, None)
+                if live is not None:
+                    pid = live.proc.pid
+                    await live.close_gracefully(wait_timeout=3.0)
+                    self._untrack_child_pid(pid, backend=old_backend)
+            self._save_sessions()
+
+            should_prewarm = (
+                (self.config.prewarm_on_startup and int(self.config.idle_timeout_seconds) < 0)
+                if prewarm_now is None
+                else bool(prewarm_now)
+            )
+            if should_prewarm:
+                try:
+                    await self.prewarm(session_key)
+                except Exception as exc:
+                    if old_override:
+                        self._backends[session_key] = old_override
+                    else:
+                        self._backends.pop(session_key, None)
+                    self._save_sessions()
+                    old_disp = "DSH" if old_backend == "dsh" else "AGY"
+                    new_disp = "DSH" if target_backend == "dsh" else "AGY"
+                    raise RuntimeError(f"切换到 {new_disp} 失败（已自动保留原后端 {old_disp}）：{exc}") from exc
+        elif old_override != norm:
+            self._save_sessions()
+
+        return {
+            "changed": changed,
+            "old_backend": old_backend,
+            "new_backend": target_backend,
+            "warm": self.is_process_warm(session_key),
+            "model": self.effective_model(session_key),
+            "persona": self.active_persona_label(session_key),
+            "conversation_id": self.get_conversation_id(session_key) or "",
+        }
 
     async def set_model(self, session_key: str, model_slug: str) -> bool:
         """Update model override for session_key.
@@ -1490,6 +1710,8 @@ class AcpRunner:
         cycles to the target persona's isolated ACP session when switching across personas.
         Returns True if the active persona changed.
         """
+        eff_backend = self.effective_backend(session_key)
+        eff_disp = self.backend_display_name_for(session_key)
         old_persona, _, _ = self.resolve_persona(session_key)
         slug = model_slug.strip()
         mkey = self._model_storage_key(session_key)
@@ -1501,12 +1723,12 @@ class AcpRunner:
         new_persona, _, _ = self.resolve_persona(session_key)
         persona_changed = old_persona != new_persona
 
-        if self.use_acp and not persona_changed:
+        if self.use_acp_for(session_key) and not persona_changed:
             live = self._processes.get(session_key)
-            if isinstance(live, _LiveAcpProcess) and live.alive and live.conversation_id and slug:
+            if isinstance(live, _LiveAcpProcess) and live.alive and live.conversation_id and live.backend == eff_backend and slug:
                 try:
                     await self._apply_live_model(live, slug)
-                    logger.info("Hot-switched %s ACP model for %s -> %s", self.backend_display_name, session_key, slug)
+                    logger.info("Hot-switched %s ACP model for %s -> %s", eff_disp, session_key, slug)
                     return False
                 except Exception as exc:
                     logger.warning("ACP hot set_model failed (%s); recycling process.", exc)
@@ -1515,13 +1737,18 @@ class AcpRunner:
         async with lock:
             live = self._processes.pop(session_key, None)
             if live is not None:
+                pid = live.proc.pid
+                old_b = getattr(live, "backend", eff_backend)
                 await live.close_gracefully(wait_timeout=3.0)
+                self._untrack_child_pid(pid, backend=old_b)
         if self.config.prewarm_on_startup and int(self.config.idle_timeout_seconds) < 0:
-            asyncio.create_task(self._safe_prewarm(session_key), name=f"{self.backend}:prewarm:{session_key[:8]}")
+            asyncio.create_task(self._safe_prewarm(session_key), name=f"{eff_backend}:prewarm:{session_key[:8]}")
         return persona_changed
 
     async def set_effort(self, session_key: str, effort: str) -> None:
         """Update reasoning effort override for session_key (hot-switched in ACP mode when warm)."""
+        eff_backend = self.effective_backend(session_key)
+        eff_disp = self.backend_display_name_for(session_key)
         val = effort.strip().lower()
         ekey = self._model_storage_key(session_key)
         if val:
@@ -1530,12 +1757,12 @@ class AcpRunner:
             self._efforts.pop(ekey, None)
         self._save_sessions()
 
-        if self.use_acp:
+        if self.use_acp_for(session_key):
             live = self._processes.get(session_key)
-            if isinstance(live, _LiveAcpProcess) and live.alive and live.conversation_id and val:
+            if isinstance(live, _LiveAcpProcess) and live.alive and live.conversation_id and live.backend == eff_backend and val:
                 try:
                     await self._apply_live_effort(live, val)
-                    logger.info("Hot-switched %s ACP effort for %s -> %s", self.backend_display_name, session_key, val)
+                    logger.info("Hot-switched %s ACP effort for %s -> %s", eff_disp, session_key, val)
                     return
                 except Exception as exc:
                     logger.warning("ACP hot set_effort failed (%s); recycling process.", exc)
@@ -1544,15 +1771,18 @@ class AcpRunner:
         async with lock:
             live = self._processes.pop(session_key, None)
             if live is not None:
+                pid = live.proc.pid
+                old_b = getattr(live, "backend", eff_backend)
                 await live.close_gracefully(wait_timeout=3.0)
+                self._untrack_child_pid(pid, backend=old_b)
         if self.config.prewarm_on_startup and int(self.config.idle_timeout_seconds) < 0:
-            asyncio.create_task(self._safe_prewarm(session_key), name=f"{self.backend}:prewarm:{session_key[:8]}")
+            asyncio.create_task(self._safe_prewarm(session_key), name=f"{eff_backend}:prewarm:{session_key[:8]}")
 
     async def _safe_prewarm(self, session_key: str) -> None:
         try:
             await self.prewarm(session_key)
         except Exception as exc:
-            logger.warning("Background %s prewarm failed for %s: %s", self.backend_display_name, session_key, exc)
+            logger.warning("Background %s prewarm failed for %s: %s", self.backend_display_name_for(session_key), session_key, exc)
 
     async def _spawn_process(
         self,
@@ -1578,12 +1808,13 @@ class AcpRunner:
             env=env,
             limit=8 * 1024 * 1024,
         )
-        self._track_child_pid(proc.pid)
+        self._track_child_pid(proc.pid, backend="agy")
         return _LiveLegacyAgyProcess(proc=proc, conversation_id=resume_conversation_id or "")
 
     def _schedule_idle_close(self, session_key: str, live: _LiveLegacyAgyProcess | _LiveAcpProcess) -> None:
         live.cancel_idle_timer()
         timeout = int(self.config.idle_timeout_seconds)
+        eff_b = getattr(live, "backend", self.effective_backend(session_key))
         if timeout < 0:
             return
         if timeout == 0:
@@ -1592,20 +1823,20 @@ class AcpRunner:
                     self._processes.pop(session_key, None)
                     await live.close_gracefully()
 
-            live.idle_timer = asyncio.create_task(_immediate_close(), name=f"{self.backend}:close:{session_key[:8]}")
+            live.idle_timer = asyncio.create_task(_immediate_close(), name=f"{eff_b}:close:{session_key[:8]}")
             return
 
         async def _idle_sleep() -> None:
             try:
                 await asyncio.sleep(timeout)
                 if not self.is_busy(session_key) and self._processes.get(session_key) is live:
-                    logger.info("Closing idle %s subprocess for session=%s after %ds.", self.backend, session_key, timeout)
+                    logger.info("Closing idle %s subprocess for session=%s after %ds.", eff_b, session_key, timeout)
                     self._processes.pop(session_key, None)
                     await live.close_gracefully()
             except asyncio.CancelledError:
                 pass
 
-        live.idle_timer = asyncio.create_task(_idle_sleep(), name=f"{self.backend}:idle:{session_key[:8]}")
+        live.idle_timer = asyncio.create_task(_idle_sleep(), name=f"{eff_b}:idle:{session_key[:8]}")
 
     async def _execute_turn_on_process(
         self,
@@ -1703,11 +1934,12 @@ class AcpRunner:
         on_text: TextCallback | None = None,
     ) -> AcpTurnResult:
         live = await self._ensure_acp_session(session_key)
-        if not allow_steer or not self.supports_steering:
+        if not allow_steer or not self.supports_steering_for(session_key):
             while live.active_turn is not None and live.alive:
                 await live.idle_event.wait()
             live = await self._ensure_acp_session(session_key)
 
+        eff_disp = "DSH" if live.backend == "dsh" else "AGY"
         live.cancel_idle_timer()
         rid = live.alloc_rpc_id()
         turn = _AcpTurnState(rpc_id=rid, on_step=on_step, on_text=on_text)
@@ -1717,7 +1949,7 @@ class AcpRunner:
             prev.superseded = True
             logger.info(
                 "Steering active %s ACP turn (prev rpc_id=%d -> new rpc_id=%d) for session=%s.",
-                self.backend_display_name,
+                eff_disp,
                 prev.rpc_id,
                 rid,
                 session_key,
@@ -1820,7 +2052,7 @@ class AcpRunner:
         on_step: StepCallback | None = None,
         on_text: TextCallback | None = None,
     ) -> AcpTurnResult:
-        if self.use_acp:
+        if self.use_acp_for(session_key):
             return await self._ask_acp(
                 session_key,
                 prompt,
@@ -1897,21 +2129,23 @@ class AcpRunner:
 
     async def reset(self, session_key: str) -> None:
         await self.abort(session_key, force_kill=True)
-        pkey, _, _ = self.resolve_persona(session_key)
-        conv_key = self._conv_storage_key(session_key, pkey)
+        eff_backend = self.effective_backend(session_key)
+        pkey, _, _ = self.resolve_persona(session_key, backend=eff_backend)
+        conv_key = self._conv_storage_key(session_key, pkey, backend=eff_backend)
         if conv_key in self._conversations:
             self._conversations.pop(conv_key, None)
             self._save_sessions()
         if self.config.prewarm_on_startup and int(self.config.idle_timeout_seconds) < 0:
-            asyncio.create_task(self._safe_prewarm(session_key), name=f"{self.backend}:prewarm:{session_key[:8]}")
+            asyncio.create_task(self._safe_prewarm(session_key), name=f"{eff_backend}:prewarm:{session_key[:8]}")
 
     async def shutdown(self) -> None:
         items = list(self._processes.items())
         self._processes.clear()
         for _, live in items:
             pid = live.proc.pid
+            old_b = getattr(live, "backend", self.backend)
             await live.close_gracefully(wait_timeout=3.0)
-            self._untrack_child_pid(pid)
+            self._untrack_child_pid(pid, backend=old_b)
 
 
 AgyRunner = AcpRunner
