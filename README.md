@@ -14,7 +14,7 @@
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows-0078d4?style=flat-square" />
   <img alt="Protocol" src="https://img.shields.io/badge/protocol-MCP%20%7C%20ACP%20v1-0ea5e9?style=flat-square" />
   <img alt="Backends" src="https://img.shields.io/badge/ACP%20backends-AGY%20%7C%20DSH-8b5cf6?style=flat-square" />
-  <img alt="Tests" src="https://img.shields.io/badge/tests-73%20passed-10b981?style=flat-square" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-77%20passed-10b981?style=flat-square" />
 </p>
 
 <p>
@@ -38,7 +38,7 @@ MochiPaw 采用清晰的三层解耦架构：**`QQ Bot（交互入口）` → `A
 ### 1. 💬 QQ Bot 交互层
 
 - **官方 QQ Bot 原生流式 & 自适应渲染**：基于 QQ 官方 C2C WebSocket 网关，支持原生打字机流式 Markdown（`/stream`）；未开放原生 Markdown 权限时自动无感降级为高清 Markdown 卡片图或去星号美化纯文本（`/md`），同时保留独立 OneBot v11 模式（`mochipaw serve`）。
-- **双向多模态与受限文件附件**：支持自动把挂机机截图推送到 QQ、接收用户发图看图排障，以及受扩展名 + MIME 双重白名单与三层大小上限保护的非图片文件附件（`.json` / `.txt` / `.md` / `.yaml` / `.csv` / `.log` / `.pdf` / `.zip` 等）。
+- **双向多模态与受限文件收发**：支持自动把挂机机截图推送到 QQ、接收用户发图看图排障，以及受扩展名 + MIME 双重白名单与三层大小上限保护的非图片文件附件（`.json` / `.txt` / `.md` / `.yaml` / `.csv` / `.log` / `.pdf` / `.zip` 等）；反向也能通过 `qq_send_file` 把本机生成的 PDF / Markdown / 压缩包以 QQ 文件卡片发到手机（>5MB 自动分片上传，仅允许外发配置目录内文件并拦截 `.env` / `config.yaml` / 私钥等敏感文件）。
 - **零配额快捷指令 & 后台反向唤醒**：桥接层秒级响应 `/model`、`/effort`、`/status`、`/stop`、`/compact`、`/new` 等高频指令；长耗时挂机结束后自动携带结算截图 / OCR 或日志摘要反向唤醒汇报。
 - **白名单远程热更新**：管理员可直接发送 `/restart` 或 `/update`，由外层守护进程自动执行 `git pull --ff-only`、按需同步插件、优雅重启并在就绪后主动推送 QQ 回执（存在活跃任务或 `MAA.exe` 运行中时默认拦截防撞车）。
 
@@ -112,7 +112,7 @@ flowchart LR
 ## 🛠️ 内置 MCP 工具
 
 > [!TIP]
-> 独立运行 `mochipaw mcp` 时暴露全部 **14 个核心工具**；通过 `mochipaw acp-qq` 启动（无论选 `agy` 还是 `dsh` 后端）时会额外自动注册 QQ 桥接专属的 `qq_send_image`，共 **15 个工具**。
+> 独立运行 `mochipaw mcp` 时暴露全部 **14 个核心工具**；通过 `mochipaw acp-qq` 启动（无论选 `agy` 还是 `dsh` 后端）时会额外自动注册 QQ 桥接专属的 `qq_send_image` 与 `qq_send_file`，共 **16 个工具**。
 
 | 分类 | 工具名 | 核心能力 |
 |---|---|---|
@@ -131,6 +131,7 @@ flowchart LR
 | **培养队列管理** | `arknights_plan_manage` | 持久化维护本地培养清单 `data/arknights_plans.json`（`list` / `add` / `update` / `remove` / `reorder` / `clear`） |
 | **解包缓存维护** | `arknights_update_gamedata` | 刷新 `Kengxxiao/ArknightsGameData` 国服精简缓存，可选同步刷新 PRTS 快照与企鹅物流掉落矩阵 |
 | **QQ 推图专属** | `qq_send_image` | 仅 `acp-qq` 模式自动注册，将本机截图直接发送给当前对话的 QQ 用户 |
+| **QQ 发文件专属** | `qq_send_file` | 仅 `acp-qq` 模式自动注册，将 PDF / Markdown / ZIP 等文件以 QQ 文件卡片发给当前用户（大文件分片上传、目录白名单与敏感文件拦截） |
 
 ---
 
@@ -258,7 +259,7 @@ MochiPaw/
 │   │   ├── emulator/                       # MuMu 12 · ADB 稳定帧抓拍 · WinRT OCR · Windows 计划任务查询
 │   │   └── arknights/                      # PRTS 抄作业 · MaaCore 隔离 Worker · MAA 配置/日志/更新 · 森空岛/解包/企鹅物流规划
 │   └── mcp/                                # 标准 stdio & Streamable HTTP MCP Server
-└── tests/                                  # 覆盖桥接、MCP、OCR、PRTS、森空岛与规划求解的 73 项单元测试
+└── tests/                                  # 覆盖桥接、MCP、OCR、PRTS、森空岛与规划求解的 77 项单元测试
 ```
 
 </details>
@@ -272,7 +273,7 @@ MochiPaw/
 - **热更新防撞车**：`/restart` 与 `/update` 仅限 `qq_official.allowed_openids` 白名单管理员触发；存在活跃任务或 `MAA.exe` 运行中时默认拦截，防止误杀挂机。
 - **入站附件安全**：QQ 文件附件接收执行扩展名与 MIME 双重白名单、文件名穿越与保留字清洗，以及元数据 / `Content-Length` / 流式分块三层大小上限拦截。
 
-运行全量单元测试（共 73 项，Mock 全链路覆盖 QQ、ACP 双后端、MCP、OCR、PRTS 与企鹅物流求解）：
+运行全量单元测试（共 77 项，Mock 全链路覆盖 QQ、ACP 双后端、MCP、OCR、PRTS 与企鹅物流求解）：
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v

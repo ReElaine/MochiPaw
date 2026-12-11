@@ -12,8 +12,11 @@ from mochipaw.bot.qq_official import (
     IMAGE_EXTENSIONS,
     InboundAttachment,
     OfficialQQMessage,
+    OutboundFileError,
     QQOfficialBotClient,
     format_file_size,
+    resolve_outbound_file,
+    sanitize_inbound_filename,
 )
 from mochipaw.bridge.acp_runner import AcpRunner
 from mochipaw.bridge.cli_updater import (
@@ -216,6 +219,96 @@ class AcpQQBridgeService:
                 },
                 handler=self._tool_qq_send_image,
             )
+        )
+        self.registry.register(
+            ToolSpec(
+                name="qq_send_file",
+                description=(
+                    "将本机生成的非图片文件（PDF / Markdown / HTML / TXT / CSV / JSON / ZIP 等）以 QQ 文件卡片形式"
+                    "发送到当前用户的 QQ 私聊窗口（支持 >5MB 大文件自动分片上传）。出于安全考虑仅允许发送配置目录内的文件"
+                    "（默认 data 目录，建议先把要发送的文件写入 data\\qq_outbox\\），并拒绝 .env、config.yaml、私钥等敏感文件。"
+                    "发送图片请改用 qq_send_image。"
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "file_path": {
+                            "type": "string",
+                            "description": "本机文件绝对路径（例如 D:\\MochiPaw\\data\\qq_outbox\\report.pdf）。",
+                        },
+                        "filename": {
+                            "type": "string",
+                            "description": "可选，接收端显示的文件名（默认取原文件名；省略扩展名时自动沿用原扩展名）。",
+                        },
+                        "caption": {
+                            "type": "string",
+                            "description": "可选，文件发送后附带的一句说明文字。",
+                        },
+                    },
+                    "required": ["file_path"],
+                },
+                handler=self._tool_qq_send_file,
+            )
+        )
+
+    def _outbound_allowed_roots(self) -> list[Path]:
+        qcfg = self.config.qq_official
+        raw_roots = [str(r).strip() for r in (qcfg.outbound_allowed_roots or []) if str(r).strip()]
+        if not raw_roots:
+            raw_roots = [self.config.runtime.data_dir, qcfg.outbound_media_dir]
+        roots: list[Path] = []
+        for r in raw_roots:
+            try:
+                p = Path(r).expanduser().resolve()
+            except OSError:
+                continue
+            if p not in roots:
+                roots.append(p)
+        return roots
+
+    @staticmethod
+    def _outbound_display_name(resolved: Path, override: str) -> str:
+        if not override.strip():
+            return resolved.name
+        stem, ext = sanitize_inbound_filename(override, fallback_stem="")
+        stem = stem or resolved.stem or "file"
+        return f"{stem}{ext or resolved.suffix}"
+
+    async def _tool_qq_send_file(self, args: dict[str, Any], _ctx: SessionContext) -> ToolResult:
+        file_path = str(args.get("file_path") or "").strip()
+        filename = str(args.get("filename") or "").strip()
+        caption = str(args.get("caption") or "").strip()
+        openid = self._active_turn_openid or self._last_active_openid
+        if not openid:
+            return ToolResult(output={"error": "当前没有关联的 QQ 用户会话，无法发送文件。"}, is_error=True)
+        try:
+            resolved = resolve_outbound_file(
+                file_path,
+                self._outbound_allowed_roots(),
+                max_bytes=int(self.config.qq_official.outbound_max_file_bytes or 0),
+            )
+        except OutboundFileError as exc:
+            return ToolResult(output={"error": str(exc)}, is_error=True)
+
+        display_name = self._outbound_display_name(resolved, filename)
+        size = resolved.stat().st_size
+        try:
+            await self.qq.send_c2c_local_file(openid, resolved, filename=display_name, caption=caption)
+        except Exception as exc:
+            logger.warning("qq_send_file failed for %s: %s", resolved, exc)
+            return ToolResult(
+                output={"error": f"QQ 文件发送失败：{type(exc).__name__}: {exc}", "file_path": str(resolved)},
+                is_error=True,
+            )
+        self._turn_explicit_image_sent = True
+        return ToolResult(
+            output={
+                "sent": True,
+                "openid": openid,
+                "file_path": str(resolved),
+                "filename": display_name,
+                "size": format_file_size(size),
+            }
         )
 
     async def _tool_qq_send_image(self, args: dict[str, Any], _ctx: SessionContext) -> ToolResult:

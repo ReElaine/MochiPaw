@@ -114,6 +114,12 @@ qq_official:
   inbound_max_file_bytes: 10485760
   # 可选：自定义允许的非图片文件扩展名白名单（留空则使用内置白名单：.json/.txt/.md/.yaml/.yml/.csv/.log/.pdf/.zip 等）
   inbound_allowed_extensions: []
+  # qq_send_file 外发文件：建议 Agent 先把要发送的文件写到该目录（启动时自动创建）
+  outbound_media_dir: "data\\qq_outbox"
+  # 单个外发文件大小上限（字节，默认 50MB；>5MB 自动走官方分片上传）
+  outbound_max_file_bytes: 52428800
+  # 允许外发的目录白名单（留空 = runtime.data_dir + outbound_media_dir）；.env / config.yaml / 私钥等敏感文件始终拦截
+  outbound_allowed_roots: []
   # Markdown 渲染模式：
   #   "auto"   = 优先发 QQ 原生 Markdown(msg_type=2)；若平台未开权限，富格式(标题/表格/代码块)自动渲染成高清卡片图，短句发美化纯文本
   #   "native" = 优先原生 Markdown，失败退回美化纯文本

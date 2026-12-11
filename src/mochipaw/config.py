@@ -123,6 +123,10 @@ class QQOfficialConfig:
     inbound_media_dir: str = r"data\qq_inbound"
     inbound_max_file_bytes: int = 10 * 1024 * 1024
     inbound_allowed_extensions: list[str] = field(default_factory=list)
+    # Outbound file sending via qq_send_file (QQ rich media file_type=4)
+    outbound_media_dir: str = r"data\qq_outbox"
+    outbound_max_file_bytes: int = 50 * 1024 * 1024
+    outbound_allowed_roots: list[str] = field(default_factory=list)  # empty -> runtime.data_dir + outbound_media_dir
     markdown_mode: str = "auto"  # "auto" | "native" | "image" | "text"
     streaming_enabled: bool = True  # Use QQ native C2C /stream_messages (replace + markdown)
     stream_throttle_ms: int = 500  # Minimum 300ms per QQ Open Platform rate limits
@@ -217,6 +221,7 @@ class AppConfig:
         Path(self.arknights.copilot_cache_dir).mkdir(parents=True, exist_ok=True)
         Path(self.arknights.gamedata_dir).mkdir(parents=True, exist_ok=True)
         Path(self.qq_official.inbound_media_dir).mkdir(parents=True, exist_ok=True)
+        Path(self.qq_official.outbound_media_dir).mkdir(parents=True, exist_ok=True)
 
 
 def _construct(cls: type, data: dict[str, Any] | None) -> Any:
@@ -260,6 +265,12 @@ def load_config(
     if "inbound_allowed_extensions" in qq_raw and qq_raw["inbound_allowed_extensions"] is not None:
         qq_raw["inbound_allowed_extensions"] = [
             str(x).strip() for x in qq_raw["inbound_allowed_extensions"] if str(x).strip()
+        ]
+    if "outbound_max_file_bytes" in qq_raw and qq_raw["outbound_max_file_bytes"] is not None:
+        qq_raw["outbound_max_file_bytes"] = int(qq_raw["outbound_max_file_bytes"])
+    if "outbound_allowed_roots" in qq_raw:
+        qq_raw["outbound_allowed_roots"] = [
+            str(x).strip() for x in (qq_raw["outbound_allowed_roots"] or []) if str(x).strip()
         ]
     if "app_id" in qq_raw and qq_raw["app_id"] is not None:
         qq_raw["app_id"] = str(qq_raw["app_id"]).strip()

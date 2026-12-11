@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import inspect
 import io
 import json
@@ -52,6 +53,31 @@ MAX_STREAM_FLUSH_RETRIES = 3
 
 # Inbound attachment download allowlist & safety bounds
 DEFAULT_INBOUND_MAX_FILE_BYTES = 10 * 1024 * 1024  # 10 MB
+
+# Outbound rich-media file sending (QQ OpenAPI v2 file_type=4)
+QQ_FILE_TYPE_FILE = 4
+DEFAULT_OUTBOUND_MAX_FILE_BYTES = 50 * 1024 * 1024  # 50 MB
+QQ_DIRECT_UPLOAD_MAX_BYTES = 5 * 1024 * 1024  # base64 file_data path limit
+QQ_MD5_10M_BYTES = 10002432  # `md5_10m` covers only the first 10002432 bytes
+QQ_UPLOAD_ATTEMPTS = 3
+QQ_RETRYABLE_UPLOAD_CODES: tuple[str, ...] = ("40093001", "850027")
+_SENSITIVE_DIR_NAMES: frozenset[str] = frozenset({".ssh", ".git", ".gnupg", ".aws", ".azure", ".kube"})
+_SENSITIVE_FILE_NAMES: frozenset[str] = frozenset({
+    "config.yaml",
+    "config.yml",
+    "acp_sessions.json",
+    "agy_sessions.json",
+    "known_hosts",
+    "authorized_keys",
+    "administrators_authorized_keys",
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+    ".git-credentials",
+})
+_SENSITIVE_SUFFIXES: frozenset[str] = frozenset({".pem", ".key", ".p12", ".pfx", ".kdbx", ".ppk", ".keystore", ".jks"})
+_SENSITIVE_NAME_PREFIXES: tuple[str, ...] = (".env", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa")
+_SENSITIVE_NAME_KEYWORDS: tuple[str, ...] = ("credential", "secret", "private_key", "privatekey")
 
 IMAGE_EXTENSIONS: frozenset[str] = frozenset({
     ".png",
@@ -228,6 +254,80 @@ def classify_inbound_attachment(
 def _is_loopback_url(url: str) -> bool:
     host = (urlsplit(url).hostname or "").lower()
     return host in ("127.0.0.1", "localhost", "::1")
+
+
+class OutboundFileError(ValueError):
+    """Raised when a local file is not allowed to be sent to QQ (missing, oversized, sensitive, or outside roots)."""
+
+
+def is_sensitive_outbound_path(path: Path) -> bool:
+    """Return True for credentials, private keys, env files and other secrets that must never leave the host."""
+    name = path.name.lower()
+    if any(part.lower() in _SENSITIVE_DIR_NAMES for part in path.parts[:-1]):
+        return True
+    if name in _SENSITIVE_FILE_NAMES:
+        return True
+    if path.suffix.lower() in _SENSITIVE_SUFFIXES:
+        return True
+    if any(name.startswith(prefix) for prefix in _SENSITIVE_NAME_PREFIXES):
+        return True
+    return any(kw in name for kw in _SENSITIVE_NAME_KEYWORDS)
+
+
+def resolve_outbound_file(
+    file_path: str | Path,
+    allowed_roots: list[Path] | list[str],
+    max_bytes: int = DEFAULT_OUTBOUND_MAX_FILE_BYTES,
+) -> Path:
+    """Validate a local file for outbound QQ sending and return its resolved absolute path.
+
+    Enforces: existence, regular file, allowed root directories (after resolving symlinks / `..`),
+    sensitive-file blocklist, and non-empty size within `max_bytes`.
+    """
+    raw = str(file_path or "").strip().strip('"')
+    if not raw:
+        raise OutboundFileError("未提供要发送的文件路径。")
+    try:
+        resolved = Path(raw).expanduser().resolve(strict=True)
+    except (FileNotFoundError, OSError):
+        raise OutboundFileError(f"文件不存在: {raw}") from None
+    if not resolved.is_file():
+        raise OutboundFileError(f"不是普通文件，无法发送: {resolved}")
+
+    if is_sensitive_outbound_path(resolved):
+        raise OutboundFileError(f"出于安全保护，禁止发送敏感文件（凭据/密钥/配置）: {resolved.name}")
+
+    roots: list[Path] = []
+    for r in allowed_roots or []:
+        r_text = str(r or "").strip()
+        if not r_text:
+            continue
+        try:
+            roots.append(Path(r_text).expanduser().resolve())
+        except OSError:
+            continue
+    if not roots:
+        raise OutboundFileError("未配置允许外发文件的目录（qq_official.outbound_allowed_roots）。")
+    if not any(resolved == root or resolved.is_relative_to(root) for root in roots):
+        roots_str = "; ".join(str(r) for r in roots)
+        raise OutboundFileError(f"文件不在允许外发的目录内（{roots_str}），已拦截: {resolved}")
+
+    size = resolved.stat().st_size
+    if size <= 0:
+        raise OutboundFileError(f"文件为空，无法发送: {resolved.name}")
+    limit = max(1024, int(max_bytes or DEFAULT_OUTBOUND_MAX_FILE_BYTES))
+    if size > limit:
+        raise OutboundFileError(
+            f"文件过大（{format_file_size(size)}，上限 {format_file_size(limit)}），已拦截: {resolved.name}"
+        )
+    return resolved
+
+
+def _as_int(value: Any, default: int = 0) -> int:
+    try:
+        return int(float(str(value).strip()))
+    except (TypeError, ValueError):
+        return default
 
 
 def _split_text_chunks(text: str, max_len: int = 1800) -> list[str]:
@@ -558,6 +658,7 @@ class QQOfficialBotClient:
         self._seen_msg_ids: OrderedDict[str, float] = OrderedDict()
         self._last_inbound_msg: dict[str, tuple[str, float]] = {}
         self._msg_seq_counters: dict[str, int] = {}
+        self._upload_retry_delay: float = 1.0
         self._logged_openids: set[str] = set()
         self._native_markdown_supported: bool | None = None
         self._markdown_mode_override: str | None = None
@@ -930,6 +1031,180 @@ class QQOfficialBotClient:
             user_openid=user_openid,
             image_bytes=p.read_bytes(),
             filename=p.name,
+            caption=caption,
+            reply_msg_id=reply_msg_id,
+        )
+
+    @staticmethod
+    def _is_retryable_upload_error(exc: Exception) -> bool:
+        if isinstance(exc, httpx.TransportError):
+            return True
+        if isinstance(exc, httpx.HTTPStatusError):
+            status = exc.response.status_code if exc.response is not None else 0
+            if status >= 500 or status == 429:
+                return True
+            return any(code in str(exc) for code in QQ_RETRYABLE_UPLOAD_CODES)
+        return False
+
+    async def _post_api_with_retry(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        last_exc: Exception | None = None
+        for attempt in range(QQ_UPLOAD_ATTEMPTS):
+            try:
+                return await self._post_api(path, payload)
+            except (httpx.HTTPStatusError, httpx.TransportError) as exc:
+                last_exc = exc
+                if attempt + 1 >= QQ_UPLOAD_ATTEMPTS or not self._is_retryable_upload_error(exc):
+                    raise
+                logger.warning("QQ API %s retryable failure (attempt %d): %s", path, attempt + 1, exc)
+                await asyncio.sleep(self._upload_retry_delay * (attempt + 1))
+        assert last_exc is not None
+        raise last_exc
+
+    async def _put_upload_part(self, url: str, data: bytes) -> None:
+        client = self._get_http()
+        for attempt in range(QQ_UPLOAD_ATTEMPTS):
+            try:
+                # Presigned URLs carry their own signature: never attach the bot token here.
+                resp = await client.put(url, content=data, timeout=120.0)
+                if resp.status_code < 400:
+                    return
+                err: Exception = httpx.HTTPStatusError(
+                    f"分片上传失败 (HTTP {resp.status_code}): {resp.text[:200]}",
+                    request=resp.request,
+                    response=resp,
+                )
+            except httpx.TransportError as exc:
+                err = exc
+            if attempt + 1 >= QQ_UPLOAD_ATTEMPTS:
+                raise err
+            logger.warning("QQ upload part PUT failed (attempt %d): %s", attempt + 1, err)
+            await asyncio.sleep(self._upload_retry_delay * (attempt + 1))
+
+    async def _upload_c2c_rich_media(
+        self,
+        user_openid: str,
+        data: bytes,
+        file_name: str,
+        file_type: int = QQ_FILE_TYPE_FILE,
+    ) -> str:
+        """Upload bytes as C2C rich media and return the `file_info` handle (nothing is delivered yet).
+
+        Primary path: upload_prepare -> PUT each presigned part -> upload_part_finish -> merge via /files.
+        Fallback: when chunked prepare is rejected and the file is <= 5 MiB, use base64 `file_data` on /files.
+        """
+        base = f"/v2/users/{user_openid}"
+        try:
+            prepared = await self._post_api_with_retry(
+                f"{base}/upload_prepare",
+                {
+                    "file_type": file_type,
+                    "file_size": str(len(data)),
+                    "file_name": file_name,
+                    "md5": hashlib.md5(data).hexdigest(),
+                    "sha1": hashlib.sha1(data).hexdigest(),
+                    "md5_10m": hashlib.md5(data[:QQ_MD5_10M_BYTES]).hexdigest(),
+                },
+            )
+        except httpx.HTTPStatusError as exc:
+            if len(data) > QQ_DIRECT_UPLOAD_MAX_BYTES:
+                raise
+            logger.warning("QQ upload_prepare unavailable (%s); falling back to direct base64 /files upload.", exc)
+            direct = await self._post_api_with_retry(
+                f"{base}/files",
+                {
+                    "file_type": file_type,
+                    "file_data": base64.b64encode(data).decode("ascii"),
+                    "file_name": file_name,
+                    "srv_send_msg": False,
+                },
+            )
+            direct_info = direct.get("file_info")
+            if not direct_info:
+                raise RuntimeError(f"QQ /files 直传成功但未返回 file_info: {direct}") from None
+            return str(direct_info)
+
+        upload_id = str(prepared.get("upload_id") or "").strip()
+        block_size = _as_int(prepared.get("block_size"))
+        raw_parts = prepared.get("parts") if isinstance(prepared.get("parts"), list) else []
+        parts = [p for p in raw_parts if isinstance(p, dict)]
+        if not upload_id or block_size <= 0 or not parts:
+            raise RuntimeError(f"QQ upload_prepare 未返回 upload_id / block_size / parts: {prepared}")
+
+        offset = 0
+        for part in sorted(parts, key=lambda p: _as_int(p.get("index"))):
+            url = str(part.get("url") or part.get("presigned_url") or "").strip()
+            length = _as_int(part.get("block_size")) or block_size
+            chunk = data[offset : offset + length]
+            offset += length
+            if not url or not chunk:
+                raise RuntimeError("QQ upload_prepare 返回的分片缺少上传地址或与文件大小不匹配。")
+            await self._put_upload_part(url, chunk)
+            await self._post_api_with_retry(
+                f"{base}/upload_part_finish",
+                {
+                    "upload_id": upload_id,
+                    "part_index": _as_int(part.get("index")),
+                    "block_size": len(chunk),
+                    "md5": hashlib.md5(chunk).hexdigest(),
+                },
+            )
+        if offset < len(data):
+            raise RuntimeError(f"QQ upload_prepare 分片仅覆盖 {offset}/{len(data)} 字节，已中止。")
+
+        merged = await self._post_api_with_retry(
+            f"{base}/files",
+            {
+                "upload_id": upload_id,
+                "file_type": file_type,
+                "file_name": file_name,
+                "srv_send_msg": False,
+            },
+        )
+        file_info = merged.get("file_info")
+        if not file_info:
+            raise RuntimeError(f"QQ /files 合并成功但未返回 file_info: {merged}")
+        return str(file_info)
+
+    async def send_c2c_file(
+        self,
+        user_openid: str,
+        data: bytes,
+        filename: str,
+        caption: str = "",
+        reply_msg_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Send arbitrary file bytes (PDF / Markdown / zip ...) to a C2C chat as a downloadable QQ file card."""
+        if not data:
+            raise ValueError("文件内容为空，无法发送。")
+        safe_name = (filename or "").strip() or "file.bin"
+        file_info = await self._upload_c2c_rich_media(user_openid, data, safe_name, QQ_FILE_TYPE_FILE)
+        result = await self._post_c2c_message(
+            user_openid,
+            {"msg_type": 7, "media": {"file_info": file_info}},
+            reply_msg_id=reply_msg_id,
+        )
+        if caption.strip():
+            try:
+                await self.send_c2c_text(user_openid, caption.strip(), reply_msg_id=reply_msg_id)
+            except Exception as exc:
+                logger.warning("File sent but caption delivery failed for openid=%s: %s", user_openid, exc)
+        return result
+
+    async def send_c2c_local_file(
+        self,
+        user_openid: str,
+        file_path: str | Path,
+        filename: str = "",
+        caption: str = "",
+        reply_msg_id: str | None = None,
+    ) -> dict[str, Any]:
+        p = Path(file_path)
+        if not p.is_file():
+            raise FileNotFoundError(f"File not found: {p}")
+        return await self.send_c2c_file(
+            user_openid=user_openid,
+            data=p.read_bytes(),
+            filename=(filename or "").strip() or p.name,
             caption=caption,
             reply_msg_id=reply_msg_id,
         )

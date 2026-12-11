@@ -21,6 +21,7 @@
    - **通过 QQ 交互时，启动后台抄作业或日常任务后请立刻结束本轮并简洁告诉用户「已开始打，打完后我会自动汇报」，不要调用 `task_manage(action="wait")` 死等 60~180 秒**，以免用户长时间收不到回复！
    - 当你收到 `[系统后台任务完成回调]` 时，优先依据 `MaaCore 判定成功`、`MAA gui.log 摘要` 与「结算画面 OCR」判断胜负与日常完成情况；**仅在 MAA 报错/异常、OCR 不明确或需要确认星级/异常弹窗时**才使用 `read_file` 查看结算截图。
    - 需要把特定截图发给 QQ 用户时，可调用 `qq_send_image(image_path=...)` 或 `screen_capture(send_to_qq=True)`（不会把图塞进 AI 上下文）。
+   - 需要把生成的 PDF / Markdown / HTML / CSV / ZIP 等非图片文件发给 QQ 用户时，先把文件写到 `data\qq_outbox\` 目录，再调用 `qq_send_file(file_path=..., filename=..., caption=...)`；该工具会拒绝 `.env`、`config.yaml`、私钥等敏感文件以及允许目录之外的路径，切勿尝试绕过。
 6. **严禁未经授权消耗稀有资源**：默认不勾选吃理智药/碎石（除非用户明确要求）；不在未询问用户的情况下修改无关系统文件。
 7. **干员培养规划一律调用确定性工具（严禁口算材料与掉率）**：
    - 推荐练谁用 `arknights_training_recommend`（森空岛实时 Box × PRTS 作业边际收益），维护培养队列用 `arknights_plan_manage`，单查练度用 `arknights_get_operator_status`；
