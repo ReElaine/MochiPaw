@@ -19,6 +19,7 @@ from mochipaw.bridge.codex_app_server import (
     build_codex_subprocess_env,
     resolve_codex_base_command,
     resolve_codex_binary,
+    wait_with_activity,
 )
 from mochipaw.config import AcpBridgeConfig
 
@@ -30,6 +31,116 @@ BACKEND_DISPLAY_NAMES = {
     "dsh": "DSH",
     "codex": "Codex",
 }
+
+_TRANSCRIPT_TAIL_BYTES = 262_144
+
+
+def infer_agy_context_window(model_slug: str = "", *, default_window: int = 512_000) -> int:
+    """Infer AGY model context window size from its slug."""
+    low = (model_slug or "").strip().lower()
+    if "claude" in low:
+        return 200_000
+    if "gemini-2" in low or "gemini-3" in low:
+        return 1_000_000
+    return default_window
+
+
+def _safe_nonneg_int(val: Any) -> int | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, (int, float)):
+        num = int(val)
+        return num if num >= 0 else None
+    if isinstance(val, str):
+        s = val.strip()
+        if s.isdigit():
+            return int(s)
+    return None
+
+
+def _default_agy_brain_roots() -> list[Path]:
+    roots: list[Path] = []
+    custom_root = os.environ.get("ANTIGRAVITY_EXECUTABLE_DATA_DIR", "").strip()
+    if custom_root:
+        roots.append(Path(custom_root) / "brain")
+    home = Path.home()
+    for rel in (".gemini/antigravity-cli/brain", ".gemini/antigravity/brain"):
+        cand = home / rel
+        if cand not in roots:
+            roots.append(cand)
+    return roots
+
+
+def read_agy_transcript_context_usage(
+    conversation_id: str,
+    *,
+    brain_roots: list[Path] | None = None,
+    default_window: int = 512_000,
+) -> tuple[int, int] | None:
+    """Read ground-truth context usage `(used_tokens, window_tokens)` from AGY's transcript tail."""
+    cid = (conversation_id or "").strip()
+    if not cid or "/" in cid or "\\" in cid or ".." in cid:
+        return None
+
+    roots = list(brain_roots) if brain_roots is not None else _default_agy_brain_roots()
+    transcript_path: Path | None = None
+    for root in roots:
+        cand = Path(root) / cid / ".system_generated" / "logs" / "transcript.jsonl"
+        if cand.is_file():
+            transcript_path = cand
+            break
+    if transcript_path is None:
+        return None
+
+    try:
+        file_size = transcript_path.stat().st_size
+        if file_size <= 0:
+            return None
+        with transcript_path.open("rb") as fh:
+            if file_size > _TRANSCRIPT_TAIL_BYTES:
+                fh.seek(file_size - _TRANSCRIPT_TAIL_BYTES)
+                chunk = fh.read(_TRANSCRIPT_TAIL_BYTES)
+                # Drop leading partial line when starting mid-file
+                nl = chunk.find(b"\n")
+                chunk = chunk[nl + 1 :] if nl >= 0 else b""
+            else:
+                chunk = fh.read()
+    except OSError as exc:
+        logger.debug("Failed reading AGY transcript %s: %s", transcript_path, exc)
+        return None
+
+    for raw_line in reversed(chunk.decode("utf-8", errors="replace").splitlines()):
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+
+        stype = str(obj.get("type") or "").strip().upper()
+        model_slug = str(obj.get("model") or "").strip()
+        window = infer_agy_context_window(model_slug, default_window=default_window)
+
+        if stype == "CHECKPOINT":
+            out_tok = _safe_nonneg_int(obj.get("output_tokens"))
+            return (out_tok if out_tok is not None else 0, window)
+
+        if stype == "PLANNER_RESPONSE":
+            usage = obj.get("usage") if isinstance(obj.get("usage"), dict) else {}
+            in_tok = _safe_nonneg_int(obj.get("input_tokens"))
+            if in_tok is None:
+                in_tok = _safe_nonneg_int(usage.get("input_tokens") or usage.get("inputTokens"))
+            cache_tok = _safe_nonneg_int(obj.get("cache_read_tokens"))
+            if cache_tok is None:
+                cache_tok = _safe_nonneg_int(usage.get("cache_read_tokens") or usage.get("cacheReadTokens"))
+            total = (in_tok or 0) + (cache_tok or 0)
+            if total > 0:
+                return (total, window)
+
+    return None
 
 
 def _normalize_proxy_endpoint(raw: str, default_scheme: str = "http") -> str:
@@ -357,6 +468,12 @@ class _AcpTurnState:
     on_text: TextCallback | None = None
     saw_tool_since_last_text: bool = False
     superseded: bool = False
+    last_activity_at: float = field(default_factory=time.monotonic)
+    activity_event: asyncio.Event = field(default_factory=asyncio.Event)
+
+    def touch(self) -> None:
+        self.last_activity_at = time.monotonic()
+        self.activity_event.set()
 
 
 class _LiveAcpProcess:
@@ -446,6 +563,27 @@ class _LiveAcpProcess:
     async def notify(self, method: str, params: dict[str, Any]) -> None:
         await self.send_raw({"jsonrpc": "2.0", "method": method, "params": params})
 
+    async def start_rpc(
+        self,
+        method: str,
+        params: dict[str, Any],
+        *,
+        rpc_id: int | None = None,
+    ) -> tuple[int, asyncio.Future[dict[str, Any]]]:
+        rid = rpc_id if rpc_id is not None else self.alloc_rpc_id()
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+        self._pending_rpc[rid] = fut
+        try:
+            await self.send_raw({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
+        except Exception:
+            self._pending_rpc.pop(rid, None)
+            raise
+        return rid, fut
+
+    def discard_rpc(self, rid: int) -> None:
+        self._pending_rpc.pop(rid, None)
+
     async def rpc(
         self,
         method: str,
@@ -454,12 +592,8 @@ class _LiveAcpProcess:
         rpc_id: int | None = None,
         timeout: float = 30.0,
     ) -> dict[str, Any]:
-        rid = rpc_id if rpc_id is not None else self.alloc_rpc_id()
-        loop = asyncio.get_running_loop()
-        fut: asyncio.Future[dict[str, Any]] = loop.create_future()
-        self._pending_rpc[rid] = fut
+        rid, fut = await self.start_rpc(method, params, rpc_id=rpc_id)
         try:
-            await self.send_raw({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
             return await asyncio.wait_for(fut, timeout=timeout)
         finally:
             self._pending_rpc.pop(rid, None)
@@ -470,6 +604,8 @@ class _LiveAcpProcess:
         task.add_done_callback(self._bg_tasks.discard)
 
     async def _handle_server_request(self, obj: dict[str, Any]) -> None:
+        if self.active_turn is not None:
+            self.active_turn.touch()
         req_id = obj.get("id")
         method = str(obj.get("method") or "")
         params = obj.get("params") or {}
@@ -554,11 +690,14 @@ class _LiveAcpProcess:
                         size = upd.get("size")
                         if isinstance(used, (int, float)) and isinstance(size, (int, float)) and size > 0:
                             self.context_usage = (int(used), int(size))
+                        if self.active_turn is not None:
+                            self.active_turn.touch()
                         continue
 
                     turn = self.active_turn
                     if turn is None:
                         continue
+                    turn.touch()
                     if ut == "agent_message_chunk":
                         content = upd.get("content") or {}
                         txt = content.get("text") if isinstance(content, dict) else ""
@@ -802,6 +941,7 @@ class AcpRunner:
         mcp_url: str = "",
         mcp_token: str = "",
         command_overrides_by_backend: dict[str, list[str]] | None = None,
+        agy_brain_roots: list[Path] | None = None,
     ) -> None:
         self.config = config
         self._command_override = list(command_override) if command_override else None
@@ -816,6 +956,7 @@ class AcpRunner:
         )
         self._mcp_url = str(mcp_url or "").strip()
         self._mcp_token = str(token) if (token := str(mcp_token or "").strip()) else ""
+        self._agy_brain_roots: list[Path] | None = list(agy_brain_roots) if agy_brain_roots is not None else None
 
         self._sessions_path = Path(config.sessions_file)
         self._conversations: dict[str, str] = {}
@@ -1180,8 +1321,21 @@ class AcpRunner:
 
     def get_context_usage(self, session_key: str) -> tuple[int, int] | None:
         live = self._processes.get(session_key)
-        if isinstance(live, (_LiveAcpProcess, _LiveCodexAppServerProcess)) and live.alive:
+        if isinstance(live, (_LiveAcpProcess, _LiveCodexAppServerProcess)) and live.alive and live.context_usage:
             return live.context_usage
+        if self.effective_backend(session_key) == "agy":
+            cid = ""
+            if isinstance(live, (_LiveAcpProcess, _LiveLegacyAgyProcess)) and live.alive and live.conversation_id:
+                cid = live.conversation_id
+            if not cid:
+                cid = self.get_conversation_id(session_key) or ""
+            if cid:
+                default_win = infer_agy_context_window(self.effective_model(session_key))
+                return read_agy_transcript_context_usage(
+                    cid,
+                    brain_roots=self._agy_brain_roots,
+                    default_window=default_win,
+                )
         return None
 
     def available_efforts(self, session_key: str | None = None) -> list[tuple[str, str]]:
@@ -2332,6 +2486,8 @@ class AcpRunner:
         allow_steer: bool = True,
         on_step: StepCallback | None = None,
         on_text: TextCallback | None = None,
+        timeout_override: float | None = None,
+        cancel_grace_seconds: float = 3.0,
     ) -> AcpTurnResult:
         live = await self._ensure_acp_session(session_key)
         if not allow_steer or not self.supports_steering_for(session_key):
@@ -2359,28 +2515,105 @@ class AcpRunner:
         live.idle_event.clear()
         self._busy_keys.add(session_key)
         started = time.monotonic()
-        timeout = max(15.0, float(self.config.turn_timeout_seconds))
+        raw_idle = float(timeout_override if timeout_override is not None else self.config.turn_timeout_seconds)
+        idle_timeout = max(0.05, raw_idle)
+        max_wall = float(self.config.turn_max_wall_seconds) if timeout_override is None else 0.0
 
         try:
-            resp = await live.rpc(
+            _, rpc_fut = await live.start_rpc(
                 "session/prompt",
                 {
                     "sessionId": live.conversation_id,
                     "prompt": [{"type": "text", "text": prompt}],
                 },
                 rpc_id=rid,
-                timeout=timeout,
             )
+            resp = await wait_with_activity(
+                rpc_fut,
+                get_last_activity=lambda: turn.last_activity_at,
+                activity_event=turn.activity_event,
+                idle_timeout=idle_timeout,
+                max_wall_timeout=max_wall,
+                started=started,
+                label=eff_disp,
+            )
+        except asyncio.TimeoutError:
+            duration = time.monotonic() - started
+            if turn.superseded:
+                return AcpTurnResult(
+                    conversation_id=live.conversation_id,
+                    status="SUPERSEDED",
+                    response="",
+                    duration_seconds=duration,
+                    tool_names=list(turn.tool_names),
+                    superseded=True,
+                )
+            if live.active_turn is turn and live.alive and live.conversation_id:
+                logger.warning(
+                    "%s ACP turn timed out after %.1fs (session=%s); sending session/cancel.",
+                    eff_disp,
+                    duration,
+                    session_key,
+                )
+                try:
+                    await live.notify("session/cancel", {"sessionId": live.conversation_id})
+                except Exception as exc:
+                    logger.debug("ACP session/cancel after timeout failed: %s", exc)
+                if cancel_grace_seconds > 0 and not rpc_fut.done():
+                    try:
+                        await asyncio.wait_for(asyncio.shield(rpc_fut), timeout=cancel_grace_seconds)
+                    except (asyncio.TimeoutError, Exception):
+                        pass
+                if rpc_fut.done() and not rpc_fut.cancelled():
+                    try:
+                        rpc_fut.exception()
+                    except Exception:
+                        pass
+                if not rpc_fut.done():
+                    logger.warning(
+                        "%s ACP subprocess ignored session/cancel for %.1fs; terminating stuck process (pid=%s).",
+                        eff_disp,
+                        cancel_grace_seconds,
+                        live.proc.pid,
+                    )
+                    live.discard_rpc(rid)
+                    pid = live.proc.pid
+                    if self._processes.get(session_key) is live:
+                        self._processes.pop(session_key, None)
+                    await live.terminate()
+                    self._untrack_child_pid(pid, backend=live.backend)
+            if live.active_turn is turn:
+                live.active_turn = None
+                live.idle_event.set()
+                self._busy_keys.discard(session_key)
+            if not live.alive:
+                live.discard_rpc(rid)
+                pid = live.proc.pid
+                if self._processes.get(session_key) is live:
+                    self._processes.pop(session_key, None)
+                await live.terminate()
+                self._untrack_child_pid(pid, backend=live.backend)
+            raise
         except Exception:
             if live.active_turn is turn:
                 live.active_turn = None
                 live.idle_event.set()
                 self._busy_keys.discard(session_key)
             if not live.alive:
+                live.discard_rpc(rid)
+                pid = live.proc.pid
                 if self._processes.get(session_key) is live:
                     self._processes.pop(session_key, None)
                 await live.terminate()
+                self._untrack_child_pid(pid, backend=live.backend)
             raise
+        finally:
+            if rpc_fut.done() and not rpc_fut.cancelled():
+                try:
+                    rpc_fut.exception()
+                except Exception:
+                    pass
+            live.discard_rpc(rid)
 
         duration = time.monotonic() - started
         is_current = live.active_turn is turn
@@ -2479,7 +2712,8 @@ class AcpRunner:
         if model_val and live.available_models:
             model_val = self._match_model_value(model_val, live.available_models)
         effort_val = self.effective_effort(session_key)
-        timeout = max(15.0, float(self.config.turn_timeout_seconds))
+        timeout = max(0.05, float(self.config.turn_timeout_seconds))
+        max_wall = float(self.config.turn_max_wall_seconds)
 
         self._busy_keys.add(session_key)
         try:
@@ -2492,6 +2726,7 @@ class AcpRunner:
                 sandbox_mode=sandbox_mode,
                 allow_steer=allow_steer,
                 timeout=timeout,
+                max_wall_timeout=max_wall,
                 on_step=on_step,
                 on_text=on_text,
             )
@@ -2593,6 +2828,71 @@ class AcpRunner:
                 return result
             finally:
                 self._busy_keys.discard(session_key)
+
+    async def compact_session(self, session_key: str, *, timeout: float = 180.0) -> dict[str, Any]:
+        """Compact the active conversation for `session_key` across AGY, DSH, or Codex."""
+        eff_backend = self.effective_backend(session_key)
+        if self.is_busy(session_key):
+            return {"ok": False, "skipped": "busy", "backend": eff_backend}
+
+        conv_id = self.get_conversation_id(session_key) or ""
+        if not conv_id:
+            return {"ok": False, "skipped": "no_session", "backend": eff_backend}
+
+        before = self.get_context_usage(session_key)
+        started = time.monotonic()
+
+        if eff_backend == "codex":
+            live = await self._ensure_codex_session(session_key)
+            if live.active_turn is not None:
+                return {"ok": False, "skipped": "busy", "backend": "codex", "conversation_id": conv_id}
+            self._busy_keys.add(session_key)
+            try:
+                await live.compact_thread(timeout=max(5.0, float(timeout)))
+            finally:
+                self._busy_keys.discard(session_key)
+            self._schedule_idle_close(session_key, live)
+        elif self.use_acp_for(session_key):
+            live = await self._ensure_acp_session(session_key)
+            if live.active_turn is not None:
+                return {"ok": False, "skipped": "busy", "backend": eff_backend, "conversation_id": conv_id}
+            prev_live_usage = live.context_usage
+            res = await self._ask_acp(
+                session_key,
+                "/compact",
+                allow_steer=False,
+                timeout_override=max(5.0, float(timeout)),
+            )
+            if res.cancelled or res.superseded:
+                return {
+                    "ok": False,
+                    "skipped": "interrupted",
+                    "backend": eff_backend,
+                    "conversation_id": conv_id,
+                    "before": before,
+                }
+            if not res.ok:
+                return {
+                    "ok": False,
+                    "error": res.error or res.status or "compact failed",
+                    "backend": eff_backend,
+                    "conversation_id": conv_id,
+                    "before": before,
+                }
+            if live.backend == "agy" and live.context_usage == prev_live_usage:
+                live.context_usage = None
+        else:
+            return {"ok": False, "skipped": "unsupported", "backend": eff_backend, "conversation_id": conv_id}
+
+        after = self.get_context_usage(session_key)
+        return {
+            "ok": True,
+            "backend": eff_backend,
+            "conversation_id": conv_id,
+            "before": before,
+            "after": after,
+            "duration_seconds": time.monotonic() - started,
+        }
 
     async def abort(self, session_key: str, *, force_kill: bool = False) -> bool:
         live = self._processes.get(session_key)

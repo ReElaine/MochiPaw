@@ -137,6 +137,42 @@ acp_bridge:
             self.assertIs(app.acp_bridge, custom)
             self.assertIs(app.agy_bridge, custom)
 
+    def test_load_auto_compact_and_timeout_config(self) -> None:
+        defaults = AcpBridgeConfig()
+        self.assertEqual(defaults.turn_max_wall_seconds, 1800)
+        self.assertTrue(defaults.auto_compact_enabled)
+        self.assertEqual(defaults.auto_compact_threshold_tokens, 260000)
+        self.assertAlmostEqual(defaults.auto_compact_threshold_ratio, 0.55)
+        self.assertEqual(defaults.auto_compact_idle_delay_seconds, 75)
+        self.assertEqual(defaults.auto_compact_cooldown_seconds, 600)
+        self.assertTrue(defaults.auto_compact_notify)
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg_file = Path(td) / "config_ac.yaml"
+            cfg_file.write_text(
+                """
+acp_bridge:
+  turn_timeout_seconds: 420
+  turn_max_wall_seconds: 900
+  auto_compact_enabled: false
+  auto_compact_threshold_tokens: 180000
+  auto_compact_threshold_ratio: 0.4
+  auto_compact_idle_delay_seconds: 45
+  auto_compact_cooldown_seconds: 300
+  auto_compact_notify: false
+""",
+                encoding="utf-8",
+            )
+            loaded = load_config(cfg_file, dotenv_path=None)
+            self.assertEqual(loaded.acp_bridge.turn_timeout_seconds, 420)
+            self.assertEqual(loaded.acp_bridge.turn_max_wall_seconds, 900)
+            self.assertFalse(loaded.acp_bridge.auto_compact_enabled)
+            self.assertEqual(loaded.acp_bridge.auto_compact_threshold_tokens, 180000)
+            self.assertAlmostEqual(loaded.acp_bridge.auto_compact_threshold_ratio, 0.4)
+            self.assertEqual(loaded.acp_bridge.auto_compact_idle_delay_seconds, 45)
+            self.assertEqual(loaded.acp_bridge.auto_compact_cooldown_seconds, 300)
+            self.assertFalse(loaded.acp_bridge.auto_compact_notify)
+
 
 if __name__ == "__main__":
     unittest.main()

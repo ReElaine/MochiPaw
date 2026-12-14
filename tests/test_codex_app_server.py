@@ -424,6 +424,97 @@ class CodexAppServerTests(unittest.IsolatedAsyncioTestCase):
                     await svc.task_manager.shutdown()
                     await svc.mcp_server.stop()
 
+    async def test_codex_progress_aware_timeout_and_compact_session(self) -> None:
+        mock_codex_to = r'''
+import json, sys, threading, time
+
+events_path = sys.argv[1]
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+active_turn_id = None
+cancel_flag = None
+
+def run_turn(turn_id, text, cflag):
+    emit({"method": "turn/started", "params": {"threadId": "th-to-1", "turn": {"id": turn_id, "status": "inProgress"}}})
+    if "progress" in text:
+        for i in range(4):
+            time.sleep(0.15)
+            emit({"method": "item/agentMessage/delta", "params": {"threadId": "th-to-1", "turnId": turn_id, "itemId": "m1", "delta": f"c{i} "}})
+        emit({"method": "turn/completed", "params": {"threadId": "th-to-1", "turn": {"id": turn_id, "status": "completed"}}})
+    elif "stall" in text:
+        cflag.wait(timeout=5.0)
+        emit({"method": "turn/completed", "params": {"threadId": "th-to-1", "turn": {"id": turn_id, "status": "interrupted"}}})
+    else:
+        emit({"method": "item/agentMessage/delta", "params": {"threadId": "th-to-1", "turnId": turn_id, "itemId": "m1", "delta": "OK"}})
+        emit({"method": "turn/completed", "params": {"threadId": "th-to-1", "turn": {"id": turn_id, "status": "completed"}}})
+
+turn_seq = 0
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    rid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        emit({"id": rid, "result": {"userAgent": "codex-test"}})
+    elif method == "model/list":
+        emit({"id": rid, "result": {"data": [{"id": "gpt-6.3-astra", "model": "gpt-6.3-astra", "displayName": "GPT-6.3", "isDefault": True, "supportedReasoningEfforts": [{"reasoningEffort": "medium"}]}]}})
+    elif method == "thread/start":
+        emit({"id": rid, "result": {"thread": {"id": "th-to-1"}}})
+    elif method == "thread/compact/start":
+        emit({"id": rid, "result": {}})
+        emit({"method": "thread/tokenUsage/updated", "params": {"threadId": "th-to-1", "tokenUsage": {"modelContextWindow": 200000, "last": {"totalTokens": 15000}}}})
+        emit({"method": "thread/compacted", "params": {"threadId": "th-to-1"}})
+    elif method == "turn/interrupt":
+        with open(events_path, "a", encoding="utf-8") as fh:
+            fh.write("CODEX_INTERRUPT\n")
+        if cancel_flag is not None:
+            cancel_flag.set()
+        emit({"id": rid, "result": {}})
+    elif method == "turn/start":
+        turn_seq += 1
+        tid = f"turn-{turn_seq}"
+        txt = (params.get("input") or [{}])[0].get("text", "")
+        active_turn_id = tid
+        cancel_flag = threading.Event()
+        emit({"id": rid, "result": {"turn": {"id": tid, "status": "inProgress"}}})
+        threading.Thread(target=run_turn, args=(tid, txt, cancel_flag), daemon=True).start()
+'''
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            script = root / "mock_codex_to.py"
+            events_file = root / "codex_events.txt"
+            script.write_text(mock_codex_to, encoding="utf-8")
+            cfg = AcpBridgeConfig(
+                backend="codex",
+                workdir=str(root),
+                idle_timeout_seconds=-1,
+                prewarm_on_startup=False,
+                turn_timeout_seconds=0.35,
+                turn_max_wall_seconds=5.0,
+                sessions_file=str(root / "data" / "acp_sessions.json"),
+            )
+            runner = AcpRunner(cfg, command_overrides_by_backend={"codex": [sys.executable, str(script), str(events_file)]})
+            try:
+                r_prog = await runner.ask("U_CX", "progress")
+                self.assertTrue(r_prog.ok)
+                self.assertIn("c3", r_prog.response)
+
+                with self.assertRaises(asyncio.TimeoutError) as ctx:
+                    await runner.ask("U_CX", "stall")
+                self.assertIn("空闲超时", str(ctx.exception))
+                self.assertIn("CODEX_INTERRUPT", events_file.read_text(encoding="utf-8"))
+
+                comp = await runner.compact_session("U_CX")
+                self.assertTrue(comp["ok"])
+                self.assertEqual(comp["after"], (15000, 200000))
+            finally:
+                await runner.shutdown()
+
 
 async def _async_append(target: list[str], value: str) -> None:
     target.append(value)

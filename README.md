@@ -151,6 +151,7 @@ flowchart LR
 | `/status` | 查看当前后端（`AGY` / `DSH` / `Codex`）、热进程状态、模型/人设与后台挂机任务 |
 | `/stop` | 立即中止当前后台 MAA 任务及正在进行的 AI 推理轮次 |
 | `/compact` | 压缩当前对话上下文（完成后自动发送 QQ 回执） |
+| `/autocompact [on\|off\|now]` | 查看、开关或立即执行「趁热缓存自动上下文压缩」（超阈值空闲后自动瘦身并附带一行提示） |
 | `/new` | 开启全新对话（仅清除当前人设下的上下文记忆） |
 | `/restart [force]` | 优雅自重启 MochiPaw 服务（**仅白名单管理员**，运行中任务默认受保护） |
 | `/version [agy\|dsh\|codex\|cli]` | 检查 MochiPaw、AGY、DSH 与 Codex 当前版本及上游可用更新（同 `/update check`） |

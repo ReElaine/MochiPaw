@@ -155,6 +155,13 @@ class AcpBridgeConfig:
     prewarm_on_startup: bool = True
     progress_hint_seconds: int = 0  # 0: disabled (no robotic mid-turn system prompt)
     turn_timeout_seconds: int = 600
+    turn_max_wall_seconds: int = 1800  # absolute wall-clock cap per turn even with progress (<=0 disables)
+    auto_compact_enabled: bool = True
+    auto_compact_threshold_tokens: int = 260000
+    auto_compact_threshold_ratio: float = 0.55
+    auto_compact_idle_delay_seconds: int = 75
+    auto_compact_cooldown_seconds: int = 600
+    auto_compact_notify: bool = True
     mcp_host: str = "127.0.0.1"
     mcp_port: int = 8765
     mcp_path: str = "/mcp"
@@ -309,6 +316,27 @@ def load_config(
     ):
         if key in bridge_raw and bridge_raw[key] is not None:
             bridge_raw[key] = str(bridge_raw[key]).strip()
+
+    for int_key in (
+        "turn_timeout_seconds",
+        "turn_max_wall_seconds",
+        "auto_compact_threshold_tokens",
+        "auto_compact_idle_delay_seconds",
+        "auto_compact_cooldown_seconds",
+    ):
+        if int_key in bridge_raw and bridge_raw[int_key] is not None:
+            bridge_raw[int_key] = int(bridge_raw[int_key])
+
+    if "auto_compact_threshold_ratio" in bridge_raw and bridge_raw["auto_compact_threshold_ratio"] is not None:
+        bridge_raw["auto_compact_threshold_ratio"] = float(bridge_raw["auto_compact_threshold_ratio"])
+
+    for bool_key in ("auto_compact_enabled", "auto_compact_notify"):
+        if bool_key in bridge_raw and bridge_raw[bool_key] is not None:
+            raw_b = bridge_raw[bool_key]
+            if isinstance(raw_b, str):
+                bridge_raw[bool_key] = raw_b.strip().lower() in ("1", "true", "yes", "on")
+            else:
+                bridge_raw[bool_key] = bool(raw_b)
 
     if "codex_sandbox" in bridge_raw:
         sandbox_val = (bridge_raw["codex_sandbox"] or "workspace-write").strip().lower() or "workspace-write"

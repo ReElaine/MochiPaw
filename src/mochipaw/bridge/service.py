@@ -111,6 +111,36 @@ def _format_model_slug_hint(slug: str) -> str:
     return s
 
 
+def _format_tokens_compact(count: int) -> str:
+    n = max(0, int(count))
+    if n >= 100_000:
+        return f"{n / 1000:.0f}k"
+    if n >= 1_000:
+        return f"{n / 1000:.1f}k"
+    return str(n)
+
+
+def _format_auto_compact_notice(res: dict[str, Any]) -> str:
+    before = res.get("before")
+    after = res.get("after")
+    dur = float(res.get("duration_seconds") or 0.0)
+    dur_part = f"耗时 {dur:.1f}s" if dur > 0 else "完成"
+    if (
+        isinstance(before, tuple)
+        and isinstance(after, tuple)
+        and len(before) >= 1
+        and len(after) >= 1
+        and after[0] < before[0]
+    ):
+        return (
+            f"🧹 已趁热缓存自动压缩上下文：{_format_tokens_compact(before[0])} → "
+            f"{_format_tokens_compact(after[0])} tokens（{dur_part}）"
+        )
+    if isinstance(before, tuple) and len(before) >= 1 and before[0] > 0:
+        return f"🧹 已趁热缓存自动压缩上下文（原 {_format_tokens_compact(before[0])} tokens，{dur_part}）"
+    return f"🧹 已趁热缓存自动压缩上下文（{dur_part}）"
+
+
 class AcpQQBridgeService:
     """Unified resident daemon hosting Official QQ Bot (WebSocket C2C), local Streamable HTTP MCP,
     on-demand agent sessions (Antigravity CLI `agy`, DeepSeek Harness `dsh`, or Codex App Server `codex`),
@@ -131,6 +161,7 @@ class AcpQQBridgeService:
         acp_command_overrides: dict[str, list[str]] | None = None,
         cli_check_override: Callable[[str], Awaitable[CliCheckResult]] | None = None,
         cli_update_override: Callable[[str], Awaitable[CliUpdateResult]] | None = None,
+        agy_brain_roots: list[Path] | None = None,
     ) -> None:
         self.config = config
         self.config.ensure_directories()
@@ -162,6 +193,7 @@ class AcpQQBridgeService:
             config=config.acp_bridge,
             command_override=cmd_override,
             command_overrides_by_backend=acp_command_overrides,
+            agy_brain_roots=agy_brain_roots,
         )
         self.qq = QQOfficialBotClient(config=config.qq_official, on_message=self._handle_qq_message)
 
@@ -176,6 +208,11 @@ class AcpQQBridgeService:
         self._auto_callback_counts: dict[str, int] = {}
         self._turn_locks: dict[str, asyncio.Lock] = {}
         self._last_shown_models: dict[tuple[str, str], list[tuple[str, str]]] = {}
+        self._auto_compact_enabled_override: dict[str, bool] = {}
+        self._auto_compact_tasks: dict[str, asyncio.Task[None]] = {}
+        self._auto_compact_last_at: dict[str, float] = {}
+        self._auto_compact_last_summary: dict[str, str] = {}
+        self._auto_compact_running: set[str] = set()
 
         # Register bridge-specific QQ screenshot push tool so ACP agent can push saved screenshots anytime
         self._register_qq_bridge_tools()
@@ -500,6 +537,7 @@ class AcpQQBridgeService:
                 ),
             )
             self._restart_in_progress = True
+            self.cancel_pending_auto_compact()
             self._pending_restart_trigger = True
             return "🔄 正在重启 MochiPaw 服务，重启就绪后会自动通知你，请稍候…"
 
@@ -733,6 +771,7 @@ class AcpQQBridgeService:
                     requested_at=time.time(),
                 ),
             )
+            self.cancel_pending_auto_compact()
             self._pending_restart_trigger = True
 
             reply_lines = [f"⬆️ 已拉取最新代码（{res.old_commit} → {res.new_commit}）："]
@@ -748,11 +787,217 @@ class AcpQQBridgeService:
     async def stop(self) -> None:
         logger.info("Shutting down AcpQQBridgeService...")
         self._shutdown_event.set()
+        self.cancel_pending_auto_compact()
         await self.qq.close()
         await self.acp.shutdown()
         await self.task_manager.shutdown()
         await self.mcp_server.stop()
         await self.registry.shutdown_all()
+
+    def is_auto_compact_enabled(self, openid: str) -> bool:
+        if openid in self._auto_compact_enabled_override:
+            return self._auto_compact_enabled_override[openid]
+        return bool(self.config.acp_bridge.auto_compact_enabled)
+
+    def cancel_pending_auto_compact(self, openid: str | None = None) -> None:
+        if openid is not None:
+            task = self._auto_compact_tasks.pop(openid, None)
+            if task is not None and not task.done():
+                task.cancel()
+            return
+        for key in list(self._auto_compact_tasks.keys()):
+            task = self._auto_compact_tasks.pop(key, None)
+            if task is not None and not task.done():
+                task.cancel()
+
+    def _auto_compact_cooldown_key(self, openid: str) -> str:
+        eff_backend = self.acp.effective_backend(openid)
+        cid = self.acp.get_conversation_id(openid) or ""
+        return f"{openid}::{eff_backend}::{cid}"
+
+    def _should_auto_compact(self, openid: str) -> tuple[bool, tuple[int, int] | None]:
+        if not self.is_auto_compact_enabled(openid):
+            return False, None
+        cid = self.acp.get_conversation_id(openid) or ""
+        if not cid:
+            return False, None
+        usage = self.acp.get_context_usage(openid)
+        if usage is None:
+            return False, None
+
+        used, window = usage
+        tok_th = int(self.config.acp_bridge.auto_compact_threshold_tokens)
+        ratio_th = float(self.config.acp_bridge.auto_compact_threshold_ratio)
+        over_tok = tok_th > 0 and used >= tok_th
+        over_ratio = window > 0 and ratio_th > 0 and (used / window) >= ratio_th
+        if not (over_tok or over_ratio):
+            return False, usage
+
+        cooldown = max(0, int(self.config.acp_bridge.auto_compact_cooldown_seconds))
+        ckey = self._auto_compact_cooldown_key(openid)
+        last_at = self._auto_compact_last_at.get(ckey)
+        if cooldown > 0 and last_at is not None and (time.monotonic() - last_at) < cooldown:
+            return False, usage
+        return True, usage
+
+    def _schedule_auto_compact(self, openid: str, expected_token: int) -> None:
+        if self._shutdown_event.is_set() or self._restart_in_progress:
+            return
+        if self.task_manager.active_task() is not None:
+            return
+        should, _ = self._should_auto_compact(openid)
+        if not should:
+            return
+
+        self.cancel_pending_auto_compact(openid)
+        expected_backend = self.acp.effective_backend(openid)
+        expected_cid = self.acp.get_conversation_id(openid) or ""
+        if not expected_cid:
+            return
+
+        task = asyncio.create_task(
+            self._delayed_auto_compact(openid, expected_token, expected_backend, expected_cid),
+            name=f"acp:autocompact:{openid[:8]}",
+        )
+        self._auto_compact_tasks[openid] = task
+
+    async def _delayed_auto_compact(
+        self,
+        openid: str,
+        expected_token: int,
+        expected_backend: str,
+        expected_cid: str,
+    ) -> None:
+        me = asyncio.current_task()
+        try:
+            delay = max(0.0, float(self.config.acp_bridge.auto_compact_idle_delay_seconds))
+            if delay > 0:
+                await asyncio.sleep(delay)
+
+            if self._shutdown_event.is_set() or self._restart_in_progress:
+                return
+            if not self.is_auto_compact_enabled(openid):
+                return
+            if self._active_turn_token != expected_token:
+                return
+            if self.acp.effective_backend(openid) != expected_backend:
+                return
+            if (self.acp.get_conversation_id(openid) or "") != expected_cid:
+                return
+            if self.acp.is_busy(openid) or self.task_manager.active_task() is not None:
+                return
+            should, _ = self._should_auto_compact(openid)
+            if not should:
+                return
+
+            lock = self._lock_for(openid)
+            async with lock:
+                if self._shutdown_event.is_set() or self._restart_in_progress:
+                    return
+                if not self.is_auto_compact_enabled(openid):
+                    return
+                if self._active_turn_token != expected_token:
+                    return
+                if self.acp.effective_backend(openid) != expected_backend:
+                    return
+                if (self.acp.get_conversation_id(openid) or "") != expected_cid:
+                    return
+                if self.acp.is_busy(openid) or self.task_manager.active_task() is not None:
+                    return
+
+                ckey = self._auto_compact_cooldown_key(openid)
+                self._auto_compact_last_at[ckey] = time.monotonic()
+                self._auto_compact_running.add(openid)
+                try:
+                    res = await self.acp.compact_session(openid)
+                finally:
+                    self._auto_compact_running.discard(openid)
+
+            if not res.get("ok"):
+                if not res.get("skipped"):
+                    logger.warning("Warm-cache auto-compact failed for %s: %s", openid, res.get("error"))
+                return
+
+            notice = _format_auto_compact_notice(res)
+            self._auto_compact_last_summary[openid] = notice
+            logger.info("Warm-cache auto-compact succeeded for %s: %s", openid, notice)
+            if self.config.acp_bridge.auto_compact_notify:
+                try:
+                    await self.qq.send_c2c_text(openid, notice)
+                except Exception as exc:
+                    logger.warning("Failed to send auto-compact notice to %s: %s", openid, exc)
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            logger.warning("Warm-cache auto-compact task error for %s: %s", openid, exc)
+        finally:
+            if me is not None and self._auto_compact_tasks.get(openid) is me:
+                self._auto_compact_tasks.pop(openid, None)
+
+    async def _handle_autocompact_command(self, openid: str, arg: str) -> str:
+        val = (arg or "").strip().lower()
+        if not val:
+            on_off = "开启" if self.is_auto_compact_enabled(openid) else "关闭"
+            tok_th = int(self.config.acp_bridge.auto_compact_threshold_tokens)
+            ratio_th = float(self.config.acp_bridge.auto_compact_threshold_ratio)
+            delay_s = int(self.config.acp_bridge.auto_compact_idle_delay_seconds)
+            cd_s = int(self.config.acp_bridge.auto_compact_cooldown_seconds)
+            th_parts: list[str] = []
+            if tok_th > 0:
+                th_parts.append(f"≥{_format_tokens_compact(tok_th)} tokens")
+            if ratio_th > 0:
+                th_parts.append(f"≥{ratio_th * 100:.0f}% 窗口")
+            th_desc = " 或 ".join(th_parts) if th_parts else "已关闭阈值"
+            lines = [
+                f"🧹 趁热缓存自动压缩：当前{on_off}",
+                f"• 触发条件：{th_desc}，回复后空闲 {delay_s}s 执行（冷却 {cd_s}s）",
+            ]
+            ctx_usage = self.acp.get_context_usage(openid)
+            if ctx_usage and ctx_usage[1] > 0:
+                used, size = ctx_usage
+                pct = used / size * 100.0
+                lines.append(f"• 当前上下文：{used:,} / {size:,} tokens（{pct:.1f}%）")
+            pending = self._auto_compact_tasks.get(openid)
+            if pending is not None and not pending.done():
+                lines.append("• 待命状态：已排期，等待空闲窗口自动压缩（发任意新消息会自动取消）")
+            last_sum = self._auto_compact_last_summary.get(openid)
+            if last_sum:
+                lines.append(f"• 最近记录：{last_sum}")
+            lines.append("用法：/autocompact on | off | now")
+            return "\n".join(lines)
+
+        if val in ("on", "1", "true", "开", "开启", "enable"):
+            self._auto_compact_enabled_override[openid] = True
+            return "✅ 已开启趁热缓存自动压缩（将在高上下文且对话短暂空闲时自动整理并附带一行提示）。"
+        if val in ("off", "0", "false", "关", "关闭", "disable"):
+            self._auto_compact_enabled_override[openid] = False
+            self.cancel_pending_auto_compact(openid)
+            return "✅ 已关闭趁热缓存自动压缩（仍可随时手动发送 /compact）。"
+        if val in ("now", "run", "立即", "立刻", "执行"):
+            self.cancel_pending_auto_compact(openid)
+            if self.acp.is_busy(openid) or openid in self._auto_compact_running:
+                return "⚠️ 当前有正在进行的推理或压缩轮次，请稍后再试或先发 /stop。"
+            lock = self._lock_for(openid)
+            async with lock:
+                if self.acp.is_busy(openid) or openid in self._auto_compact_running:
+                    return "⚠️ 当前有正在进行的推理或压缩轮次，请稍后再试或先发 /stop。"
+                self._auto_compact_running.add(openid)
+                try:
+                    res = await self.acp.compact_session(openid)
+                finally:
+                    self._auto_compact_running.discard(openid)
+            if res.get("skipped") == "no_session":
+                return "ℹ️ 当前还没有建立对话上下文，无需压缩。"
+            if res.get("skipped"):
+                return f"ℹ️ 当前无法压缩（{res.get('skipped')}）。"
+            if not res.get("ok"):
+                return f"⚠️ 上下文压缩失败：{res.get('error') or '未知错误'}"
+            ckey = self._auto_compact_cooldown_key(openid)
+            self._auto_compact_last_at[ckey] = time.monotonic()
+            notice = _format_auto_compact_notice(res)
+            self._auto_compact_last_summary[openid] = notice
+            return notice
+        return "⚠️ 参数无效，请使用：/autocompact [on|off|now]"
 
     async def _handle_backend_command(self, openid: str, arg: str) -> str:
         arg_clean = arg.strip()
@@ -782,6 +1027,7 @@ class AcpQQBridgeService:
             return "⚠️ 当前有正在进行的推理轮次，请等待回复完成或先发 /stop 后再切换后端。"
 
         try:
+            self.cancel_pending_auto_compact(openid)
             info = await self.acp.set_backend(openid, arg_clean)
         except ValueError:
             return f"⚠️ 不支持的后端 '{arg_clean}'，可选：agy | dsh | codex | default。"
@@ -906,6 +1152,7 @@ class AcpQQBridgeService:
 
         assert chosen is not None
         slug, display = chosen
+        self.cancel_pending_auto_compact(openid)
         persona_changed = await self.acp.set_model(openid, slug)
         persona_lbl = self.acp.active_persona_label(openid)
         hint = _format_model_slug_hint(slug)
@@ -1009,6 +1256,7 @@ class AcpQQBridgeService:
                 "• /version [agy|dsh|codex] — 检查 MochiPaw、AGY、DSH 与 Codex 版本及可用更新\n"
                 "• /update [check|agy|dsh|codex|cli|force] — 一键更新本服务或外部 Agent CLI（仅白名单管理员）\n"
                 "• /compact — 压缩当前上下文以恢复秒回速度\n"
+                "• /autocompact [on|off|now] — 设置趁热缓存自动压缩（高占用空闲自动瘦身）\n"
                 f"• /new — 开启全新 {backend_lbl} 对话（清除上下文）\n"
                 "• /help — 显示本帮助"
             )
@@ -1024,6 +1272,8 @@ class AcpQQBridgeService:
             return await self._handle_model_command(msg.user_openid, rest)
         if head == "/effort":
             return await self._handle_effort_command(msg.user_openid, rest)
+        if head in ("/autocompact", "/auto-compact", "/ac", "自动压缩"):
+            return await self._handle_autocompact_command(msg.user_openid, rest)
         if head in ("/stream", "/streaming"):
             arg_st = rest.strip().lower()
             if not arg_st:
@@ -1086,6 +1336,11 @@ class AcpQQBridgeService:
                 used, size = ctx_usage
                 pct = (used / size * 100.0) if size > 0 else 0.0
                 lines.append(f"📐 上下文占用: {used:,} / {size:,} tokens ({pct:.1f}%)")
+            ac_state = "开启" if self.is_auto_compact_enabled(msg.user_openid) else "关闭"
+            pending_ac = self._auto_compact_tasks.get(msg.user_openid)
+            if pending_ac is not None and not pending_ac.done():
+                ac_state += "（已排期等待空闲）"
+            lines.append(f"🧹 自动压缩: {ac_state}")
             if persona_lbl:
                 lines.append(f"🎭 当前人设: {persona_lbl}")
             lines.append(
@@ -1100,6 +1355,7 @@ class AcpQQBridgeService:
                 lines.append(f"🕘 最近任务: [{last['task_id']}] {last['name']} -> {last['status']}")
             return "\n".join(lines)
         if head in ("/stop", "停止"):
+            self.cancel_pending_auto_compact(msg.user_openid)
             aborted_acp = await self.acp.abort(msg.user_openid)
             stopped_task, task_msg = await self.task_manager.cancel_task()
             self._auto_callback_counts[msg.user_openid] = 0
@@ -1112,6 +1368,7 @@ class AcpQQBridgeService:
                 parts_msg.append("当前没有正在运行的后台任务或推理轮次。")
             return "⏹️ " + " ".join(parts_msg)
         if head in ("/new", "/reset", "新对话"):
+            self.cancel_pending_auto_compact(msg.user_openid)
             await self.acp.reset(msg.user_openid)
             self._auto_callback_counts[msg.user_openid] = 0
             return f"✨ 已重置你的 {backend_lbl} 对话上下文，下一条消息将开启全新会话。"
@@ -1129,8 +1386,9 @@ class AcpQQBridgeService:
                 asyncio.create_task(self._finalize_restart(), name="agy-qq:trigger_restart")
             return
 
-        # Every fresh user message resets the auto-callback circuit breaker
+        # Every fresh user message resets the auto-callback circuit breaker & cancels pending auto-compact
         self._auto_callback_counts[msg.user_openid] = 0
+        self.cancel_pending_auto_compact(msg.user_openid)
 
         # If the user sent only rejected attachments (no text and no valid attachments),
         # reply directly with the reason instead of silently dropping or wasting an AI turn.
@@ -1265,8 +1523,12 @@ class AcpQQBridgeService:
         settlement_path: str = "",
     ) -> None:
         # In ACP mode, user messages steer the live conversation immediately without waiting on a per-user lock;
-        # background callbacks still serialize politely so they never interrupt an active user turn.
-        if self.acp.supports_steering_for(user_openid) and not is_callback:
+        # wait politely only if a short auto-compact is currently in flight, or when steering isn't supported.
+        if (
+            self.acp.supports_steering_for(user_openid)
+            and not is_callback
+            and user_openid not in self._auto_compact_running
+        ):
             await self._execute_locked_agy_turn(
                 user_openid=user_openid,
                 prompt=prompt,
@@ -1353,6 +1615,23 @@ class AcpQQBridgeService:
                 on_step=_on_step,
                 on_text=_on_text if stream is not None else None,
             )
+        except asyncio.TimeoutError as exc:
+            backend_lbl = self.acp.backend_display_name_for(user_openid)
+            detail = str(exc).strip() or f"{backend_lbl} 响应超时"
+            logger.warning("%s turn timed out for openid=%s: %s", backend_lbl, user_openid, detail)
+            if stream is not None:
+                if stream.has_sent_chunks:
+                    await stream.complete()
+                else:
+                    stream.cancel()
+            if self._active_turn_token == my_token:
+                await self.qq.send_c2c_text(
+                    user_openid,
+                    f"⏱️ {detail}（已自动中止后台轮次）。\n"
+                    "💡 如上下文偏大可发 /compact 或 /new，或用 /effort medium 降低思考档位。",
+                    reply_msg_id=reply_msg_id,
+                )
+            return
         except Exception as exc:
             backend_lbl = self.acp.backend_display_name_for(user_openid)
             logger.exception("%s turn execution failed for openid=%s", backend_lbl, user_openid)
@@ -1460,6 +1739,13 @@ class AcpQQBridgeService:
                     await self.qq.send_c2c_image_file(user_openid, p, reply_msg_id=reply_msg_id)
                 except Exception as exc:
                     logger.warning("Failed to auto-send settlement screenshot %s: %s", p, exc)
+
+        if result.ok:
+            if prompt.strip().lower().startswith("/compact"):
+                ckey = self._auto_compact_cooldown_key(user_openid)
+                self._auto_compact_last_at[ckey] = time.monotonic()
+            else:
+                self._schedule_auto_compact(user_openid, my_token)
 
 
 AgyQQBridgeService = AcpQQBridgeService

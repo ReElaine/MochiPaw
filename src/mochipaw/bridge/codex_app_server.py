@@ -430,6 +430,63 @@ class _CodexTurnState:
     saw_tool_since_last_text: bool = False
     final_status: str = ""
     error_message: str = ""
+    last_activity_at: float = field(default_factory=time.monotonic)
+    activity_event: asyncio.Event = field(default_factory=asyncio.Event)
+
+    def touch(self) -> None:
+        self.last_activity_at = time.monotonic()
+        self.activity_event.set()
+
+
+def _format_timeout_seconds(seconds: float) -> str:
+    return f"{seconds:.1f}s" if seconds < 10.0 else f"{seconds:.0f}s"
+
+
+async def wait_with_activity(
+    waitable: Awaitable[Any] | asyncio.Future[Any],
+    *,
+    get_last_activity: Callable[[], float],
+    activity_event: asyncio.Event,
+    idle_timeout: float,
+    max_wall_timeout: float = 0.0,
+    started: float | None = None,
+    label: str = "Agent",
+) -> Any:
+    """Await `waitable` while refreshing the idle timeout whenever `activity_event` fires."""
+    fut = asyncio.ensure_future(waitable)
+    started_ts = time.monotonic() if started is None else started
+    eff_idle = max(0.05, float(idle_timeout))
+    raw_wall = float(max_wall_timeout)
+    eff_wall = max(raw_wall, eff_idle) if raw_wall > 0 else 0.0
+
+    while not fut.done():
+        activity_event.clear()
+        if fut.done():
+            break
+        now = time.monotonic()
+        idle_rem = eff_idle - (now - get_last_activity())
+        if idle_rem <= 0:
+            raise asyncio.TimeoutError(f"{label} 已超过 {_format_timeout_seconds(eff_idle)} 无新进展（空闲超时）")
+
+        slice_s = idle_rem
+        if eff_wall > 0:
+            wall_rem = eff_wall - (now - started_ts)
+            if wall_rem <= 0:
+                raise asyncio.TimeoutError(f"{label} 单轮总耗时已超过上限 {_format_timeout_seconds(eff_wall)}")
+            slice_s = min(slice_s, wall_rem)
+
+        act_task = asyncio.create_task(activity_event.wait(), name="bridge:activity_wait")
+        try:
+            await asyncio.wait({fut, act_task}, timeout=slice_s, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            if not act_task.done():
+                act_task.cancel()
+                try:
+                    await act_task
+                except asyncio.CancelledError:
+                    pass
+
+    return fut.result()
 
 
 class _LiveCodexAppServerProcess:
@@ -588,6 +645,8 @@ class _LiveCodexAppServerProcess:
     def _emit_step(self, handle: _CodexCallerHandle, tool_name: str, status: str | None = None) -> None:
         if not tool_name:
             return
+        if self.active_turn is not None and self.active_turn.current_handle is handle:
+            self.active_turn.touch()
         if tool_name not in handle.tool_names:
             handle.tool_names.append(tool_name)
         if handle.on_step is not None and not handle.superseded:
@@ -604,6 +663,7 @@ class _LiveCodexAppServerProcess:
     def _emit_text(self, turn: _CodexTurnState, handle: _CodexCallerHandle, delta: str) -> None:
         if not delta:
             return
+        turn.touch()
         if (
             turn.saw_tool_since_last_text
             and handle.text_parts
@@ -641,6 +701,8 @@ class _LiveCodexAppServerProcess:
             return
 
         if method == "thread/tokenUsage/updated":
+            if self.active_turn is not None:
+                self.active_turn.touch()
             tu = params.get("tokenUsage")
             if isinstance(tu, dict):
                 win = tu.get("modelContextWindow")
@@ -662,6 +724,7 @@ class _LiveCodexAppServerProcess:
         handle = turn.current_handle
 
         if method == "turn/started":
+            turn.touch()
             turn_obj = params.get("turn") if isinstance(params.get("turn"), dict) else {}
             tid = str(turn_obj.get("id") or params.get("turnId") or "").strip()
             if tid and not turn.turn_id:
@@ -678,6 +741,7 @@ class _LiveCodexAppServerProcess:
             return
 
         if method in ("item/started", "item/completed"):
+            turn.touch()
             item = params.get("item") if isinstance(params.get("item"), dict) else {}
             itype = str(item.get("type") or "").strip()
 
@@ -978,6 +1042,7 @@ class _LiveCodexAppServerProcess:
         sandbox_mode: str = "workspace-write",
         allow_steer: bool = True,
         timeout: float = 600.0,
+        max_wall_timeout: float = 0.0,
         on_step: StepCallback | None = None,
         on_text: TextCallback | None = None,
     ) -> dict[str, Any]:
@@ -1008,12 +1073,24 @@ class _LiveCodexAppServerProcess:
                     new_handle = _CodexCallerHandle(on_step=on_step, on_text=on_text)
                     turn.current_handle = new_handle
                     turn.saw_tool_since_last_text = False
+                    turn.touch()
                     logger.info("Steered active Codex turn %s on thread %s.", turn.turn_id, self.conversation_id[:12])
                     try:
-                        await asyncio.wait_for(new_handle.done_event.wait(), timeout=timeout)
+                        await wait_with_activity(
+                            new_handle.done_event.wait(),
+                            get_last_activity=lambda: turn.last_activity_at,
+                            activity_event=turn.activity_event,
+                            idle_timeout=timeout,
+                            max_wall_timeout=max_wall_timeout,
+                            started=started,
+                            label="Codex",
+                        )
                     except asyncio.TimeoutError:
-                        await self.interrupt_turn()
-                        raise asyncio.TimeoutError(f"codex turn timed out after {timeout:.0f}s")
+                        try:
+                            await self.interrupt_turn()
+                        except Exception as exc:
+                            logger.debug("Codex interrupt after steer timeout failed: %s", exc)
+                        raise
                     finally:
                         if self.active_turn is turn and turn.current_handle is new_handle:
                             self.active_turn = None
@@ -1058,14 +1135,26 @@ class _LiveCodexAppServerProcess:
             if tid and not turn.turn_id:
                 turn.turn_id = tid
                 turn.started_event.set()
+            turn.touch()
 
-            await asyncio.wait_for(handle.done_event.wait(), timeout=timeout)
+            await wait_with_activity(
+                handle.done_event.wait(),
+                get_last_activity=lambda: turn.last_activity_at,
+                activity_event=turn.activity_event,
+                idle_timeout=timeout,
+                max_wall_timeout=max_wall_timeout,
+                started=started,
+                label="Codex",
+            )
             if not handle.superseded:
                 self.last_used_at = time.monotonic()
             return await self._finalize_caller_handle(handle, turn, started)
         except asyncio.TimeoutError:
-            await self.interrupt_turn()
-            raise asyncio.TimeoutError(f"codex turn timed out after {timeout:.0f}s")
+            try:
+                await self.interrupt_turn()
+            except Exception as exc:
+                logger.debug("Codex interrupt after timeout failed: %s", exc)
+            raise
         finally:
             if self.active_turn is turn and turn.current_handle is handle:
                 self.active_turn = None

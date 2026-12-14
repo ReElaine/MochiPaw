@@ -169,8 +169,17 @@ acp_bridge:
   prewarm_on_startup: true
   # 单轮思考/调工具超过多少秒未完成时自动给 QQ 发一条轻量进度提示（默认 0 关闭，避免出戏）
   progress_hint_seconds: 0
-  # 单轮 Agent 回复最大等待时间（秒）
+  # 单轮无新进展的空闲超时时间（秒；模型有流式输出或工具调用进展时自动续命）
   turn_timeout_seconds: 600
+  # 单轮绝对总耗时硬上限（秒，防止死循环无限续命；<=0 表示不设总上限）
+  turn_max_wall_seconds: 1800
+  # 趁热缓存自动上下文压缩（仅在回复结束后短暂空闲且高于阈值时触发，连续追问会自动取消倒计时）
+  auto_compact_enabled: true
+  auto_compact_threshold_tokens: 260000   # 绝对 token 阈值（<=0 关闭）
+  auto_compact_threshold_ratio: 0.55      # 窗口占用比例阈值（<=0 关闭，如 512k 的 55% ≈ 282k）
+  auto_compact_idle_delay_seconds: 75     # 回复后等待多少秒无新消息再趁热缓存压缩
+  auto_compact_cooldown_seconds: 600      # 同一会话自动压缩最小冷却间隔（秒）
+  auto_compact_notify: true               # 自动压缩完成后向 QQ 发一行轻提示
   # 常驻本地 Streamable HTTP MCP 监听配置（供 ACP Agent 零冷启动连接并持久化后台 MAA 任务）
   mcp_host: "127.0.0.1"
   mcp_port: 8765
