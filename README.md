@@ -4,7 +4,7 @@
 
 <br />
 
-**官方 QQ Bot 接入 × 通用 Agent CLI 桥接（`agy` / `dsh`）× 可扩展多游戏 MCP Server（目前支持《明日方舟》）**
+**官方 QQ Bot 接入 × 通用 Agent CLI 桥接（`agy` / `dsh` / `codex`）× 可扩展多游戏 MCP Server（目前支持《明日方舟》）**
 
 在手机 QQ 里用自然语言远程推图抄作业、跑 MAA 日常、规划全流程干员培养与一键热更新服务。
 
@@ -12,9 +12,9 @@
   <img alt="Version" src="https://img.shields.io/badge/version-v0.2.0-6366f1?style=flat-square" />
   <img alt="Python" src="https://img.shields.io/badge/python-3.11%2B-3776ab?style=flat-square&logo=python&logoColor=white" />
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows-0078d4?style=flat-square" />
-  <img alt="Protocol" src="https://img.shields.io/badge/protocol-MCP%20%7C%20ACP%20v1-0ea5e9?style=flat-square" />
-  <img alt="Backends" src="https://img.shields.io/badge/ACP%20backends-AGY%20%7C%20DSH-8b5cf6?style=flat-square" />
-  <img alt="Tests" src="https://img.shields.io/badge/tests-77%20passed-10b981?style=flat-square" />
+  <img alt="Protocol" src="https://img.shields.io/badge/protocol-MCP%20%7C%20ACP%20v1%20%7C%20App%20Server-0ea5e9?style=flat-square" />
+  <img alt="Backends" src="https://img.shields.io/badge/backends-AGY%20%7C%20DSH%20%7C%20Codex-8b5cf6?style=flat-square" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-81%20passed-10b981?style=flat-square" />
 </p>
 
 <p>
@@ -38,16 +38,17 @@ MochiPaw 采用清晰的三层解耦架构：**`QQ Bot（交互入口）` → `A
 ### 1. 💬 QQ Bot 交互层
 
 - **官方 QQ Bot 原生流式 & 自适应渲染**：基于 QQ 官方 C2C WebSocket 网关，支持原生打字机流式 Markdown（`/stream`）；未开放原生 Markdown 权限时自动无感降级为高清 Markdown 卡片图或去星号美化纯文本（`/md`），同时保留独立 OneBot v11 模式（`mochipaw serve`）。
-- **双向多模态与受限文件收发**：支持自动把挂机机截图推送到 QQ、接收用户发图看图排障，以及受扩展名 + MIME 双重白名单与三层大小上限保护的非图片文件附件（`.json` / `.txt` / `.md` / `.yaml` / `.csv` / `.log` / `.pdf` / `.zip` 等）；反向也能通过 `qq_send_file` 把本机生成的 PDF / Markdown / 压缩包以 QQ 文件卡片发到手机（>5MB 自动分片上传，仅允许外发配置目录内文件并拦截 `.env` / `config.yaml` / 私钥等敏感文件）。
+- **双向多模态与受限文件收发**：支持自动把本机截图推送到 QQ、接收用户发图看图排障，以及受扩展名 + MIME 双重白名单与三层大小上限保护的非图片文件附件（`.json` / `.txt` / `.md` / `.yaml` / `.csv` / `.log` / `.pdf` / `.zip` 等）；反向也能通过 `qq_send_file` 把本机生成的 PDF / Markdown / 压缩包以 QQ 文件卡片发到手机（>5MB 自动分片上传，仅允许外发配置目录内文件并拦截 `.env` / `config.yaml` / 私钥等敏感文件）。
 - **零配额快捷指令 & 后台反向唤醒**：桥接层秒级响应 `/model`、`/effort`、`/status`、`/stop`、`/compact`、`/new` 等高频指令；长耗时挂机结束后自动携带结算截图 / OCR 或日志摘要反向唤醒汇报。
 - **白名单远程热更新**：管理员可直接发送 `/restart` 或 `/update`，由外层守护进程自动执行 `git pull --ff-only`、按需同步插件、优雅重启并在就绪后主动推送 QQ 回执（存在活跃任务或 `MAA.exe` 运行中时默认拦截防撞车）。
 
-### 2. 🤖 Agent CLI 桥接层（目前支持 AGY / DSH）
+### 2. 🤖 Agent CLI 桥接层（目前支持 AGY / DSH / Codex）
 
-- **通用 ACP v1 常驻热引擎**：直接调用本机已安装的**官方版本** Agent CLI（仓库不打包任何第三方 Agent 本体），除在 `config.yaml` 中配置默认 `acp_bridge.backend` 外，也可随时在 QQ 发送 `/backend agy` 或 `/backend dsh` **原地热切换后端**（不重启 QQ Bot 与 MCP Server，双边会话、模型与推理深度独立保留），复用全套 QQ 流式、反向唤醒与自重启守护能力：
+- **多后端常驻热引擎**：直接调用本机已安装的**官方版本** Agent CLI（仓库不打包任何第三方 Agent 本体），除在 `config.yaml` 中配置默认 `acp_bridge.backend` 外，也可随时在 QQ 发送 `/backend agy`、`/backend dsh` 或 `/backend codex` **原地热切换后端**（不重启 QQ Bot 与 MCP Server，各方会话、模型与推理深度独立保留），复用全套 QQ 流式、反向唤醒与自重启守护能力：
   - **Antigravity CLI（`agy acp`）**：启动即预热、常驻保活，支持对话中途**实时插话引导（Mid-turn Steering）**、自动同步插件与受限 CLI 权限、`/usage` 配额查询。
   - **DeepSeek Harness（`dsh --profile acp`）**：自动通过标准 `mcpServers` 挂载本地 Streamable HTTP MCP 并自动审批工具权限、通过 `--patch` 注入人设、`/usage` 查看会话上下文 Token 占用。
-- **热切模型、推理深度、人设隔离与 CLI 检查更新**：支持 `/model` 秒切模型、`/effort` 调整推理深度，按模型家族自动切换人设提示词（如 [personas/gemini.md](personas/gemini.md)、[personas/claude.md](personas/claude.md)）并跨后端、跨人设隔离会话记忆；支持 `/version`（或 `/update check`）一键检查 `MochiPaw` / `AGY` / `DSH` 版本与可用更新，管理员可发 `/update agy`、`/update dsh` 或 `/update cli` 无重启更新外部 Agent CLI；同时完整兼容旧版 `agy-qq` CLI、`agy_bridge:` 配置节与 `data/agy_sessions.json` 自动迁移。
+  - **OpenAI Codex CLI（`codex app-server --listen stdio://`）**：自动探测桌面版 / Microsoft Store / npm / PATH 原生安装并复用本机登录与订阅额度；保留用户 `~/.codex/config.toml` 原有配置，仅通过 `-c mcp_servers.mochipaw.*` 动态挂载本地 MCP；原生支持 `turn/steer` 实时插话、`turn/interrupt` 中断、`thread/compact/start` 压缩、`/usage` 查看 ChatGPT 订阅主/次窗口余量与 `developerInstructions` 注入。
+- **热切模型、推理深度、人设隔离与 CLI 检查更新**：支持 `/model` 秒切模型、`/effort` 调整推理深度，按模型家族自动切换人设提示词（如 [personas/gemini.md](personas/gemini.md)、[personas/claude.md](personas/claude.md)、[personas/codex.md](personas/codex.md)）并跨后端、跨人设隔离会话记忆；支持 `/version`（或 `/update check`）一键检查 `MochiPaw` / `AGY` / `DSH` / `Codex` 版本与可用更新，管理员可发 `/update agy`、`/update dsh`、`/update codex` 或 `/update cli` 无重启更新外部 Agent CLI；同时完整兼容旧版 `agy-qq` CLI、`agy_bridge:` 配置节与 `data/agy_sessions.json` 自动迁移。
 
 ### 3. 🛠️ MCP Server 能力层（目前支持《明日方舟》）
 
@@ -80,7 +81,7 @@ MochiPaw 采用清晰的三层解耦架构：**`QQ Bot（交互入口）` → `A
 flowchart LR
     QQ["QQ 客户端（手机 / PC）"] <--> QQBot["QQ 官方 Bot 网关\nWebSocket C2C · 原生流式 / 卡片图"]
     QQBot <--> Bridge["MochiPaw Bridge (mochipaw acp-qq)\n自重启守护 · 快捷指令 · 反向唤醒 · 人设隔离"]
-    Bridge <== "ACP v1 JSON-RPC" ==> ACP["官方 Agent CLI（ACP v1）\nagy acp 或 dsh --profile acp"]
+    Bridge <== "ACP v1 / App Server\nJSON-RPC" ==> ACP["官方 Agent CLI\nagy acp | dsh --profile acp | codex app-server"]
     ACP <== "Streamable HTTP MCP\nhttp://127.0.0.1:8765/mcp" ==> MCP["MochiPaw MCP Server\nToolRegistry + TaskManager · 明日方舟插件"]
     MCP --> Screen["ADB + WinRT OCR\nOCR-first 导航 · 稳定帧抓拍"]
     MCP --> Daily["原生 MAA.exe 日常\ngui.new.json 编辑 · gui.log 解析"]
@@ -112,7 +113,7 @@ flowchart LR
 ## 🛠️ 内置 MCP 工具
 
 > [!TIP]
-> 独立运行 `mochipaw mcp` 时暴露全部 **14 个核心工具**；通过 `mochipaw acp-qq` 启动（无论选 `agy` 还是 `dsh` 后端）时会额外自动注册 QQ 桥接专属的 `qq_send_image` 与 `qq_send_file`，共 **16 个工具**。
+> 独立运行 `mochipaw mcp` 时暴露全部 **14 个核心工具**；通过 `mochipaw acp-qq` 启动（无论选 `agy`、`dsh` 还是 `codex` 后端）时会额外自动注册 QQ 桥接专属的 `qq_send_image` 与 `qq_send_file`，共 **16 个工具**。
 
 | 分类 | 工具名 | 核心能力 |
 |---|---|---|
@@ -141,19 +142,19 @@ flowchart LR
 
 | 指令 | 说明 |
 |---|---|
-| `/backend [agy\|dsh\|default]` | 查看或热切换 Agent 后端（`AGY` ↔ `DSH`，不重启 QQ/MCP，双边会话与模型独立保留） |
+| `/backend [agy\|dsh\|codex\|default]` | 查看或热切换 Agent 后端（`AGY` ↔ `DSH` ↔ `Codex`，不重启 QQ/MCP，各方会话与模型独立保留） |
 | `/model [序号\|关键词\|default]` | 查看后端可用模型列表，或热切换模型（跨模型家族自动切换人设与独立会话） |
-| `/effort [选项\|default]` | 调整推理深度（AGY：`low / medium / high / xhigh / max`；DSH：`off / low / high / max`） |
+| `/effort [选项\|default]` | 调整推理深度（AGY：`low / medium / high / xhigh / max`；DSH：`off / low / high / max`；Codex：按模型支持如 `low / medium / high / xhigh`） |
 | `/stream [on\|off]` | 开关 QQ 官方 C2C 原生打字机流式回复 |
 | `/md [auto\|native\|image\|text]` | 切换 Markdown 渲染策略 |
-| `/usage` | 查询当前 AGY 模型配额，或查看 DSH 当前会话上下文 Token 占用 |
-| `/status` | 查看当前后端（`AGY` / `DSH`）、热进程状态、模型/人设与后台挂机任务 |
+| `/usage` | 查询 AGY 模型配额、Codex ChatGPT 订阅主/次窗口余量，或 DSH 当前会话上下文占用 |
+| `/status` | 查看当前后端（`AGY` / `DSH` / `Codex`）、热进程状态、模型/人设与后台挂机任务 |
 | `/stop` | 立即中止当前后台 MAA 任务及正在进行的 AI 推理轮次 |
 | `/compact` | 压缩当前对话上下文（完成后自动发送 QQ 回执） |
 | `/new` | 开启全新对话（仅清除当前人设下的上下文记忆） |
 | `/restart [force]` | 优雅自重启 MochiPaw 服务（**仅白名单管理员**，运行中任务默认受保护） |
-| `/version [agy\|dsh\|cli]` | 检查 MochiPaw、AGY 与 DSH 当前版本及上游可用更新（同 `/update check`） |
-| `/update [check\|agy\|dsh\|cli\|force]` | 无参数拉取 MochiPaw 更新并自重启；传 `check` 检查更新；传 `agy` / `dsh` / `cli` 安全升级对应外部 CLI（**仅白名单管理员**） |
+| `/version [agy\|dsh\|codex\|cli]` | 检查 MochiPaw、AGY、DSH 与 Codex 当前版本及上游可用更新（同 `/update check`） |
+| `/update [check\|agy\|dsh\|codex\|cli\|force]` | 无参数拉取 MochiPaw 更新并自重启；传 `check` 检查更新；传 `agy` / `dsh` / `codex` / `cli` 安全升级对应外部 CLI（**仅白名单管理员**） |
 | `/help` | 查看完整帮助说明 |
 
 ---
@@ -162,9 +163,10 @@ flowchart LR
 
 ### 1. 环境准备（Windows · Python 3.11+）
 
-确保挂机机已安装以下运行环境之一：
+确保宿主机已安装以下运行环境之一：
 - **Antigravity CLI (`agy`)**：安装官方 `agy` 并完成登录（[scripts/agy_login.bat](scripts/agy_login.bat) 可带系统代理拉起）；或
-- **DeepSeek Harness (`dsh`)**：安装官方 `npm i -g @deepseek-ai/dsh` 并完成登录配置。
+- **DeepSeek Harness (`dsh`)**：安装官方 `npm i -g @deepseek-ai/dsh` 并完成登录配置；或
+- **OpenAI Codex CLI (`codex`)**：安装 Codex 桌面端 / Microsoft Store (`OpenAI.Codex`) / `npm i -g @openai/codex` 并完成登录（`codex login`）。
 
 克隆仓库并创建标准虚拟环境（推荐直接用标准 `python -m venv`，避免 Windows OpenSSH 环境下的链接兼容性问题）：
 
@@ -184,11 +186,11 @@ Copy-Item config.example.yaml config.yaml
 按本机实际路径编辑 `config.yaml`（基于 [config.example.yaml](config.example.yaml)，支持 `${ENV_NAME}` 从 `.env` 注入敏感密钥）：
 - **模拟器与 MAA**：填写 `emulator`（`mumu_manager_path`、`adb_path`、`arknights_package`）与 `arknights.maa_dir`。
 - **QQ 官方 Bot**：填写 `qq_official.app_id`、`client_secret` 与管理员 `allowed_openids`。
-- **ACP 后端 & 森空岛凭证**：在 `acp_bridge` 选择 `"agy"` 或 `"dsh"`；在 `arknights` 下推荐配置长期有效的鹰角通行证凭证 `skland_hg_token`（自动换取与过期续期 `cred`），或网页 `skland_cred: "cred,token"`：
+- **Agent 后端 & 森空岛凭证**：在 `acp_bridge` 选择 `"agy"`、`"dsh"` 或 `"codex"`；在 `arknights` 下推荐配置长期有效的鹰角通行证凭证 `skland_hg_token`（自动换取与过期续期 `cred`），或网页 `skland_cred: "cred,token"`：
 
 ```yaml
 acp_bridge:
-  backend: "agy"            # "agy"（官方 agy acp）或 "dsh"（官方 dsh --profile acp）
+  backend: "agy"            # "agy"（官方 agy acp）| "dsh"（官方 dsh --profile acp）| "codex"（官方 codex app-server）
 
 arknights:
   skland_hg_token: "${SKLAND_HG_TOKEN:-}"  # 推荐：鹰角通行证登录凭证（可自动续期）
@@ -248,18 +250,18 @@ Register-ScheduledTask -TaskName "MochiPaw_AGY_QQ" -Action $action -Trigger $tri
 MochiPaw/
 ├── assets/banner.png                       # 仓库展示头图
 ├── config.example.yaml                     # 完整配置模板（支持 .env 变量注入）
-├── personas/                               # 按模型家族切换的角色提示词（gemini.md / claude.md）
+├── personas/                               # 按模型家族切换的角色提示词（gemini.md / claude.md / codex.md）
 ├── integrations/agy-plugin/mochipaw/       # AGY CLI 插件清单与明日方舟规则/Skill
 ├── scripts/                                # Windows 启动与登录脚本
 ├── src/mochipaw/
 │   ├── bot/                                # QQ 官方 WebSocket / 流式 Markdown 卡片 / 附件安全处理 / OneBot
-│   ├── bridge/                             # 通用 ACP Runner (AGY/DSH) · QQ 桥接服务 · 守护重启生命周期 · 插件安装
+│   ├── bridge/                             # 通用 Agent Runner (AGY/DSH/Codex) · QQ 桥接服务 · 守护重启生命周期 · 插件安装
 │   ├── core/                               # ToolRegistry · TaskManager 互斥与状态管理 · 内置调试 Agent
 │   ├── games/
 │   │   ├── emulator/                       # MuMu 12 · ADB 稳定帧抓拍 · WinRT OCR · Windows 计划任务查询
 │   │   └── arknights/                      # PRTS 抄作业 · MaaCore 隔离 Worker · MAA 配置/日志/更新 · 森空岛/解包/企鹅物流规划
 │   └── mcp/                                # 标准 stdio & Streamable HTTP MCP Server
-└── tests/                                  # 覆盖桥接、MCP、OCR、PRTS、森空岛与规划求解的 77 项单元测试
+└── tests/                                  # 覆盖桥接、MCP、OCR、PRTS、森空岛与规划求解的 81 项单元测试
 ```
 
 </details>
@@ -273,7 +275,7 @@ MochiPaw/
 - **热更新防撞车**：`/restart` 与 `/update` 仅限 `qq_official.allowed_openids` 白名单管理员触发；存在活跃任务或 `MAA.exe` 运行中时默认拦截，防止误杀挂机。
 - **入站附件安全**：QQ 文件附件接收执行扩展名与 MIME 双重白名单、文件名穿越与保留字清洗，以及元数据 / `Content-Length` / 流式分块三层大小上限拦截。
 
-运行全量单元测试（共 77 项，Mock 全链路覆盖 QQ、ACP 双后端、MCP、OCR、PRTS 与企鹅物流求解）：
+运行全量单元测试（共 81 项，Mock 全链路覆盖 QQ、AGY/DSH/Codex 三后端、MCP、OCR、PRTS 与企鹅物流求解）：
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v

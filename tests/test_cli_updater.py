@@ -15,11 +15,13 @@ from mochipaw.bridge.cli_updater import (
     CliCheckResult,
     CliUpdateResult,
     check_agy_update,
+    check_codex_update,
     check_dsh_update,
     compare_versions,
     extract_version_string,
     parse_agy_changelog_latest,
     update_agy_cli,
+    update_codex_cli,
     update_dsh_cli,
 )
 from mochipaw.bridge.service import AcpQQBridgeService
@@ -230,6 +232,69 @@ elif len(args) >= 3 and args[0] == "install":
                 )
                 self.assertFalse(bad_upd.ok)
                 self.assertFalse(bad_upd.updated)
+
+                # 5. Codex npm check + update + MSIX guard
+                state_file.write_text(
+                    json.dumps({"agy": "1.5.26", "dsh": "0.2.2-rc.5", "codex": "0.130.0-alpha.4"}),
+                    encoding="utf-8",
+                )
+                mock_codex = root / "mock_codex_cli.py"
+                mock_codex.write_text(
+                    f"""import json, sys
+from pathlib import Path
+st = Path({str(state_file)!r})
+data = json.loads(st.read_text(encoding="utf-8"))
+if "--version" in sys.argv:
+    print("codex-cli " + data["codex"])
+""",
+                    encoding="utf-8",
+                )
+                mock_codex_npm = root / "mock_codex_npm.py"
+                mock_codex_npm.write_text(
+                    f"""import json, sys
+from pathlib import Path
+st = Path({str(state_file)!r})
+data = json.loads(st.read_text(encoding="utf-8"))
+args = sys.argv[1:]
+if len(args) >= 3 and args[0] == "view":
+    print(json.dumps({{"latest": "0.130.0", "alpha": "0.130.0-alpha.5"}}))
+elif len(args) >= 3 and args[0] == "install":
+    data["codex"] = "0.130.0"
+    st.write_text(json.dumps(data), encoding="utf-8")
+    print("added 1 package @openai/codex@0.130.0")
+""",
+                    encoding="utf-8",
+                )
+                codex_chk = await check_codex_update(
+                    cfg,
+                    codex_cmd_override=[sys.executable, str(mock_codex)],
+                    npm_cmd_override=[sys.executable, str(mock_codex_npm)],
+                )
+                self.assertTrue(codex_chk.installed)
+                self.assertEqual(codex_chk.local_version, "0.130.0-alpha.4")
+                self.assertEqual(codex_chk.latest_version, "0.130.0")
+                self.assertEqual(codex_chk.extra_tags.get("alpha"), "0.130.0-alpha.5")
+                self.assertTrue(codex_chk.has_update)
+
+                codex_upd = await update_codex_cli(
+                    cfg,
+                    codex_cmd_override=[sys.executable, str(mock_codex)],
+                    npm_cmd_override=[sys.executable, str(mock_codex_npm)],
+                )
+                self.assertTrue(codex_upd.ok)
+                self.assertTrue(codex_upd.updated)
+                self.assertEqual(codex_upd.new_version, "0.130.0")
+
+                # Desktop/MSIX install refuses destructive npm overwrite when no override is passed
+                desktop_dir = root / "OpenAI" / "Codex" / "bin"
+                desktop_dir.mkdir(parents=True)
+                fake_desktop_exe = desktop_dir / "codex.exe"
+                fake_desktop_exe.write_text("stub", encoding="utf-8")
+                cfg_desktop = AcpBridgeConfig(workdir=str(root), codex_bin=str(fake_desktop_exe), proxy_url="none")
+                msix_guard = await update_codex_cli(cfg_desktop, npm_cmd_override=[sys.executable, str(mock_codex_npm)])
+                self.assertTrue(msix_guard.ok)
+                self.assertFalse(msix_guard.updated)
+                self.assertIn("桌面端", msix_guard.output)
             finally:
                 server.shutdown()
                 server.server_close()
@@ -303,6 +368,14 @@ for raw in sys.stdin:
                         latest_version="1.5.25",
                         has_update=True,
                     )
+                if target == "codex":
+                    return CliCheckResult(
+                        tool="codex",
+                        installed=True,
+                        local_version="0.130.0-alpha.4",
+                        latest_version="0.130.0",
+                        has_update=True,
+                    )
                 return CliCheckResult(
                     tool="dsh",
                     installed=True,
@@ -323,8 +396,8 @@ for raw in sys.stdin:
                     tool=target,
                     ok=True,
                     updated=True,
-                    old_version="0.2.2-rc.1" if target == "dsh" else "1.5.24",
-                    new_version="0.2.2-rc.5" if target == "dsh" else "1.5.25",
+                    old_version="0.2.2-rc.1" if target == "dsh" else ("0.130.0-alpha.4" if target == "codex" else "1.5.24"),
+                    new_version="0.2.2-rc.5" if target == "dsh" else ("0.130.0" if target == "codex" else "1.5.25"),
                 )
 
             svc = AcpQQBridgeService(
@@ -340,13 +413,14 @@ for raw in sys.stdin:
             svc_holder.append(svc)
 
             try:
-                # 1. /update check & /version report both AGY and DSH + alpha tag
+                # 1. /update check & /version report AGY, DSH, Codex + alpha tag
                 chk_txt = await svc._handle_quick_command(OfficialQQMessage(msg_id="m1", user_openid="GUEST_1", text="/update check"))
                 assert chk_txt is not None
                 self.assertIn("1.5.24 -> 1.5.25", chk_txt)
                 self.assertIn("0.2.2-rc.1 -> 0.2.2-rc.5", chk_txt)
+                self.assertIn("0.130.0-alpha.4 -> 0.130.0", chk_txt)
                 self.assertIn("0.2.3-alpha.4", chk_txt)
-                self.assertEqual(check_calls, ["agy", "dsh"])
+                self.assertEqual(check_calls, ["agy", "dsh", "codex"])
 
                 ver_dsh = await svc._handle_quick_command(OfficialQQMessage(msg_id="m2", user_openid="GUEST_1", text="/version dsh"))
                 assert ver_dsh is not None
@@ -383,19 +457,20 @@ for raw in sys.stdin:
                 self.assertNotIn("dsh", svc.acp._cached_models_by_backend)
                 self.assertEqual(update_events, [("dsh", False)])
 
-                # 5. /update cli runs both agy & dsh sequentially
+                # 5. /update cli runs agy, dsh & codex sequentially
                 upd_cli = await svc._handle_quick_command(OfficialQQMessage(msg_id="m6", user_openid="ADMIN_1", text="/update cli"))
                 assert upd_cli is not None
                 self.assertIn("AGY 已更新：1.5.24 → 1.5.25", upd_cli)
                 self.assertIn("DSH 已更新：0.2.2-rc.1 → 0.2.2-rc.5", upd_cli)
-                self.assertEqual(update_events[1:], [("agy", False), ("dsh", False)])
+                self.assertIn("Codex 已更新：0.130.0-alpha.4 → 0.130.0", upd_cli)
+                self.assertEqual(update_events[1:], [("agy", False), ("dsh", False), ("codex", False)])
                 self.assertFalse(svc.restart_requested)
 
-                # 6. /help advertises /version and /update check|agy|dsh|cli
+                # 6. /help advertises /version and /update check|agy|dsh|codex|cli
                 help_txt = await svc._handle_quick_command(OfficialQQMessage(msg_id="m7", user_openid="ADMIN_1", text="/help"))
                 assert help_txt is not None
                 self.assertIn("/version", help_txt)
-                self.assertIn("/update [check|agy|dsh|cli|force]", help_txt)
+                self.assertIn("/update [check|agy|dsh|codex|cli|force]", help_txt)
             finally:
                 await svc.acp.shutdown()
 

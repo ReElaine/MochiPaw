@@ -13,9 +13,23 @@ from typing import Any, Awaitable, Callable
 
 import yaml
 
+from mochipaw.bridge.codex_app_server import (
+    _LiveCodexAppServerProcess,
+    build_codex_app_server_command,
+    build_codex_subprocess_env,
+    resolve_codex_base_command,
+    resolve_codex_binary,
+)
 from mochipaw.config import AcpBridgeConfig
 
 logger = logging.getLogger(__name__)
+
+SUPPORTED_BACKENDS = ("agy", "dsh", "codex")
+BACKEND_DISPLAY_NAMES = {
+    "agy": "AGY",
+    "dsh": "DSH",
+    "codex": "Codex",
+}
 
 
 def _normalize_proxy_endpoint(raw: str, default_scheme: str = "http") -> str:
@@ -778,7 +792,7 @@ def parse_agy_models_output(text: str) -> list[tuple[str, str]]:
 
 
 class AcpRunner:
-    """On-demand ACP agent runner supporting Antigravity CLI (`agy`) and DeepSeek Harness (`dsh`)."""
+    """On-demand agent runner supporting Antigravity CLI (`agy`), DeepSeek Harness (`dsh`), and Codex App Server (`codex`)."""
 
     def __init__(
         self,
@@ -801,7 +815,7 @@ class AcpRunner:
             else {}
         )
         self._mcp_url = str(mcp_url or "").strip()
-        self._mcp_token = str(mcp_token or "").strip()
+        self._mcp_token = str(token) if (token := str(mcp_token or "").strip()) else ""
 
         self._sessions_path = Path(config.sessions_file)
         self._conversations: dict[str, str] = {}
@@ -812,7 +826,8 @@ class AcpRunner:
         self._cached_models_ts_by_backend: dict[str, float] = {}
         self._cached_default_model_by_backend: dict[str, str] = {}
         self._cached_efforts_by_backend: dict[str, list[tuple[str, str]]] = {}
-        self._processes: dict[str, _LiveLegacyAgyProcess | _LiveAcpProcess] = {}
+        self._cached_codex_efforts_by_model: dict[str, list[tuple[str, str]]] = {}
+        self._processes: dict[str, _LiveLegacyAgyProcess | _LiveAcpProcess | _LiveCodexAppServerProcess] = {}
         self._locks: dict[str, asyncio.Lock] = {}
         self._busy_keys: set[str] = set()
 
@@ -831,49 +846,60 @@ class AcpRunner:
             return "agy"
         if val in ("dsh", "deepseek", "deepseek-harness"):
             return "dsh"
-        raise ValueError(f"Unsupported ACP backend: {raw!r}")
+        if val in ("codex", "openai", "openai-codex"):
+            return "codex"
+        raise ValueError(f"Unsupported agent backend: {raw!r}")
 
     @property
     def backend(self) -> str:
         val = (self.config.backend or "agy").strip().lower()
-        return val if val in ("agy", "dsh") else "agy"
+        return val if val in SUPPORTED_BACKENDS else "agy"
 
     @property
     def backend_display_name(self) -> str:
-        return "DSH" if self.backend == "dsh" else "AGY"
+        return BACKEND_DISPLAY_NAMES.get(self.backend, "AGY")
 
     def effective_backend(self, session_key: str | None = None) -> str:
         if session_key:
             ov = (self._backends.get(session_key) or "").strip().lower()
-            if ov in ("agy", "dsh"):
+            if ov in SUPPORTED_BACKENDS:
                 return ov
         return self.backend
 
     def get_backend_override(self, session_key: str) -> str:
         ov = (self._backends.get(session_key) or "").strip().lower()
-        return ov if ov in ("agy", "dsh") else ""
+        return ov if ov in SUPPORTED_BACKENDS else ""
 
     def backend_display_name_for(self, session_key: str | None = None) -> str:
-        return "DSH" if self.effective_backend(session_key) == "dsh" else "AGY"
+        return BACKEND_DISPLAY_NAMES.get(self.effective_backend(session_key), "AGY")
+
+    def use_codex_for(self, session_key: str | None = None) -> bool:
+        return self.effective_backend(session_key) == "codex"
 
     @property
     def use_acp(self) -> bool:
+        if self.backend == "codex":
+            return False
         if self.backend == "dsh":
             return True
         return (self.config.protocol or "acp").strip().lower() == "acp"
 
     def use_acp_for(self, session_key: str | None = None) -> bool:
-        if self.effective_backend(session_key) == "dsh":
+        eff = self.effective_backend(session_key)
+        if eff == "codex":
+            return False
+        if eff == "dsh":
             return True
         return (self.config.protocol or "acp").strip().lower() == "acp"
 
     @property
     def supports_steering(self) -> bool:
-        # dsh-acp strictly enforces one prompt per session at a time; AGY supports concurrent mid-turn steering.
-        return self.use_acp and self.backend == "agy"
+        # dsh-acp strictly enforces one prompt per session at a time; AGY ACP and Codex App Server support mid-turn steering.
+        return self.backend == "codex" or (self.use_acp and self.backend == "agy")
 
     def supports_steering_for(self, session_key: str | None = None) -> bool:
-        return self.use_acp_for(session_key) and self.effective_backend(session_key) == "agy"
+        eff = self.effective_backend(session_key)
+        return eff == "codex" or (self.use_acp_for(session_key) and eff == "agy")
 
     @property
     def supports_usage_cli(self) -> bool:
@@ -931,7 +957,7 @@ class AcpRunner:
                     for k, v in data["backends"].items():
                         if isinstance(k, str) and isinstance(v, str):
                             bv = v.strip().lower()
-                            if bv in ("agy", "dsh"):
+                            if bv in SUPPORTED_BACKENDS:
                                 self._backends[k] = bv
         except Exception as exc:
             logger.warning("Failed to load ACP sessions file %s: %s", load_path, exc)
@@ -966,7 +992,7 @@ class AcpRunner:
         if session_key in self._busy_keys:
             return True
         live = self._processes.get(session_key)
-        return isinstance(live, _LiveAcpProcess) and live.active_turn is not None
+        return isinstance(live, (_LiveAcpProcess, _LiveCodexAppServerProcess)) and live.active_turn is not None
 
     def is_backend_busy(self, backend: str) -> bool:
         b = (backend or "agy").strip().lower()
@@ -974,7 +1000,11 @@ class AcpRunner:
             if self.effective_backend(key) == b:
                 return True
         for live in self._processes.values():
-            if isinstance(live, _LiveAcpProcess) and live.backend == b and live.active_turn is not None:
+            if (
+                isinstance(live, (_LiveAcpProcess, _LiveCodexAppServerProcess))
+                and live.backend == b
+                and live.active_turn is not None
+            ):
                 return True
         return False
 
@@ -984,6 +1014,8 @@ class AcpRunner:
         self._cached_models_ts_by_backend.pop(b, None)
         self._cached_default_model_by_backend.pop(b, None)
         self._cached_efforts_by_backend.pop(b, None)
+        if b == "codex":
+            self._cached_codex_efforts_by_model.clear()
 
     async def shutdown_backend(self, backend: str) -> list[str]:
         b = (backend or "agy").strip().lower()
@@ -1047,6 +1079,13 @@ class AcpRunner:
         eff_backend = (backend or self.effective_backend(session_key)).strip().lower()
         slug = (model_slug if model_slug is not None else self.effective_model(session_key)).strip().lower()
         matched_key = ""
+        if eff_backend == "codex":
+            fallback_candidates = ("codex", "openai", "gpt", "default")
+        elif eff_backend == "dsh":
+            fallback_candidates = ("dsh", "deepseek", "default")
+        else:
+            fallback_candidates = ("default", "gemini")
+
         if slug:
             if slug in personas:
                 matched_key = slug
@@ -1054,19 +1093,16 @@ class AcpRunner:
                 candidates = [k for k in personas.keys() if k != "default" and (slug.startswith(k) or k in slug)]
                 if candidates:
                     matched_key = max(candidates, key=len)
-                elif "default" in personas:
-                    matched_key = "default"
+                else:
+                    for cand in fallback_candidates:
+                        if cand in personas:
+                            matched_key = cand
+                            break
         else:
-            if eff_backend == "dsh":
-                for cand in ("dsh", "deepseek", "default"):
-                    if cand in personas:
-                        matched_key = cand
-                        break
-            else:
-                if "default" in personas:
-                    matched_key = "default"
-                elif "gemini" in personas:
-                    matched_key = "gemini"
+            for cand in fallback_candidates:
+                if cand in personas:
+                    matched_key = cand
+                    break
 
         if not matched_key:
             return "", "", ""
@@ -1144,12 +1180,30 @@ class AcpRunner:
 
     def get_context_usage(self, session_key: str) -> tuple[int, int] | None:
         live = self._processes.get(session_key)
-        if isinstance(live, _LiveAcpProcess) and live.alive:
+        if isinstance(live, (_LiveAcpProcess, _LiveCodexAppServerProcess)) and live.alive:
             return live.context_usage
         return None
 
     def available_efforts(self, session_key: str | None = None) -> list[tuple[str, str]]:
         eff_backend = self.effective_backend(session_key)
+        if eff_backend == "codex":
+            cur_model = self.effective_model(session_key)
+            if session_key:
+                live = self._processes.get(session_key)
+                if isinstance(live, _LiveCodexAppServerProcess) and live.alive:
+                    m = cur_model or live.current_model or live.default_model
+                    if m and m in live.efforts_by_model and live.efforts_by_model[m]:
+                        return list(live.efforts_by_model[m])
+                    if live.available_efforts:
+                        return list(live.available_efforts)
+            m_lookup = cur_model or self._cached_default_model_by_backend.get("codex", "")
+            if m_lookup and m_lookup in self._cached_codex_efforts_by_model:
+                return list(self._cached_codex_efforts_by_model[m_lookup])
+            cached = self._cached_efforts_by_backend.get("codex")
+            if cached:
+                return list(cached)
+            return [("low", "low"), ("medium", "medium"), ("high", "high"), ("xhigh", "xhigh")]
+
         if session_key:
             live = self._processes.get(session_key)
             if (
@@ -1403,6 +1457,27 @@ class AcpRunner:
                 self._cached_models_ts_by_backend[eff_backend] = now
                 return list(live.available_models)
 
+        if eff_backend == "codex":
+            target_key = session_key or next(
+                (
+                    k
+                    for k, p in self._processes.items()
+                    if isinstance(p, _LiveCodexAppServerProcess) and p.backend == "codex"
+                ),
+                "__probe__",
+            )
+            if not force_refresh and target_key in self._processes:
+                live = self._processes.get(target_key)
+                if isinstance(live, _LiveCodexAppServerProcess) and live.alive and live.available_models:
+                    self._cached_models_by_backend["codex"] = list(live.available_models)
+                    self._cached_models_ts_by_backend["codex"] = now
+                    return list(live.available_models)
+            live = await self._ensure_codex_session(target_key)
+            if force_refresh or not live.available_models:
+                models, efforts_by_model, def_model = await live.fetch_models()
+                self._cache_codex_metadata(live, models=models, efforts_by_model=efforts_by_model, default_model=def_model)
+            return list(live.available_models or self._cached_models_by_backend.get("codex") or [])
+
         if eff_backend == "dsh":
             target_key = session_key or next(
                 (k for k, p in self._processes.items() if isinstance(p, _LiveAcpProcess) and p.backend == "dsh"),
@@ -1432,6 +1507,25 @@ class AcpRunner:
 
     async def get_default_model(self, *, session_key: str | None = None) -> tuple[str, str]:
         eff_backend = self.effective_backend(session_key)
+        if eff_backend == "codex":
+            slug = self._cached_default_model_by_backend.get("codex", "")
+            models = list(self._cached_models_by_backend.get("codex") or [])
+            if session_key:
+                live = self._processes.get(session_key)
+                if isinstance(live, _LiveCodexAppServerProcess) and live.alive:
+                    slug = live.default_model or live.current_model or slug
+                    if live.available_models:
+                        models = list(live.available_models)
+            if not slug:
+                live = await self._ensure_codex_session(session_key or "__probe__")
+                slug = live.default_model or live.current_model
+                if live.available_models:
+                    models = list(live.available_models)
+            if not slug:
+                return "", ""
+            disp = next((d for s, d in models if s == slug), slug)
+            return slug, disp
+
         if eff_backend == "dsh":
             slug = self._cached_default_model_by_backend.get("dsh", "")
             models = list(self._cached_models_by_backend.get("dsh") or [])
@@ -1452,6 +1546,173 @@ class AcpRunner:
             if parsed:
                 return parsed[0]
         return "", ""
+
+    def _load_mochipaw_rules_text(self) -> str:
+        candidates: list[Path] = []
+        if self.config.workdir:
+            candidates.append(
+                Path(self.config.workdir).resolve() / "integrations" / "agy-plugin" / "mochipaw" / "rules" / "AGENTS.md"
+            )
+        candidates.append(
+            Path(__file__).resolve().parents[3] / "integrations" / "agy-plugin" / "mochipaw" / "rules" / "AGENTS.md"
+        )
+        for cand in candidates:
+            if cand.is_file():
+                try:
+                    return cand.read_text(encoding="utf-8-sig").strip()
+                except Exception as exc:
+                    logger.debug("Failed to read MochiPaw rules %s: %s", cand, exc)
+        return ""
+
+    def _build_codex_developer_instructions(self, persona_prompt: str) -> str:
+        parts = [p.strip() for p in (self._load_mochipaw_rules_text(), persona_prompt) if p and p.strip()]
+        return "\n\n".join(parts)
+
+    def _cache_codex_metadata(
+        self,
+        live: _LiveCodexAppServerProcess,
+        *,
+        models: list[tuple[str, str]] | None = None,
+        efforts_by_model: dict[str, list[tuple[str, str]]] | None = None,
+        default_model: str = "",
+    ) -> None:
+        m_list = list(models if models is not None else live.available_models)
+        if m_list:
+            self._cached_models_by_backend["codex"] = m_list
+            self._cached_models_ts_by_backend["codex"] = time.monotonic()
+        e_map = efforts_by_model if efforts_by_model is not None else live.efforts_by_model
+        for mid, effs in e_map.items():
+            if effs:
+                self._cached_codex_efforts_by_model[mid] = list(effs)
+        d_model = default_model or live.default_model
+        if d_model:
+            self._cached_default_model_by_backend["codex"] = d_model
+        target_m = live.current_model or d_model or (m_list[0][0] if m_list else "")
+        if target_m and target_m in self._cached_codex_efforts_by_model:
+            self._cached_efforts_by_backend["codex"] = list(self._cached_codex_efforts_by_model[target_m])
+
+    async def _spawn_and_init_codex(self, session_key: str) -> _LiveCodexAppServerProcess:
+        persona_key, persona_disp, persona_prompt = self.resolve_persona(session_key, backend="codex")
+        override = self._command_overrides_by_backend.get("codex") or self._command_override
+        base_cmd = list(override) if override is not None else resolve_codex_base_command(self.config.codex_bin)
+        cmd = build_codex_app_server_command(
+            base_cmd,
+            mcp_url=self._mcp_url,
+            mcp_token=self._mcp_token,
+            approval_policy=self.config.codex_approval_policy,
+        )
+        cwd = str(Path(self.config.workdir).resolve()) if self.config.workdir else str(Path.cwd().resolve())
+        env = build_codex_subprocess_env(proxy_url=self.config.proxy_url, mcp_token=self._mcp_token)
+
+        logger.info(
+            "Spawning Codex App Server subprocess: %s (cwd=%s, HTTPS_PROXY=%s)",
+            " ".join(cmd),
+            cwd,
+            env.get("HTTPS_PROXY") or "direct",
+        )
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            cwd=cwd,
+            env=env,
+            limit=8 * 1024 * 1024,
+        )
+        self._track_child_pid(proc.pid, backend="codex")
+        live = _LiveCodexAppServerProcess(
+            proc=proc,
+            auto_approve_all=bool(self.config.dangerously_skip_permissions),
+        )
+        try:
+            await live.initialize()
+            try:
+                models, efforts_by_model, def_model = await live.fetch_models()
+                self._cache_codex_metadata(
+                    live,
+                    models=models,
+                    efforts_by_model=efforts_by_model,
+                    default_model=def_model,
+                )
+            except Exception as exc:
+                logger.warning("Codex model/list during init failed: %s", exc)
+
+            conv_key = self._conv_storage_key(session_key, persona_key, backend="codex")
+            saved_cid = self._conversations.get(conv_key, "")
+            model_val = self.effective_model(session_key)
+            if model_val and live.available_models:
+                model_val = self._match_model_value(model_val, live.available_models)
+            sandbox_mode = (
+                "danger-full-access"
+                if self.config.dangerously_skip_permissions
+                else (self.config.codex_sandbox or "workspace-write")
+            )
+            dev_inst = self._build_codex_developer_instructions(persona_prompt)
+            tid = await live.start_or_resume_thread(
+                cwd=cwd,
+                saved_thread_id=saved_cid,
+                model=model_val,
+                approval_policy=self.config.codex_approval_policy,
+                sandbox_mode=sandbox_mode,
+                developer_instructions=dev_inst,
+            )
+            live.persona_key = persona_key
+            live.current_model = model_val or live.default_model
+            live.current_effort = self.effective_effort(session_key)
+            if live.current_model and live.current_model in live.efforts_by_model:
+                live.available_efforts = list(live.efforts_by_model[live.current_model])
+            if persona_key:
+                logger.info(
+                    "Initialized Codex thread %s with persona=%s (%s).",
+                    tid[:12],
+                    persona_disp,
+                    persona_key,
+                )
+            if self._conversations.get(conv_key) != tid:
+                self._conversations[conv_key] = tid
+                self._save_sessions()
+            return live
+        except Exception:
+            pid = live.proc.pid
+            await live.terminate()
+            self._untrack_child_pid(pid, backend="codex")
+            raise
+
+    async def _ensure_codex_session(self, session_key: str) -> _LiveCodexAppServerProcess:
+        expected_persona, _, _ = self.resolve_persona(session_key, backend="codex")
+        existing = self._processes.get(session_key)
+        if (
+            isinstance(existing, _LiveCodexAppServerProcess)
+            and existing.alive
+            and existing.conversation_id
+            and existing.persona_key == expected_persona
+        ):
+            return existing
+
+        lock = self._lock_for(session_key)
+        async with lock:
+            expected_persona, _, _ = self.resolve_persona(session_key, backend="codex")
+            existing = self._processes.get(session_key)
+            if (
+                isinstance(existing, _LiveCodexAppServerProcess)
+                and existing.alive
+                and existing.conversation_id
+                and existing.persona_key == expected_persona
+            ):
+                return existing
+            if existing is not None:
+                self._processes.pop(session_key, None)
+                pid = existing.proc.pid
+                old_b = getattr(existing, "backend", "codex")
+                await existing.close_gracefully(wait_timeout=3.0)
+                self._untrack_child_pid(pid, backend=old_b)
+            live = await self._spawn_and_init_codex(session_key)
+            self._processes[session_key] = live
+            return live
+
+    async def get_codex_account_usage(self, session_key: str | None = None) -> dict[str, Any]:
+        live = await self._ensure_codex_session(session_key or "__probe__")
+        return await live.fetch_account_usage()
 
     async def _spawn_and_init_acp(self, session_key: str) -> _LiveAcpProcess:
         eff_backend = self.effective_backend(session_key)
@@ -1661,6 +1922,20 @@ class AcpRunner:
         """Eagerly spawn a warm subprocess for session_key so the first user message avoids cold-start."""
         eff_backend = self.effective_backend(session_key)
         eff_disp = self.backend_display_name_for(session_key)
+        if eff_backend == "codex":
+            expected_persona, _, _ = self.resolve_persona(session_key, backend="codex")
+            existing = self._processes.get(session_key)
+            if (
+                isinstance(existing, _LiveCodexAppServerProcess)
+                and existing.alive
+                and existing.conversation_id
+                and existing.persona_key == expected_persona
+            ):
+                return False
+            await self._ensure_codex_session(session_key)
+            logger.info("Pre-warmed Codex App Server session for session=%s.", session_key)
+            return True
+
         if self.use_acp_for(session_key):
             expected_persona, _, _ = self.resolve_persona(session_key, backend=eff_backend)
             existing = self._processes.get(session_key)
@@ -1695,7 +1970,7 @@ class AcpRunner:
 
     def check_backend_available(self, backend: str) -> tuple[bool, str]:
         b = (backend or "agy").strip().lower()
-        if b not in ("agy", "dsh"):
+        if b not in SUPPORTED_BACKENDS:
             return False, f"不支持的后端 '{backend}'"
         if b in self._command_overrides_by_backend or self._command_override is not None:
             return True, "override"
@@ -1707,6 +1982,23 @@ class AcpRunner:
             return (
                 False,
                 f"未检测到官方 AGY CLI（{self.config.agy_bin}），请先安装并登录 agy，或在 config.yaml 中配置 acp_bridge.agy_bin。",
+            )
+        if b == "codex":
+            argv = resolve_codex_base_command(self.config.codex_bin)
+            if not argv:
+                return False, "未检测到官方 Codex CLI。"
+            head = argv[0]
+            head_ok = Path(head).is_file() or shutil.which(head) is not None
+            if head_ok and Path(head).name.lower() == "cmd.exe" and len(argv) >= 3:
+                target = argv[2]
+                head_ok = Path(target).is_file() or shutil.which(target) is not None
+            if head_ok:
+                return True, " ".join(argv)
+            return (
+                False,
+                f"未检测到官方 Codex CLI（{self.config.codex_bin}）。"
+                "请先安装 Codex 桌面版 / OpenAI.Codex / `npm i -g @openai/codex` 并完成登录，"
+                "或在 config.yaml 中设置 acp_bridge.codex_bin。",
             )
         argv = resolve_dsh_command(
             self.config.dsh_bin,
@@ -1774,8 +2066,8 @@ class AcpRunner:
                     else:
                         self._backends.pop(session_key, None)
                     self._save_sessions()
-                    old_disp = "DSH" if old_backend == "dsh" else "AGY"
-                    new_disp = "DSH" if target_backend == "dsh" else "AGY"
+                    old_disp = BACKEND_DISPLAY_NAMES.get(old_backend, old_backend.upper())
+                    new_disp = BACKEND_DISPLAY_NAMES.get(target_backend, target_backend.upper())
                     raise RuntimeError(f"切换到 {new_disp} 失败（已自动保留原后端 {old_disp}）：{exc}") from exc
         elif old_override != norm:
             self._save_sessions()
@@ -1810,6 +2102,16 @@ class AcpRunner:
         new_persona, _, _ = self.resolve_persona(session_key)
         persona_changed = old_persona != new_persona
 
+        if eff_backend == "codex" and not persona_changed:
+            live = self._processes.get(session_key)
+            if isinstance(live, _LiveCodexAppServerProcess) and live.alive and live.conversation_id:
+                resolved = self._match_model_value(slug, live.available_models) if slug else live.default_model
+                live.current_model = resolved
+                if resolved and resolved in live.efforts_by_model:
+                    live.available_efforts = list(live.efforts_by_model[resolved])
+                logger.info("Hot-switched Codex model for %s -> %s", session_key, resolved or "(default)")
+                return False
+
         if self.use_acp_for(session_key) and not persona_changed:
             live = self._processes.get(session_key)
             if isinstance(live, _LiveAcpProcess) and live.alive and live.conversation_id and live.backend == eff_backend and slug:
@@ -1843,6 +2145,13 @@ class AcpRunner:
         else:
             self._efforts.pop(ekey, None)
         self._save_sessions()
+
+        if eff_backend == "codex":
+            live = self._processes.get(session_key)
+            if isinstance(live, _LiveCodexAppServerProcess) and live.alive and live.conversation_id:
+                live.current_effort = val
+                logger.info("Hot-switched Codex effort for %s -> %s", session_key, val or "(default)")
+                return
 
         if self.use_acp_for(session_key):
             live = self._processes.get(session_key)
@@ -1898,7 +2207,11 @@ class AcpRunner:
         self._track_child_pid(proc.pid, backend="agy")
         return _LiveLegacyAgyProcess(proc=proc, conversation_id=resume_conversation_id or "")
 
-    def _schedule_idle_close(self, session_key: str, live: _LiveLegacyAgyProcess | _LiveAcpProcess) -> None:
+    def _schedule_idle_close(
+        self,
+        session_key: str,
+        live: _LiveLegacyAgyProcess | _LiveAcpProcess | _LiveCodexAppServerProcess,
+    ) -> None:
         live.cancel_idle_timer()
         timeout = int(self.config.idle_timeout_seconds)
         eff_b = getattr(live, "backend", self.effective_backend(session_key))
@@ -2130,6 +2443,83 @@ class AcpRunner:
             tool_names=list(turn.tool_names),
         )
 
+    async def _ask_codex(
+        self,
+        session_key: str,
+        prompt: str,
+        *,
+        allow_steer: bool = True,
+        on_step: StepCallback | None = None,
+        on_text: TextCallback | None = None,
+    ) -> AcpTurnResult:
+        live = await self._ensure_codex_session(session_key)
+        if prompt.strip().lower().startswith("/compact"):
+            started = time.monotonic()
+            self._busy_keys.add(session_key)
+            try:
+                await live.compact_thread()
+            finally:
+                self._busy_keys.discard(session_key)
+            self._schedule_idle_close(session_key, live)
+            return AcpTurnResult(
+                conversation_id=live.conversation_id,
+                status="SUCCESS",
+                response="",
+                duration_seconds=time.monotonic() - started,
+                num_turns=1,
+            )
+
+        cwd = str(Path(self.config.workdir).resolve()) if self.config.workdir else str(Path.cwd().resolve())
+        sandbox_mode = (
+            "danger-full-access"
+            if self.config.dangerously_skip_permissions
+            else (self.config.codex_sandbox or "workspace-write")
+        )
+        model_val = self.effective_model(session_key)
+        if model_val and live.available_models:
+            model_val = self._match_model_value(model_val, live.available_models)
+        effort_val = self.effective_effort(session_key)
+        timeout = max(15.0, float(self.config.turn_timeout_seconds))
+
+        self._busy_keys.add(session_key)
+        try:
+            raw = await live.run_turn(
+                prompt,
+                cwd=cwd,
+                model=model_val,
+                effort=effort_val,
+                approval_policy=self.config.codex_approval_policy,
+                sandbox_mode=sandbox_mode,
+                allow_steer=allow_steer,
+                timeout=timeout,
+                on_step=on_step,
+                on_text=on_text,
+            )
+        except Exception:
+            if not live.alive:
+                pid = live.proc.pid
+                if self._processes.get(session_key) is live:
+                    self._processes.pop(session_key, None)
+                await live.terminate()
+                self._untrack_child_pid(pid, backend="codex")
+            raise
+        finally:
+            if live.active_turn is None:
+                self._busy_keys.discard(session_key)
+
+        result = AcpTurnResult(**raw)
+        if not result.superseded and not result.cancelled:
+            if result.ok:
+                self._schedule_idle_close(session_key, live)
+            elif self._processes.get(session_key) is live and not live.alive:
+                self._processes.pop(session_key, None)
+                pid = live.proc.pid
+                await live.close_gracefully(wait_timeout=3.0)
+                self._untrack_child_pid(pid, backend="codex")
+        elif result.cancelled and live.active_turn is None:
+            self._schedule_idle_close(session_key, live)
+        return result
+
     async def ask(
         self,
         session_key: str,
@@ -2139,6 +2529,14 @@ class AcpRunner:
         on_step: StepCallback | None = None,
         on_text: TextCallback | None = None,
     ) -> AcpTurnResult:
+        if self.use_codex_for(session_key):
+            return await self._ask_codex(
+                session_key,
+                prompt,
+                allow_steer=allow_steer,
+                on_step=on_step,
+                on_text=on_text,
+            )
         if self.use_acp_for(session_key):
             return await self._ask_acp(
                 session_key,
@@ -2200,6 +2598,16 @@ class AcpRunner:
         live = self._processes.get(session_key)
         if live is None:
             return False
+        if isinstance(live, _LiveCodexAppServerProcess) and not force_kill and live.alive and live.conversation_id:
+            if live.active_turn is not None:
+                try:
+                    ok = await live.interrupt_turn()
+                    if ok:
+                        return True
+                except Exception as exc:
+                    logger.warning("Codex turn/interrupt failed (%s); falling back to terminate.", exc)
+            else:
+                return False
         if isinstance(live, _LiveAcpProcess) and not force_kill and live.alive and live.conversation_id:
             if live.active_turn is not None:
                 try:
@@ -2211,7 +2619,10 @@ class AcpRunner:
                 return False
 
         self._processes.pop(session_key, None)
+        pid = live.proc.pid
+        old_b = getattr(live, "backend", self.effective_backend(session_key))
         await live.terminate()
+        self._untrack_child_pid(pid, backend=old_b)
         return True
 
     async def reset(self, session_key: str) -> None:

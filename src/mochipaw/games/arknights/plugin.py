@@ -37,7 +37,7 @@ logger = logging.getLogger(__name__)
 
 ARKNIGHTS_SYSTEM_PROMPT = """【明日方舟（MAA + ADB + PRTS + 干员培养）操作指南】
 1. 动手前 1 步查全貌：
-   - 调用 `emulator_control(action="status")` 一次即可同时拿到 MuMu 12 / ADB / 前台包名 / 桌面版 `MAA.exe` 占用状态，以及挂机机当前时间与 Windows 计划任务「定时启动MAA」倒计时；若临近定时触发（如不足 5 分钟），先避让日常跑完再开活动作业；模拟器未开时调 `emulator_control(action="start")`，结束可按需 `action="stop"`。
+   - 调用 `emulator_control(action="status")` 一次即可同时拿到 MuMu 12 / ADB / 前台包名 / 桌面版 `MAA.exe` 占用状态，以及宿主机当前时间与 Windows 计划任务「定时启动MAA」倒计时；若临近定时触发（如不足 5 分钟），先避让日常跑完再开活动作业；模拟器未开时调 `emulator_control(action="start")`，结束可按需 `action="stop"`。
 2. OCR 优先导航 + 按需看图（避免上下文被旧截图撑爆）：
    - `screen_capture` 与 `screen_act` 默认**只返回紧凑 OCR 文字与 0~1000 中心坐标，不回传图片给 AI**；绝大多数界面跳转与按钮点击直接基于 OCR 文字坐标即可完成；
    - 凡是带有明确文字的按钮（如“开始行动”、“终端”、“确认”、“DS-1”、“跳过”），**优先直接调用 `screen_act(action="tap_text", text=...)`**；无文字点选/滑动/按键分别用 `action="tap" | "swipe" | "key"`；

@@ -16,8 +16,10 @@ import httpx
 from mochipaw.bridge.acp_runner import (
     build_subprocess_env,
     resolve_agy_binary,
+    resolve_codex_base_command,
     resolve_dsh_base_command,
 )
+from mochipaw.bridge.codex_app_server import detect_codex_install_kind
 from mochipaw.bridge.lifecycle import _build_git_env, find_git_repo_root, get_git_head_info
 from mochipaw.config import AcpBridgeConfig
 
@@ -26,6 +28,8 @@ logger = logging.getLogger(__name__)
 DEFAULT_AGY_CHANGELOG_URL = "https://antigravity.google/docs/changelog.md"
 DEFAULT_DSH_PACKAGE = "@deepseek-ai/dsh"
 DEFAULT_DSH_REGISTRY_TAGS_URL = "https://registry.npmjs.org/-/package/@deepseek-ai/dsh/dist-tags"
+DEFAULT_CODEX_PACKAGE = "@openai/codex"
+DEFAULT_CODEX_REGISTRY_TAGS_URL = "https://registry.npmjs.org/-/package/@openai/codex/dist-tags"
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _SEMVER_RE = re.compile(r"(?:^|[^0-9A-Za-z._-])v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?:\+[0-9A-Za-z.-]+)?")
@@ -33,7 +37,7 @@ _SEMVER_RE = re.compile(r"(?:^|[^0-9A-Za-z._-])v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]
 
 @dataclass
 class CliCheckResult:
-    tool: str  # "agy" | "dsh"
+    tool: str  # "agy" | "dsh" | "codex"
     installed: bool
     executable: str = ""
     local_version: str = ""
@@ -45,12 +49,16 @@ class CliCheckResult:
 
     @property
     def display_name(self) -> str:
-        return "DSH (@deepseek-ai/dsh)" if self.tool == "dsh" else "AGY (Antigravity CLI)"
+        if self.tool == "dsh":
+            return "DSH (@deepseek-ai/dsh)"
+        if self.tool == "codex":
+            return "Codex (@openai/codex)"
+        return "AGY (Antigravity CLI)"
 
 
 @dataclass
 class CliUpdateResult:
-    tool: str  # "agy" | "dsh"
+    tool: str  # "agy" | "dsh" | "codex"
     ok: bool
     updated: bool
     old_version: str = ""
@@ -60,7 +68,11 @@ class CliUpdateResult:
 
     @property
     def display_name(self) -> str:
-        return "DSH" if self.tool == "dsh" else "AGY"
+        if self.tool == "dsh":
+            return "DSH"
+        if self.tool == "codex":
+            return "Codex"
+        return "AGY"
 
 
 def extract_version_string(raw: str) -> str:
@@ -399,6 +411,98 @@ async def check_dsh_update(
     )
 
 
+async def check_codex_update(
+    config: AcpBridgeConfig,
+    *,
+    codex_cmd_override: list[str] | None = None,
+    npm_cmd_override: list[str] | None = None,
+    package_name: str = DEFAULT_CODEX_PACKAGE,
+    registry_url: str = DEFAULT_CODEX_REGISTRY_TAGS_URL,
+    timeout: float = 20.0,
+) -> CliCheckResult:
+    cmd_base = list(codex_cmd_override) if codex_cmd_override else resolve_codex_base_command(config.codex_bin)
+    installed = _is_command_available(cmd_base)
+    exe_str = " ".join(cmd_base) if installed else str(config.codex_bin or "codex")
+    install_kind = detect_codex_install_kind(exe_str) if installed else "npm"
+    env = build_subprocess_env(proxy_url=config.proxy_url)
+
+    local_ver = ""
+    local_err = ""
+    if installed:
+        try:
+            rc, out, err = await _run_subprocess_capture([*cmd_base, "--version"], env=env, timeout=12.0)
+            local_ver = extract_version_string(out or err)
+            if rc != 0 and not local_ver:
+                local_err = (err or out or f"exit={rc}")[:200]
+        except Exception as exc:
+            local_err = f"{type(exc).__name__}: {exc}"
+
+    tags: dict[str, Any] = {}
+    remote_err = ""
+    npm_cmd = list(npm_cmd_override) if npm_cmd_override else resolve_npm_command()
+    if _is_command_available(npm_cmd):
+        try:
+            rc_n, out_n, err_n = await _run_subprocess_capture(
+                [*npm_cmd, "view", package_name, "dist-tags", "--json"],
+                env=env,
+                timeout=timeout,
+            )
+            if rc_n == 0 and out_n:
+                parsed = json.loads(out_n)
+                if isinstance(parsed, dict):
+                    tags = parsed
+            elif err_n or out_n:
+                remote_err = (err_n or out_n).splitlines()[0][:180]
+        except Exception as exc:
+            remote_err = f"{type(exc).__name__}: {exc}"
+
+    if not tags and registry_url:
+        try:
+            raw_json = await _http_get_text(registry_url, env=env, timeout=timeout)
+            parsed = json.loads(raw_json)
+            if isinstance(parsed, dict):
+                tags = parsed
+                remote_err = ""
+        except Exception as exc:
+            if not remote_err:
+                remote_err = f"查询 npm registry 失败：{type(exc).__name__}"
+
+    latest_ver = extract_version_string(str(tags.get("latest") or tags.get("next") or ""))
+    extra_tags: dict[str, str] = {}
+    for k in ("latest", "next", "alpha", "beta"):
+        v = extract_version_string(str(tags.get(k) or ""))
+        if v:
+            extra_tags[k] = v
+
+    has_update: bool | None = None
+    note = ""
+    if local_ver and latest_ver:
+        cmp_val = compare_versions(local_ver, latest_ver)
+        has_update = cmp_val < 0
+        if cmp_val > 0:
+            note = f"本机版本领先 npm latest（{local_ver} > {latest_ver}）"
+    elif installed and local_ver and remote_err:
+        note = remote_err
+    elif not installed:
+        note = "未安装官方 Codex CLI（可安装 Codex 桌面版或管理员发 /update codex 用 npm 安装）"
+
+    if installed and install_kind in ("msix", "desktop"):
+        src_hint = "Microsoft Store / Codex 桌面端内置"
+        note = f"{note}；{src_hint}" if note else src_hint
+
+    return CliCheckResult(
+        tool="codex",
+        installed=installed,
+        executable=exe_str,
+        local_version=local_ver,
+        latest_version=latest_ver,
+        has_update=has_update,
+        extra_tags=extra_tags,
+        note=note,
+        error=local_err,
+    )
+
+
 async def check_repo_update(
     repo_dir: Path | str | None,
     *,
@@ -567,6 +671,80 @@ async def update_dsh_cli(
     )
 
 
+async def update_codex_cli(
+    config: AcpBridgeConfig,
+    *,
+    codex_cmd_override: list[str] | None = None,
+    npm_cmd_override: list[str] | None = None,
+    package_name: str = DEFAULT_CODEX_PACKAGE,
+    tag: str = "latest",
+    timeout: float = 240.0,
+) -> CliUpdateResult:
+    cmd_base = list(codex_cmd_override) if codex_cmd_override else resolve_codex_base_command(config.codex_bin)
+    installed = _is_command_available(cmd_base)
+    env = build_subprocess_env(proxy_url=config.proxy_url)
+
+    old_ver = ""
+    if installed:
+        try:
+            _, old_out, old_err = await _run_subprocess_capture([*cmd_base, "--version"], env=env, timeout=12.0)
+            old_ver = extract_version_string(old_out or old_err)
+        except Exception:
+            old_ver = ""
+
+    install_kind = detect_codex_install_kind(" ".join(cmd_base)) if installed else "npm"
+    if installed and codex_cmd_override is None and install_kind in ("msix", "desktop"):
+        return CliUpdateResult(
+            tool="codex",
+            ok=True,
+            updated=False,
+            old_version=old_ver,
+            new_version=old_ver,
+            output="当前 Codex 由 Codex 桌面端 / Microsoft Store 管理，请通过 Codex 客户端或应用商店更新，避免与 npm 全局安装冲突。",
+        )
+
+    npm_cmd = list(npm_cmd_override) if npm_cmd_override else resolve_npm_command()
+    if not _is_command_available(npm_cmd):
+        return CliUpdateResult(
+            tool="codex",
+            ok=False,
+            updated=False,
+            old_version=old_ver,
+            error="本机未检测到 npm，无法执行 npm install -g @openai/codex。",
+        )
+
+    spec = f"{package_name}@{tag}" if tag else package_name
+    rc, out, err = await _run_subprocess_capture([*npm_cmd, "install", "-g", spec], env=env, timeout=timeout)
+    combined = "\n".join(x for x in (out, err) if x).strip()
+    if rc != 0:
+        return CliUpdateResult(
+            tool="codex",
+            ok=False,
+            updated=False,
+            old_version=old_ver,
+            output=combined[:600],
+            error=combined[:400] or f"npm install failed (exit={rc})",
+        )
+
+    post_cmd = list(codex_cmd_override) if codex_cmd_override else resolve_codex_base_command(config.codex_bin)
+    new_ver = ""
+    if _is_command_available(post_cmd):
+        _, new_out, new_err = await _run_subprocess_capture([*post_cmd, "--version"], env=env, timeout=12.0)
+        new_ver = extract_version_string(new_out or new_err)
+
+    changed = (not old_ver and bool(new_ver)) or bool(
+        old_ver and new_ver and compare_versions(old_ver, new_ver) != 0
+    )
+    return CliUpdateResult(
+        tool="codex",
+        ok=True,
+        updated=changed,
+        old_version=old_ver,
+        new_version=new_ver or old_ver,
+        output=combined[:600],
+    )
+
+
 def format_cli_check_summary(
     results: list[CliCheckResult],
     *,
@@ -589,8 +767,8 @@ def format_cli_check_summary(
         if not res.installed:
             latest_s = f" | npm 最新: {res.latest_version}" if res.latest_version else ""
             lines.append(f"• {res.display_name}: ❌ 未安装{latest_s}")
-            if res.tool == "dsh":
-                updatable_cmds.append("/update dsh")
+            if res.tool in ("dsh", "codex"):
+                updatable_cmds.append(f"/update {res.tool}")
             continue
 
         cur_s = res.local_version or "未知版本"
@@ -606,7 +784,7 @@ def format_cli_check_summary(
             extra = f"（{res.note or res.error}）" if (res.note or res.error) else ""
             lines.append(f"• {res.display_name}: {cur_s} ℹ️ {extra.strip('（）') or '未能比对远端版本'}")
 
-        if res.tool == "dsh" and res.extra_tags.get("alpha"):
+        if res.tool in ("dsh", "codex") and res.extra_tags.get("alpha"):
             lines.append(f"  └ 预览版 tag alpha: {res.extra_tags['alpha']}")
 
     if updatable_cmds:
@@ -614,7 +792,7 @@ def format_cli_check_summary(
         lines.append("💡 一键更新：" + "  |  ".join(updatable_cmds) + "  |  /update cli")
     else:
         lines.append("")
-        lines.append("💡 如需主动执行工具更新可发：/update agy  |  /update dsh  |  /update cli")
+        lines.append("💡 如需主动执行工具更新可发：/update agy  |  /update dsh  |  /update codex  |  /update cli")
     return "\n".join(lines)
 
 
@@ -629,6 +807,9 @@ def format_cli_update_summary(results: list[CliUpdateResult]) -> str:
             lines.append(f"⬆️ {res.display_name} 已更新：{old_s} → {new_s}")
         else:
             cur_s = res.new_version or res.old_version or "未知版本"
-            lines.append(f"✅ {res.display_name} 已是最新版本：{cur_s}")
+            if res.tool == "codex" and "桌面端" in res.output:
+                lines.append(f"ℹ️ {res.display_name} 当前版本：{cur_s}（{res.output}）")
+            else:
+                lines.append(f"✅ {res.display_name} 已是最新版本：{cur_s}")
     lines.append("💡 仅更新外部 Agent CLI（MochiPaw 与 QQ/MCP 无需重启）。")
     return "\n".join(lines)

@@ -99,6 +99,32 @@ agy_bridge:
             self.assertEqual(loaded_legacy.acp_bridge.model, "gemini-4-neon-high")
             self.assertEqual(loaded_legacy.acp_bridge.mcp_port, 8799)
 
+            # Codex backend and sandbox config
+            cfg_codex = root / "config_codex.yaml"
+            cfg_codex.write_text(
+                """
+acp_bridge:
+  backend: "codex"
+  codex_bin: "codex"
+  codex_sandbox: "workspace-write"
+  codex_approval_policy: "never"
+  personas:
+    codex: "personas/gemini.md"
+""",
+                encoding="utf-8",
+            )
+            loaded_codex = load_config(cfg_codex, dotenv_path=None)
+            self.assertEqual(loaded_codex.acp_bridge.backend, "codex")
+            self.assertEqual(loaded_codex.acp_bridge.codex_bin, "codex")
+            self.assertEqual(loaded_codex.acp_bridge.codex_sandbox, "workspace-write")
+            self.assertEqual(loaded_codex.acp_bridge.codex_approval_policy, "never")
+            self.assertEqual(loaded_codex.acp_bridge.personas, {"codex": "personas/gemini.md"})
+
+            cfg_bad_sandbox = root / "config_bad_sandbox.yaml"
+            cfg_bad_sandbox.write_text("acp_bridge:\n  codex_sandbox: invalid-box\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_config(cfg_bad_sandbox, dotenv_path=None)
+
             # Invalid backend raises clearly
             cfg_bad = root / "config_bad.yaml"
             cfg_bad.write_text("acp_bridge:\n  backend: unknown_agent\n", encoding="utf-8")

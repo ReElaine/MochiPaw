@@ -12,7 +12,7 @@ from typing import Callable
 
 from mochipaw.bot.onebot_v11 import IncomingQQMessage, OneBotV11Server, download_qq_images
 from mochipaw.bot.router import MessageRouter
-from mochipaw.bridge.acp_runner import resolve_agy_binary, resolve_dsh_command
+from mochipaw.bridge.acp_runner import resolve_agy_binary, resolve_codex_base_command, resolve_dsh_command
 from mochipaw.bridge.lifecycle import (
     ENV_SUPERVISED,
     EXIT_CODE_RESTART,
@@ -171,6 +171,11 @@ def run_check(config: AppConfig) -> int:
     dsh_cmd = resolve_dsh_command(config.acp_bridge.dsh_bin, profile=config.acp_bridge.dsh_profile)
     dsh_found = Path(dsh_cmd[0]).is_file() or (dsh_cmd[0] != config.acp_bridge.dsh_bin and dsh_cmd[0] != "cmd.exe")
     print(f"DSH CLI      : {' '.join(dsh_cmd)} ({'OK' if dsh_found else '未找到'})")
+    codex_cmd = resolve_codex_base_command(config.acp_bridge.codex_bin)
+    codex_head = codex_cmd[0] if codex_cmd else config.acp_bridge.codex_bin
+    codex_target = codex_cmd[2] if (len(codex_cmd) >= 3 and Path(codex_head).name.lower() == "cmd.exe") else codex_head
+    codex_found = Path(codex_target).is_file() or (codex_target != config.acp_bridge.codex_bin and codex_target != "cmd.exe")
+    print(f"Codex CLI    : {' '.join(codex_cmd)} ({'OK' if codex_found else '未找到'})")
     skland_status = (
         "已配置 (cred,token)"
         if config.arknights.skland_cred
@@ -188,7 +193,7 @@ def run_check(config: AppConfig) -> int:
     ]
     for label, path in checks:
         exists = path.exists()
-        status = "OK" if exists else "缺失（若在非挂机机测试可加 --mock）"
+        status = "OK" if exists else "缺失（无模拟器环境测试可加 --mock）"
         print(f"  - {label:18s}: {status} ({path})")
 
     _, registry, _ = build_application(config)
@@ -332,12 +337,12 @@ def main(argv: list[str] | None = None) -> int:
                 pass
     parser = argparse.ArgumentParser(
         prog="mochipaw",
-        description="MochiPaw — 通用游戏自动化 MCP Server、ACP (AGY / DSH) × 官方 QQ Bot 桥接与 OneBot v11 助手",
+        description="MochiPaw — 通用游戏自动化 MCP Server、Agent CLI (AGY / DSH / Codex) × 官方 QQ Bot 桥接与 OneBot v11 助手",
     )
     parser.add_argument(
         "command",
         choices=["mcp", "acp-qq", "agy-qq", "install-agy-plugin", "serve", "cli", "check"],
-        help="acp-qq (兼容别名 agy-qq): 启动常驻官方 QQ Bot + 本地 HTTP MCP + 通用 ACP 桥接 (AGY/DSH); install-agy-plugin: 安装 AGY 插件并写入 CLI MCP 权限; mcp: 启动通用 MCP Server; serve: 独立 OneBot v11; cli: 本地调试; check: 环境自检",
+        help="acp-qq (兼容别名 agy-qq): 启动常驻官方 QQ Bot + 本地 HTTP MCP + 通用 Agent 桥接 (AGY/DSH/Codex); install-agy-plugin: 安装 AGY 插件并写入 CLI MCP 权限; mcp: 启动通用 MCP Server; serve: 独立 OneBot v11; cli: 本地调试; check: 环境自检",
     )
     parser.add_argument(
         "-c",

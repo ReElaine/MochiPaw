@@ -1,5 +1,5 @@
 # MochiPaw 配置文件模板
-# 请复制为 config.yaml 并按你的挂机物理机环境修改路径与密钥。
+# 请复制为 config.yaml 并按你的宿主机环境修改路径与密钥。
 # 支持使用 ${ENV_NAME} 或 ${ENV_NAME:-default} 从环境变量（或 .env 文件）注入敏感配置。
 
 llm:
@@ -131,9 +131,9 @@ qq_official:
   # 流式刷新节流间隔（毫秒，官方建议 >= 500，最低 300）
   stream_throttle_ms: 500
 
-# 通用 ACP Agent 常驻热启动 + 本地 HTTP MCP + 后台任务反向回调配置（支持 AGY / DSH 双后端；兼容旧版 agy_bridge 配置节）
+# 通用 Agent 常驻热启动 + 本地 HTTP MCP + 后台任务反向回调配置（支持 AGY / DSH / Codex 三后端；兼容旧版 agy_bridge 配置节）
 acp_bridge:
-  # 默认 ACP 后端类型："agy"（Antigravity CLI）或 "dsh"（DeepSeek Harness `dsh --profile acp`）；运行时也可在 QQ 发 /backend agy|dsh 热切换
+  # 默认 Agent 后端类型："agy"（Antigravity CLI）、"dsh"（DeepSeek Harness `dsh --profile acp`）或 "codex"（Codex App Server）；运行时可在 QQ 发 /backend agy|dsh|codex 热切换
   backend: "agy"
   # agy 可执行文件（留 "agy" 会自动查找 PATH 及 %LOCALAPPDATA%\agy\bin\agy.exe）
   agy_bin: "agy"
@@ -143,6 +143,12 @@ acp_bridge:
   dsh_profile: "acp"
   # 可选：追加给 DSH 的额外 Cordis YAML patch 文件路径（--patch）
   dsh_patch: ""
+  # codex 可执行文件（留 "codex" 会自动查找 PATH、桌面版 %LOCALAPPDATA%\OpenAI\Codex\bin\codex.exe、MSIX 与 npm）
+  codex_bin: "codex"
+  # Codex App Server 原生沙盒模式："workspace-write"（推荐）| "read-only" | "danger-full-access"
+  codex_sandbox: "workspace-write"
+  # Codex App Server 审批策略："never"（推荐，搭配本地 MCP）| "on-request" | "on-failure" | "untrusted"
+  codex_approval_policy: "never"
   # AGY 通信协议："acp"（默认，支持随时中途插话引导、不重启热切模型与快速取消）或 "stream-json"；DSH 后端固定使用标准 ACP
   protocol: "acp"
   # Agent 启动时的工作目录（建议设为 MochiPaw 项目根目录）
@@ -176,8 +182,9 @@ acp_bridge:
   max_auto_callbacks: 8
   # 会话持久化文件（自动兼容并迁入旧版 data\agy_sessions.json，且按后端与人设自动隔离会话）
   sessions_file: "data\\acp_sessions.json"
-  # 按模型家族/关键词自动切换人设提示词（支持 AGY 私有 systemPrompt 与 DSH 临时 --patch personaPrefix 注入）
+  # 按模型家族/关键词自动切换人设提示词（支持 AGY 私有 systemPrompt、DSH --patch personaPrefix 与 Codex developerInstructions 注入）
   personas:
     gemini: "personas\\gemini.md"
     claude: "personas\\claude.md"
+    codex: "personas\\codex.md"
     # deepseek: "personas\\gemini.md"

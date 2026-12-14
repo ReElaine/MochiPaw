@@ -98,6 +98,8 @@ class MCPProtocolHandler:
                 return await self._handle_tools_call(req_id, params)
             if method == "resources/list":
                 return self._result(req_id, {"resources": []})
+            if method == "resources/templates/list":
+                return self._result(req_id, {"resourceTemplates": []})
             if method == "prompts/list":
                 return self._result(req_id, {"prompts": []})
             return self._error(req_id, -32601, f"Method not found: {method}")

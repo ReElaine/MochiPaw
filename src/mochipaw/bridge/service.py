@@ -23,13 +23,16 @@ from mochipaw.bridge.cli_updater import (
     CliCheckResult,
     CliUpdateResult,
     check_agy_update,
+    check_codex_update,
     check_dsh_update,
     check_repo_update,
     format_cli_check_summary,
     format_cli_update_summary,
     update_agy_cli,
+    update_codex_cli,
     update_dsh_cli,
 )
+from mochipaw.bridge.codex_app_server import format_codex_usage_summary
 from mochipaw.bridge.lifecycle import (
     GitUpdateResult,
     RestartNotice,
@@ -110,8 +113,8 @@ def _format_model_slug_hint(slug: str) -> str:
 
 class AcpQQBridgeService:
     """Unified resident daemon hosting Official QQ Bot (WebSocket C2C), local Streamable HTTP MCP,
-    on-demand ACP agent sessions (Antigravity CLI `agy` or DeepSeek Harness `dsh`), and
-    automatic reverse-wakeup on background task completion.
+    on-demand agent sessions (Antigravity CLI `agy`, DeepSeek Harness `dsh`, or Codex App Server `codex`),
+    and automatic reverse-wakeup on background task completion.
     """
 
     def __init__(
@@ -508,14 +511,17 @@ class AcpQQBridgeService:
         elif q in ("dsh", "deepseek"):
             targets = ["dsh"]
             include_repo = False
+        elif q in ("codex", "openai", "openai-codex"):
+            targets = ["codex"]
+            include_repo = False
         elif q in ("cli", "tools", "backends"):
-            targets = ["agy", "dsh"]
+            targets = ["agy", "dsh", "codex"]
             include_repo = False
         elif q in ("", "all", "全部"):
-            targets = ["agy", "dsh"]
+            targets = ["agy", "dsh", "codex"]
             include_repo = True
         else:
-            return "⚠️ 不支持的检查目标，可选：/update check [agy|dsh|cli] 或 /version"
+            return "⚠️ 不支持的检查目标，可选：/update check [agy|dsh|codex|cli] 或 /version"
 
         async def _check_one(target: str) -> CliCheckResult:
             if self._cli_check_override is not None:
@@ -524,6 +530,11 @@ class AcpQQBridgeService:
                 return await check_agy_update(
                     self.config.acp_bridge,
                     agy_bin_override=self.acp._command_overrides_by_backend.get("agy"),
+                )
+            if target == "codex":
+                return await check_codex_update(
+                    self.config.acp_bridge,
+                    codex_cmd_override=self.acp._command_overrides_by_backend.get("codex"),
                 )
             return await check_dsh_update(
                 self.config.acp_bridge,
@@ -583,6 +594,11 @@ class AcpQQBridgeService:
                         self.config.acp_bridge,
                         agy_bin_override=self.acp._command_overrides_by_backend.get("agy"),
                     )
+                elif target == "codex":
+                    res = await update_codex_cli(
+                        self.config.acp_bridge,
+                        codex_cmd_override=self.acp._command_overrides_by_backend.get("codex"),
+                    )
                 else:
                     res = await update_dsh_cli(
                         self.config.acp_bridge,
@@ -621,9 +637,14 @@ class AcpQQBridgeService:
                 return await self._handle_cli_update_command(msg, ["agy"], force=force)
             if head in ("dsh", "deepseek"):
                 return await self._handle_cli_update_command(msg, ["dsh"], force=force)
+            if head in ("codex", "openai", "openai-codex"):
+                return await self._handle_cli_update_command(msg, ["codex"], force=force)
             if head in ("cli", "tools", "backends"):
-                return await self._handle_cli_update_command(msg, ["agy", "dsh"], force=force)
-            return f"⚠️ 未知 /update 子命令 '{head}'。可用：/update [force] | /update check | /update agy | /update dsh | /update cli"
+                return await self._handle_cli_update_command(msg, ["agy", "dsh", "codex"], force=force)
+            return (
+                f"⚠️ 未知 /update 子命令 '{head}'。"
+                "可用：/update [force] | /update check | /update agy | /update dsh | /update codex | /update cli"
+            )
 
         if not self._is_admin_openid(msg.user_openid):
             return self._admin_denied_message(msg.user_openid, "/update")
@@ -679,6 +700,8 @@ class AcpQQBridgeService:
                     plugin_note = "✅ AGY 插件与规则已同步"
                 except Exception as exc:
                     plugin_note = f"⚠️ 插件同步出现警告（重启启动时将自动重试）：{exc}"
+            elif self.acp.backend == "codex":
+                plugin_note = "ℹ️ Codex 后端通过 App Server -c 覆盖自动挂载本地 MCP，无需插件同步"
             else:
                 plugin_note = "ℹ️ DSH 后端通过标准 ACP mcpServers 自动挂载本地 MCP，无需插件同步"
 
@@ -743,13 +766,15 @@ class AcpQQBridgeService:
             persona_lbl = self.acp.active_persona_label(openid)
             agy_ok, _ = self.acp.check_backend_available("agy")
             dsh_ok, _ = self.acp.check_backend_available("dsh")
+            codex_ok, _ = self.acp.check_backend_available("codex")
             lines = [
                 f"🔌 当前 Agent 后端：{cur_lbl}（{src_note} | {warm}）",
                 f"🤖 当前模型：{cur_model}" + (f" | 🎭 人设：{persona_lbl}" if persona_lbl else ""),
                 f"• agy — Antigravity CLI（{'✅ 可用' if agy_ok else '❌ 未检测到'}）",
                 f"• dsh — DeepSeek Harness（{'✅ 可用' if dsh_ok else '❌ 未检测到'}）",
+                f"• codex — Codex App Server（{'✅ 可用' if codex_ok else '❌ 未检测到'}）",
                 "",
-                "用法：/backend agy  |  /backend dsh  |  /backend default",
+                "用法：/backend agy  |  /backend dsh  |  /backend codex  |  /backend default",
             ]
             return "\n".join(lines)
 
@@ -759,14 +784,15 @@ class AcpQQBridgeService:
         try:
             info = await self.acp.set_backend(openid, arg_clean)
         except ValueError:
-            return f"⚠️ 不支持的后端 '{arg_clean}'，可选：agy | dsh | default。"
+            return f"⚠️ 不支持的后端 '{arg_clean}'，可选：agy | dsh | codex | default。"
         except (FileNotFoundError, RuntimeError, Exception) as exc:
             return f"⚠️ 切换后端失败：{exc}"
 
         new_b = info["new_backend"]
         old_b = info["old_backend"]
-        new_lbl = "DSH" if new_b == "dsh" else "AGY"
-        old_lbl = "DSH" if old_b == "dsh" else "AGY"
+        lbl_map = {"agy": "AGY", "dsh": "DSH", "codex": "Codex"}
+        new_lbl = lbl_map.get(new_b, new_b.upper())
+        old_lbl = lbl_map.get(old_b, old_b.upper())
         status_note = "热进程已预热就绪" if info["warm"] else "已就绪（下一条消息按需拉起）"
         model_txt = _format_model_slug_hint(info["model"]) if info["model"] else f"{new_lbl} 默认"
         persona_txt = info["persona"]
@@ -908,6 +934,17 @@ class AcpQQBridgeService:
         return f"✅ 已将推理深度设为：{matched}（保留当前对话上下文，下一条消息生效）。"
 
     async def _handle_usage_command(self, openid: str, cli_cmd: str = "/usage") -> str:
+        eff_backend = self.acp.effective_backend(openid)
+        if eff_backend == "codex":
+            try:
+                usage_info = await self.acp.get_codex_account_usage(openid)
+            except Exception as exc:
+                return f"⚠️ 查询 Codex 配额失败：{exc}"
+            return format_codex_usage_summary(
+                usage_info,
+                context_usage=self.acp.get_context_usage(openid),
+            )
+
         if not self.acp.supports_usage_cli_for(openid):
             backend_lbl = self.acp.backend_display_name_for(openid)
             ctx_usage = self.acp.get_context_usage(openid)
@@ -949,17 +986,18 @@ class AcpQQBridgeService:
 
         backend_lbl = self.acp.backend_display_name_for(msg.user_openid)
         if head in ("/help", "help", "帮助"):
-            usage_line = (
-                "• /usage — 查看当前 AGY 模型配额\n"
-                if self.acp.supports_usage_cli_for(msg.user_openid)
-                else "• /usage — 查看当前会话上下文占用（DSH）\n"
-            )
+            if self.acp.use_codex_for(msg.user_openid):
+                usage_line = "• /usage — 查看当前 Codex 订阅额度与会话上下文占用\n"
+            elif self.acp.supports_usage_cli_for(msg.user_openid):
+                usage_line = "• /usage — 查看当前 AGY 模型配额\n"
+            else:
+                usage_line = "• /usage — 查看当前会话上下文占用（DSH）\n"
             steer_note = "（对话中途随时可发消息插话引导）" if self.acp.supports_steering_for(msg.user_openid) else ""
             return (
-                f"🎮 MochiPaw × {backend_lbl} 通用 ACP 助手\n"
+                f"🎮 MochiPaw × {backend_lbl} 通用 Agent 助手\n"
                 f"直接发自然语言即可控制模拟器、搜 PRTS 作业并自动抄作业{steer_note}！\n\n"
                 "快捷指令（秒回不耗模型）：\n"
-                "• /backend [agy|dsh|default] — 查看或热切换 Agent 后端（AGY / DSH）\n"
+                "• /backend [agy|dsh|codex|default] — 查看或热切换 Agent 后端（AGY / DSH / Codex）\n"
                 f"• /model [序号|模型名|default] — 查看或热切换 {backend_lbl} 模型\n"
                 "• /effort [选项|default] — 调整推理深度\n"
                 "• /stream [on|off] — 开关 QQ 原生打字机流式回复\n"
@@ -968,8 +1006,8 @@ class AcpQQBridgeService:
                 f"• /status — 查看后台挂机任务与 {backend_lbl} 会话状态\n"
                 f"• /stop — 立即中止当前后台 MAA 任务及正在运行的 {backend_lbl} 轮次\n"
                 "• /restart [force] — 优雅重启本服务（仅白名单管理员）\n"
-                "• /version [agy|dsh] — 检查 MochiPaw、AGY 与 DSH 版本及可用更新\n"
-                "• /update [check|agy|dsh|cli|force] — 一键更新本服务或 AGY/DSH CLI（仅白名单管理员）\n"
+                "• /version [agy|dsh|codex] — 检查 MochiPaw、AGY、DSH 与 Codex 版本及可用更新\n"
+                "• /update [check|agy|dsh|codex|cli|force] — 一键更新本服务或外部 Agent CLI（仅白名单管理员）\n"
                 "• /compact — 压缩当前上下文以恢复秒回速度\n"
                 f"• /new — 开启全新 {backend_lbl} 对话（清除上下文）\n"
                 "• /help — 显示本帮助"
@@ -1027,7 +1065,9 @@ class AcpQQBridgeService:
             recent = self.task_manager.list_recent(limit=2)
             conv_id = self.acp.get_conversation_id(msg.user_openid) or "（尚未创建）"
             keep_mode = "常驻热启动" if int(self.config.acp_bridge.idle_timeout_seconds) < 0 else f"空闲 {self.config.acp_bridge.idle_timeout_seconds}s 休眠"
-            if self.acp.use_acp_for(msg.user_openid):
+            if self.acp.use_codex_for(msg.user_openid):
+                proto_label = "App Server 随时插话"
+            elif self.acp.use_acp_for(msg.user_openid):
                 proto_label = "ACP 随时插话" if self.acp.supports_steering_for(msg.user_openid) else "ACP 顺序执行"
             else:
                 proto_label = "stream-json"

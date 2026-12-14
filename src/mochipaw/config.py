@@ -136,11 +136,14 @@ class QQOfficialConfig:
 
 @dataclass
 class AcpBridgeConfig:
-    backend: str = "agy"  # "agy" (Antigravity CLI) or "dsh" (DeepSeek Harness ACP)
+    backend: str = "agy"  # "agy" (Antigravity CLI), "dsh" (DeepSeek Harness ACP), or "codex" (Codex App Server)
     agy_bin: str = "agy"
     dsh_bin: str = "dsh"
     dsh_profile: str = "acp"
     dsh_patch: str = ""  # Optional extra Cordis YAML patch file for DSH (--patch)
+    codex_bin: str = "codex"
+    codex_sandbox: str = "workspace-write"  # "read-only" | "workspace-write" | "danger-full-access"
+    codex_approval_policy: str = "never"  # "never" | "on-request" | "on-failure" | "untrusted"
     protocol: str = "acp"  # "acp" (live mid-turn steering + hot model switch) or "stream-json"
     workdir: str = "."
     proxy_url: str = "auto"  # "auto" (read Windows system proxy), explicit URL, or "none"
@@ -286,12 +289,35 @@ def load_config(
         bridge_raw.update(modern_acp)
 
     backend = str(bridge_raw.get("backend") or "agy").strip().lower() or "agy"
-    if backend not in ("agy", "dsh"):
-        raise ValueError(f"Unsupported acp_bridge.backend: {backend!r} (expected 'agy' or 'dsh').")
+    if backend not in ("agy", "dsh", "codex"):
+        raise ValueError(f"Unsupported acp_bridge.backend: {backend!r} (expected 'agy', 'dsh', or 'codex').")
     bridge_raw["backend"] = backend
-    for key in ("agy_bin", "dsh_bin", "dsh_profile", "dsh_patch", "protocol", "workdir", "proxy_url", "model", "effort", "mode"):
+    for key in (
+        "agy_bin",
+        "dsh_bin",
+        "dsh_profile",
+        "dsh_patch",
+        "codex_bin",
+        "codex_sandbox",
+        "codex_approval_policy",
+        "protocol",
+        "workdir",
+        "proxy_url",
+        "model",
+        "effort",
+        "mode",
+    ):
         if key in bridge_raw and bridge_raw[key] is not None:
             bridge_raw[key] = str(bridge_raw[key]).strip()
+
+    if "codex_sandbox" in bridge_raw:
+        sandbox_val = (bridge_raw["codex_sandbox"] or "workspace-write").strip().lower() or "workspace-write"
+        if sandbox_val not in ("read-only", "workspace-write", "danger-full-access"):
+            raise ValueError(
+                f"Unsupported acp_bridge.codex_sandbox: {sandbox_val!r} "
+                "(expected 'read-only', 'workspace-write', or 'danger-full-access')."
+            )
+        bridge_raw["codex_sandbox"] = sandbox_val
 
     if "personas" in bridge_raw:
         if isinstance(bridge_raw["personas"], dict):
