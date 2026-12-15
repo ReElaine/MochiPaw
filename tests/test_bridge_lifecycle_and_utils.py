@@ -904,6 +904,155 @@ class BridgeLifecycleAndUtilsTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(check_command_argv_available([]))
         self.assertFalse(check_command_argv_available(["__definitely_missing_binary_xyz__"]))
 
+    async def test_message_channel_protocol_and_custom_channel_injection(self) -> None:
+        from mochipaw.bot.channel import ChannelStream, MessageChannel
+        from mochipaw.bot.qq_official import QQOfficialBotClient
+        from mochipaw.bot.qq_stream import C2CStreamSession
+
+        async def _noop_msg(_m: OfficialQQMessage) -> None:
+            return None
+
+        qq_client = QQOfficialBotClient(
+            config=QQOfficialConfig(app_id="1", client_secret="s"),
+            on_message=_noop_msg,
+        )
+        self.assertIsInstance(qq_client, MessageChannel)
+        stream_obj = C2CStreamSession(qq_client, "U1", msg_id="m1")
+        self.assertIsInstance(stream_obj, ChannelStream)
+        await qq_client.close()
+
+        class _DummyChannel:
+            def __init__(self) -> None:
+                self.started = False
+                self.closed = False
+                self.sent_texts: list[tuple[str, str, str | None]] = []
+                self._streaming = False
+                self._md_mode = "text"
+
+            @property
+            def effective_markdown_mode(self) -> str:
+                return self._md_mode
+
+            @property
+            def native_markdown_supported(self) -> bool | None:
+                return False
+
+            @property
+            def effective_streaming_enabled(self) -> bool:
+                return self._streaming
+
+            @property
+            def stream_messages_supported(self) -> bool | None:
+                return False
+
+            def set_streaming_enabled(self, enabled: bool) -> bool:
+                self._streaming = bool(enabled)
+                return self._streaming
+
+            def set_markdown_mode(self, mode: str) -> str:
+                self._md_mode = mode
+                return self._md_mode
+
+            def start_background(self) -> None:
+                self.started = True
+
+            async def close(self) -> None:
+                self.closed = True
+
+            def can_stream_c2c(self, user_openid: str, reply_msg_id: str | None = None) -> bool:
+                return False
+
+            def open_c2c_stream(
+                self,
+                user_openid: str,
+                *,
+                reply_msg_id: str | None = None,
+                event_id: str = "",
+            ) -> ChannelStream | None:
+                return None
+
+            async def send_c2c_text(
+                self,
+                user_openid: str,
+                text: str,
+                reply_msg_id: str | None = None,
+            ) -> list[dict[str, Any]]:
+                self.sent_texts.append((user_openid, text, reply_msg_id))
+                return []
+
+            async def send_c2c_markdown(
+                self,
+                user_openid: str,
+                text: str,
+                reply_msg_id: str | None = None,
+                mode_override: str | None = None,
+            ) -> str:
+                self.sent_texts.append((user_openid, text, reply_msg_id))
+                return "text"
+
+            async def send_c2c_image(
+                self,
+                user_openid: str,
+                image_bytes: bytes,
+                filename: str = "screenshot.jpg",
+                caption: str = "",
+                reply_msg_id: str | None = None,
+            ) -> dict[str, Any]:
+                return {}
+
+            async def send_c2c_image_file(
+                self,
+                user_openid: str,
+                file_path: str | Path,
+                caption: str = "",
+                reply_msg_id: str | None = None,
+            ) -> dict[str, Any]:
+                return {}
+
+            async def send_c2c_local_file(
+                self,
+                user_openid: str,
+                file_path: str | Path,
+                filename: str = "",
+                caption: str = "",
+                reply_msg_id: str | None = None,
+            ) -> dict[str, Any]:
+                return {}
+
+        dummy = _DummyChannel()
+        self.assertIsInstance(dummy, MessageChannel)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = AppConfig(
+                arknights=ArknightsConfig(enabled=False, mock_mode=True),
+                runtime=RuntimeConfig(data_dir=str(root / "data"), screenshot_dir=str(root / "shots")),
+                qq_official=QQOfficialConfig(
+                    inbound_media_dir=str(root / "inbound"),
+                    outbound_media_dir=str(root / "outbox"),
+                ),
+                acp_bridge=AcpBridgeConfig(
+                    workdir=str(root),
+                    prewarm_on_startup=False,
+                    mcp_port=0,
+                    sessions_file=str(root / "data" / "acp_sessions.json"),
+                ),
+            )
+            svc = AgyQQBridgeService(cfg, channel=dummy, repo_dir=root)
+            self.assertIs(svc.channel, dummy)
+            self.assertIs(svc.qq, dummy)
+            await svc.start()
+            try:
+                self.assertTrue(dummy.started)
+                await svc.handle_inbound_message(
+                    OfficialQQMessage(msg_id="m_help", user_openid="USER_X", text="/help")
+                )
+                self.assertEqual(len(dummy.sent_texts), 1)
+                self.assertIn("MochiPaw", dummy.sent_texts[0][1])
+            finally:
+                await svc.stop()
+            self.assertTrue(dummy.closed)
+
 
 if __name__ == "__main__":
     unittest.main()

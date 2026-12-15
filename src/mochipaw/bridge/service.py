@@ -5,9 +5,10 @@ import json
 import logging
 import time
 from pathlib import Path
-from typing import Any, Awaitable, Callable
+from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
 from mochipaw import __version__
+from mochipaw.bot.channel import MessageChannel
 from mochipaw.bot.qq_official import (
     IMAGE_EXTENSIONS,
     InboundAttachment,
@@ -38,6 +39,10 @@ from mochipaw.core.registry import ToolRegistry, ToolSpec
 from mochipaw.core.task_manager import TaskManager, TaskRecord, TaskStatus
 from mochipaw.core.types import ImageAttachment, SessionContext, ToolResult
 from mochipaw.games.arknights.plugin import ArknightsPlugin
+
+if TYPE_CHECKING:
+    from mochipaw.bridge.cli_updater import CliCheckResult, CliUpdateResult
+    from mochipaw.bridge.lifecycle import GitUpdateResult
 from mochipaw.mcp.server import MCPProtocolHandler, StreamableHTTPMCPServer
 
 logger = logging.getLogger(__name__)
@@ -107,6 +112,7 @@ class AcpQQBridgeService(BridgeCommandsMixin):
         cli_check_override: Callable[[str], Awaitable[CliCheckResult]] | None = None,
         cli_update_override: Callable[[str], Awaitable[CliUpdateResult]] | None = None,
         agy_brain_roots: list[Path] | None = None,
+        channel: MessageChannel | None = None,
     ) -> None:
         self.config = config
         self.config.ensure_directories()
@@ -140,7 +146,11 @@ class AcpQQBridgeService(BridgeCommandsMixin):
             command_overrides_by_backend=acp_command_overrides,
             agy_brain_roots=agy_brain_roots,
         )
-        self.qq = QQOfficialBotClient(config=config.qq_official, on_message=self._handle_qq_message)
+        self.channel: MessageChannel = (
+            channel
+            if channel is not None
+            else QQOfficialBotClient(config=config.qq_official, on_message=self._handle_qq_message)
+        )
 
         # Active turn routing state (maps MCP side effects back to the triggering QQ user)
         self._active_turn_openid: str | None = None
@@ -177,6 +187,15 @@ class AcpQQBridgeService(BridgeCommandsMixin):
             auth_token=config.acp_bridge.mcp_token,
         )
         self.task_manager.add_completion_listener(self._on_background_task_finished)
+
+    @property
+    def qq(self) -> MessageChannel:
+        """Backward-compatible alias for `self.channel`."""
+        return self.channel
+
+    @qq.setter
+    def qq(self, value: MessageChannel) -> None:
+        self.channel = value
 
     @property
     def agy(self) -> AcpRunner:
@@ -278,7 +297,7 @@ class AcpQQBridgeService(BridgeCommandsMixin):
         display_name = self._outbound_display_name(resolved, filename)
         size = resolved.stat().st_size
         try:
-            await self.qq.send_c2c_local_file(openid, resolved, filename=display_name, caption=caption)
+            await self.channel.send_c2c_local_file(openid, resolved, filename=display_name, caption=caption)
         except Exception as exc:
             logger.warning("qq_send_file failed for %s: %s", resolved, exc)
             return ToolResult(
@@ -305,7 +324,7 @@ class AcpQQBridgeService(BridgeCommandsMixin):
         path = Path(image_path)
         if not path.is_file():
             return ToolResult(output={"error": f"图片文件不存在: {image_path}"}, is_error=True)
-        await self.qq.send_c2c_image_file(openid, path, caption=caption)
+        await self.channel.send_c2c_image_file(openid, path, caption=caption)
         self._turn_explicit_image_sent = True
         return ToolResult(output={"sent": True, "openid": openid, "image_path": str(path.resolve())})
 
@@ -324,7 +343,7 @@ class AcpQQBridgeService(BridgeCommandsMixin):
             openid = self._last_active_openid
             if openid:
                 try:
-                    await self.qq.send_c2c_text(openid, text)
+                    await self.channel.send_c2c_text(openid, text)
                 except Exception as exc:
                     logger.warning("Failed to forward progress notify to QQ: %s", exc)
 
@@ -358,7 +377,7 @@ class AcpQQBridgeService(BridgeCommandsMixin):
             f"http://{self.config.acp_bridge.mcp_host}:{self.mcp_server.bound_port}{self.config.acp_bridge.mcp_path}",
             self.config.acp_bridge.mcp_token,
         )
-        self.qq.start_background()
+        self.channel.start_background()
         prewarm_tasks: list[asyncio.Task[None]] = []
         if self.config.acp_bridge.prewarm_on_startup:
             targets: list[str] = []
@@ -411,7 +430,7 @@ class AcpQQBridgeService(BridgeCommandsMixin):
                 lines.append("• AGY 插件与规则已同步生效")
             if notice.deps_note:
                 lines.append(f"• 依赖提示：{notice.deps_note}")
-            await self.qq.send_c2c_text(notice.openid, "\n".join(lines))
+            await self.channel.send_c2c_text(notice.openid, "\n".join(lines))
         except Exception as exc:
             logger.warning("Failed to deliver post-restart notice to %s: %s", notice.openid, exc)
 
@@ -436,7 +455,7 @@ class AcpQQBridgeService(BridgeCommandsMixin):
         logger.info("Shutting down AcpQQBridgeService...")
         self._shutdown_event.set()
         self.cancel_pending_auto_compact()
-        await self.qq.close()
+        await self.channel.close()
         await self.acp.shutdown()
         await self.task_manager.shutdown()
         await self.mcp_server.stop()
@@ -571,7 +590,7 @@ class AcpQQBridgeService(BridgeCommandsMixin):
             logger.info("Warm-cache auto-compact succeeded for %s: %s", openid, notice)
             if self.config.acp_bridge.auto_compact_notify:
                 try:
-                    await self.qq.send_c2c_text(openid, notice)
+                    await self.channel.send_c2c_text(openid, notice)
                 except Exception as exc:
                     logger.warning("Failed to send auto-compact notice to %s: %s", openid, exc)
         except asyncio.CancelledError:
@@ -582,13 +601,17 @@ class AcpQQBridgeService(BridgeCommandsMixin):
             if me is not None and self._auto_compact_tasks.get(openid) is me:
                 self._auto_compact_tasks.pop(openid, None)
 
+    async def handle_inbound_message(self, msg: OfficialQQMessage) -> None:
+        """Dispatch an inbound message from an external `MessageChannel` implementation."""
+        await self._handle_qq_message(msg)
+
     async def _handle_qq_message(self, msg: OfficialQQMessage) -> None:
         self._last_active_openid = msg.user_openid
         logger.info("QQ C2C from %s: %s (attachments=%d)", msg.user_openid, msg.text[:100], len(msg.attachment_paths))
 
         quick = await self._handle_quick_command(msg)
         if quick is not None:
-            await self.qq.send_c2c_text(msg.user_openid, quick, reply_msg_id=msg.msg_id)
+            await self.channel.send_c2c_text(msg.user_openid, quick, reply_msg_id=msg.msg_id)
             if self._pending_restart_trigger:
                 self._pending_restart_trigger = False
                 asyncio.create_task(self._finalize_restart(), name="agy-qq:trigger_restart")
@@ -604,7 +627,7 @@ class AcpQQBridgeService(BridgeCommandsMixin):
             lines = ["⚠️ 收到你发送的附件，但未能接收："]
             for item in msg.skipped_attachments:
                 lines.append(f"• {item}")
-            await self.qq.send_c2c_text(msg.user_openid, "\n".join(lines), reply_msg_id=msg.msg_id)
+            await self.channel.send_c2c_text(msg.user_openid, "\n".join(lines), reply_msg_id=msg.msg_id)
             return
 
         prompt_parts: list[str] = []
@@ -664,9 +687,9 @@ class AcpQQBridgeService(BridgeCommandsMixin):
                     f"{record.result_summary or record.error or record.status.value}"
                 )
                 try:
-                    await self.qq.send_c2c_text(openid, summary_msg)
+                    await self.channel.send_c2c_text(openid, summary_msg)
                     if settlement_path and Path(settlement_path).is_file():
-                        await self.qq.send_c2c_image_file(openid, settlement_path)
+                        await self.channel.send_c2c_image_file(openid, settlement_path)
                 except Exception as exc:
                     logger.warning("Direct fallback notification failed for %s: %s", record.task_id, exc)
                 return
@@ -779,8 +802,8 @@ class AcpQQBridgeService(BridgeCommandsMixin):
         hint_task: asyncio.Task[None] | None = None
 
         stream = (
-            self.qq.open_c2c_stream(user_openid, reply_msg_id=reply_msg_id, event_id=reply_event_id)
-            if (not is_callback and self.qq.can_stream_c2c(user_openid, reply_msg_id))
+            self.channel.open_c2c_stream(user_openid, reply_msg_id=reply_msg_id, event_id=reply_event_id)
+            if (not is_callback and self.channel.can_stream_c2c(user_openid, reply_msg_id))
             else None
         )
 
@@ -807,7 +830,7 @@ class AcpQQBridgeService(BridgeCommandsMixin):
                         txt = f"（处理中：{tools_str}…）"
                     else:
                         txt = "（还在看，马上回来…）"
-                    await self.qq.send_c2c_text(user_openid, txt, reply_msg_id=reply_msg_id)
+                    await self.channel.send_c2c_text(user_openid, txt, reply_msg_id=reply_msg_id)
                 except asyncio.CancelledError:
                     pass
                 except Exception as exc:
@@ -833,7 +856,7 @@ class AcpQQBridgeService(BridgeCommandsMixin):
                 else:
                     stream.cancel()
             if self._active_turn_token == my_token:
-                await self.qq.send_c2c_text(
+                await self.channel.send_c2c_text(
                     user_openid,
                     f"⏱️ {detail}（已自动中止后台轮次）。\n"
                     "💡 如上下文偏大可发 /compact 或 /new，或用 /effort medium 降低思考档位。",
@@ -849,7 +872,7 @@ class AcpQQBridgeService(BridgeCommandsMixin):
                 else:
                     stream.cancel()
             if self._active_turn_token == my_token:
-                await self.qq.send_c2c_text(
+                await self.channel.send_c2c_text(
                     user_openid,
                     f"⚠️ 唤起 {backend_lbl} 执行失败：{type(exc).__name__}: {exc}",
                     reply_msg_id=reply_msg_id,
@@ -920,7 +943,7 @@ class AcpQQBridgeService(BridgeCommandsMixin):
 
         if reply_text and not streamed_delivered:
             try:
-                await self.qq.send_c2c_markdown(user_openid, reply_text, reply_msg_id=reply_msg_id)
+                await self.channel.send_c2c_markdown(user_openid, reply_text, reply_msg_id=reply_msg_id)
             except Exception as exc:
                 logger.warning("Failed to send AGY reply to QQ openid=%s: %s", user_openid, exc)
 
@@ -928,7 +951,7 @@ class AcpQQBridgeService(BridgeCommandsMixin):
         for idx, img in enumerate(queued_images):
             try:
                 ext = "png" if "png" in img.mime_type.lower() else "jpg"
-                await self.qq.send_c2c_image(
+                await self.channel.send_c2c_image(
                     user_openid,
                     img.data,
                     filename=f"screen_{idx + 1}.{ext}",
@@ -944,7 +967,7 @@ class AcpQQBridgeService(BridgeCommandsMixin):
             p = Path(settlement_path)
             if p.is_file():
                 try:
-                    await self.qq.send_c2c_image_file(user_openid, p, reply_msg_id=reply_msg_id)
+                    await self.channel.send_c2c_image_file(user_openid, p, reply_msg_id=reply_msg_id)
                 except Exception as exc:
                     logger.warning("Failed to auto-send settlement screenshot %s: %s", p, exc)
 

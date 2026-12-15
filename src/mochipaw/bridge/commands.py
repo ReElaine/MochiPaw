@@ -34,8 +34,8 @@ from mochipaw.bridge.plugin_installer import install_agy_plugin
 from mochipaw.games.emulator.mumu import is_windows_process_running
 
 if TYPE_CHECKING:
+    from mochipaw.bot.channel import MessageChannel
     from mochipaw.bridge.acp_runner import AcpRunner
-    from mochipaw.bot.qq_official import QQOfficialBotClient
     from mochipaw.config import AppConfig
     from mochipaw.core.task_manager import TaskManager
 
@@ -89,7 +89,8 @@ class BridgeCommandsMixin:
     _config_path: Path
     _repo_dir: Path | None
     acp: AcpRunner
-    qq: QQOfficialBotClient
+    channel: MessageChannel
+    qq: MessageChannel
     task_manager: TaskManager
     _restart_lock: asyncio.Lock
     _cli_update_lock: asyncio.Lock
@@ -752,27 +753,27 @@ class BridgeCommandsMixin:
         if head in ("/stream", "/streaming"):
             arg_st = rest.strip().lower()
             if not arg_st:
-                cur_on = "开启" if self.qq.effective_streaming_enabled else "关闭"
-                sup = self.qq.stream_messages_supported
+                cur_on = "开启" if self.channel.effective_streaming_enabled else "关闭"
+                sup = self.channel.stream_messages_supported
                 sup_str = "已支持" if sup is True else ("平台未开放（已自动降级）" if sup is False else "待首次探测")
                 return (
                     f"⚡ QQ 原生流式回复：当前{cur_on}（接口状态：{sup_str}）\n"
                     "发送 /stream on 开启打字机流式输出，发送 /stream off 改为整段回复。"
                 )
             if arg_st in ("on", "1", "true", "开", "开启"):
-                self.qq.set_streaming_enabled(True)
+                self.channel.set_streaming_enabled(True)
                 return "✅ 已开启 QQ 原生流式回复（将在下次回复时实时打字机输出，若平台不支持会自动降级）。"
             if arg_st in ("off", "0", "false", "关", "关闭"):
-                self.qq.set_streaming_enabled(False)
+                self.channel.set_streaming_enabled(False)
                 return "✅ 已关闭 QQ 流式回复，改为整段 Markdown / 卡片图回复。"
             return "⚠️ 参数无效，请使用：/stream on 或 /stream off"
         if head in ("/md", "/markdown"):
             arg_md = rest.strip().lower()
             if not arg_md:
-                nat = self.qq.native_markdown_supported
+                nat = self.channel.native_markdown_supported
                 nat_str = "已支持" if nat is True else ("平台未开放（已自动降级）" if nat is False else "待首次探测")
                 return (
-                    f"📝 当前 Markdown 渲染模式：{self.qq.effective_markdown_mode}（原生 msg_type=2：{nat_str}）\n"
+                    f"📝 当前 Markdown 渲染模式：{self.channel.effective_markdown_mode}（原生 msg_type=2：{nat_str}）\n"
                     "可选模式：\n"
                     "• /md auto — 优先原生 Markdown；无权限时富格式自动出高清卡片图，短句走美化纯文本\n"
                     "• /md native — 优先原生 Markdown，无权限退回美化纯文本\n"
@@ -781,7 +782,7 @@ class BridgeCommandsMixin:
                 )
             if arg_md not in ("auto", "native", "image", "text"):
                 return "⚠️ 不支持的模式，请使用：/md auto | native | image | text"
-            self.qq.set_markdown_mode(arg_md)
+            self.channel.set_markdown_mode(arg_md)
             return f"✅ Markdown 渲染模式已切换为：{arg_md}"
         if head in ("/usage", "/credits"):
             return await self._handle_usage_command(msg.user_openid, head)
@@ -798,12 +799,12 @@ class BridgeCommandsMixin:
             cur_model_raw = self.acp.effective_model(msg.user_openid)
             cur_model = _format_model_slug_hint(cur_model_raw) if cur_model_raw else f"{backend_lbl} 默认"
             cur_effort = self.acp.effective_effort(msg.user_openid) or "默认"
-            stream_lbl = "开启" if self.qq.effective_streaming_enabled else "关闭"
+            stream_lbl = "开启" if self.channel.effective_streaming_enabled else "关闭"
             persona_lbl = self.acp.active_persona_label(msg.user_openid)
             ctx_usage = self.acp.get_context_usage(msg.user_openid)
             lines = [
                 f"🧠 {backend_lbl} 会话: {warm} | ID={conv_id[:12]}",
-                f"🤖 当前模型: {cur_model} | 推理深度: {cur_effort} | 流式: {stream_lbl} | Markdown: {self.qq.effective_markdown_mode}",
+                f"🤖 当前模型: {cur_model} | 推理深度: {cur_effort} | 流式: {stream_lbl} | Markdown: {self.channel.effective_markdown_mode}",
             ]
             if ctx_usage:
                 used, size = ctx_usage
