@@ -18,6 +18,7 @@ from mochipaw.bridge.acp_runner import (
     resolve_agy_binary,
     resolve_codex_base_command,
     resolve_dsh_base_command,
+    windows_no_window_kwargs,
 )
 from mochipaw.bridge.codex_app_server import detect_codex_install_kind
 from mochipaw.bridge.lifecycle import _build_git_env, find_git_repo_root, get_git_head_info
@@ -209,6 +210,7 @@ async def _run_subprocess_capture(
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
+        **windows_no_window_kwargs(),
     )
     try:
         stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
@@ -223,6 +225,7 @@ async def _run_subprocess_capture(
                     str(proc.pid),
                     stdout=asyncio.subprocess.DEVNULL,
                     stderr=asyncio.subprocess.DEVNULL,
+                    **windows_no_window_kwargs(),
                 )
                 await asyncio.wait_for(killer.wait(), timeout=8.0)
             except Exception:

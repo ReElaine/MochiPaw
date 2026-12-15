@@ -666,6 +666,7 @@ class QQOfficialBotClient:
         self._streaming_override: bool | None = None
 
         self._http_client: httpx.AsyncClient | None = None
+        self._min_heartbeat_interval_s: float = 1.0
 
     @property
     def effective_markdown_mode(self) -> str:
@@ -1442,12 +1443,19 @@ class QQOfficialBotClient:
                 connect_kwargs["proxy"] = None
 
         heartbeat_task: asyncio.Task[None] | None = None
+        hb_state: dict[str, Any] = {
+            "awaiting_ack": False,
+            "missed_acks": 0,
+            "last_sent": 0.0,
+            "last_rx": time.monotonic(),
+        }
         async with websockets.connect(gateway_url, **connect_kwargs) as ws:
             self._active_ws = ws
             try:
                 async for raw in ws:
                     if self._stop_event.is_set():
                         break
+                    hb_state["last_rx"] = time.monotonic()
                     try:
                         frame = json.loads(raw)
                     except json.JSONDecodeError:
@@ -1459,14 +1467,41 @@ class QQOfficialBotClient:
 
                     if op == OP_HELLO:
                         interval_ms = int((frame.get("d") or {}).get("heartbeat_interval") or 30000)
-                        interval_s = max(1.0, interval_ms / 1000.0)
+                        interval_s = max(self._min_heartbeat_interval_s, interval_ms / 1000.0)
                         if heartbeat_task is not None and not heartbeat_task.done():
                             heartbeat_task.cancel()
 
                         async def _heartbeat_loop() -> None:
                             while not self._stop_event.is_set():
                                 await asyncio.sleep(interval_s)
-                                await ws.send(json.dumps({"op": OP_HEARTBEAT, "d": self._last_seq}))
+                                if self._stop_event.is_set():
+                                    break
+                                if hb_state["awaiting_ack"] and hb_state["last_rx"] < hb_state["last_sent"]:
+                                    hb_state["missed_acks"] += 1
+                                    if hb_state["missed_acks"] >= 2:
+                                        logger.warning(
+                                            "QQ Gateway missed %d heartbeat ACKs; forcing WebSocket reconnect.",
+                                            hb_state["missed_acks"],
+                                        )
+                                        try:
+                                            await ws.close()
+                                        except Exception:
+                                            pass
+                                        break
+                                try:
+                                    await asyncio.wait_for(
+                                        ws.send(json.dumps({"op": OP_HEARTBEAT, "d": self._last_seq})),
+                                        timeout=10.0,
+                                    )
+                                except Exception as exc:
+                                    logger.warning("QQ Gateway heartbeat send failed (%s); closing WebSocket.", exc)
+                                    try:
+                                        await ws.close()
+                                    except Exception:
+                                        pass
+                                    break
+                                hb_state["awaiting_ack"] = True
+                                hb_state["last_sent"] = time.monotonic()
 
                         heartbeat_task = asyncio.create_task(_heartbeat_loop(), name="qq:heartbeat")
                         token = await self.get_access_token()
@@ -1516,6 +1551,8 @@ class QQOfficialBotClient:
                         self._last_seq = None
                         break
                     elif op == OP_HEARTBEAT_ACK:
+                        hb_state["awaiting_ack"] = False
+                        hb_state["missed_acks"] = 0
                         logger.debug("QQ Gateway heartbeat ACK.")
             finally:
                 self._active_ws = None

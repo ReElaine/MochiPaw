@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import shutil
+import subprocess
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -141,6 +142,13 @@ def read_agy_transcript_context_usage(
                 return (total, window)
 
     return None
+
+
+def windows_no_window_kwargs() -> dict[str, Any]:
+    """Return subprocess kwargs suppressing console window popups on Windows."""
+    if os.name == "nt":
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+    return {}
 
 
 def _normalize_proxy_endpoint(raw: str, default_scheme: str = "http") -> str:
@@ -1566,6 +1574,7 @@ class AcpRunner:
             stderr=asyncio.subprocess.PIPE,
             cwd=cwd,
             env=env,
+            **windows_no_window_kwargs(),
         )
         try:
             stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
@@ -1772,6 +1781,7 @@ class AcpRunner:
             cwd=cwd,
             env=env,
             limit=8 * 1024 * 1024,
+            **windows_no_window_kwargs(),
         )
         self._track_child_pid(proc.pid, backend="codex")
         live = _LiveCodexAppServerProcess(
@@ -1891,6 +1901,7 @@ class AcpRunner:
             cwd=cwd,
             env=env,
             limit=8 * 1024 * 1024,
+            **windows_no_window_kwargs(),
         )
         self._track_child_pid(proc.pid, backend=eff_backend)
         live = _LiveAcpProcess(proc=proc, backend=eff_backend)
@@ -2357,6 +2368,7 @@ class AcpRunner:
             cwd=cwd,
             env=env,
             limit=8 * 1024 * 1024,
+            **windows_no_window_kwargs(),
         )
         self._track_child_pid(proc.pid, backend="agy")
         return _LiveLegacyAgyProcess(proc=proc, conversation_id=resume_conversation_id or "")

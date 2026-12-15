@@ -16,9 +16,11 @@ import websockets
 from mochipaw.bot.qq_official import (
     INTENT_GROUP_AND_C2C_EVENT,
     OP_DISPATCH,
+    OP_HEARTBEAT,
     OP_HELLO,
     OP_IDENTIFY,
     OfficialQQMessage,
+    QQOfficialBotClient,
 )
 from mochipaw.bridge.acp_runner import (
     AcpRunner,
@@ -3143,6 +3145,99 @@ for raw in sys.stdin:
                     await service.stop()
             finally:
                 await platform.stop()
+
+    def test_setup_logging_rotating_file_and_windowless_stderr_none(self) -> None:
+        import logging
+        from mochipaw.main import _resolve_venv_python, _setup_logging, disable_windows_console_quick_edit
+
+        self.assertIsInstance(disable_windows_console_quick_edit(), bool)
+        self.assertTrue(Path(_resolve_venv_python(prefer_windowless=True)).is_file())
+
+        root_logger = logging.getLogger()
+        orig_handlers = list(root_logger.handlers)
+        orig_level = root_logger.level
+        with tempfile.TemporaryDirectory() as td:
+            log_path = Path(td) / "logs" / "mochipaw.log"
+            try:
+                with mock.patch.object(sys, "stderr", None):
+                    _setup_logging("INFO", log_file=log_path)
+                    logging.getLogger("mochipaw.test").info("windowless-log-ok")
+                for h in list(root_logger.handlers):
+                    h.flush()
+                    h.close()
+                root_logger.handlers.clear()
+                self.assertTrue(log_path.is_file())
+                self.assertIn("windowless-log-ok", log_path.read_text(encoding="utf-8"))
+            finally:
+                for h in list(root_logger.handlers):
+                    try:
+                        h.close()
+                    except Exception:
+                        pass
+                root_logger.handlers = orig_handlers
+                root_logger.setLevel(orig_level)
+
+    async def test_qq_ws_heartbeat_watchdog_reconnects_on_missed_ack(self) -> None:
+        conn_count = 0
+        second_ready = asyncio.Event()
+
+        class _WatchdogMockPlatform(_MockQQPlatform):
+            async def _handle_ws(self, ws: Any) -> None:
+                nonlocal conn_count
+                conn_count += 1
+                cid = conn_count
+                self._ws_client = ws
+                await ws.send(json.dumps({"op": OP_HELLO, "d": {"heartbeat_interval": 80}}))
+                try:
+                    async for raw in ws:
+                        frame = json.loads(raw)
+                        op = frame.get("op")
+                        if op == OP_IDENTIFY:
+                            self.identified_payloads.append(frame["d"])
+                            await ws.send(
+                                json.dumps(
+                                    {
+                                        "op": OP_DISPATCH,
+                                        "s": 1,
+                                        "t": "READY",
+                                        "d": {"session_id": f"sess-{cid}", "user": {"username": "WatchdogBot"}},
+                                    }
+                                )
+                            )
+                            if cid >= 2:
+                                second_ready.set()
+                        elif op == 6:  # OP_RESUME after forced reconnect
+                            await ws.send(json.dumps({"op": OP_DISPATCH, "s": 2, "t": "RESUMED", "d": {}}))
+                            if cid >= 2:
+                                second_ready.set()
+                        elif op == OP_HEARTBEAT and cid >= 2:
+                            await ws.send(json.dumps({"op": 11}))
+                except Exception:
+                    pass
+
+        platform = _WatchdogMockPlatform()
+        await platform.start()
+        try:
+            cfg = QQOfficialConfig(
+                app_id="1020001",
+                client_secret="sec_wd",
+                api_base_url=f"http://127.0.0.1:{platform.http_port}",
+                token_url=f"http://127.0.0.1:{platform.http_port}/app/getAppAccessToken",
+            )
+
+            async def _noop(_msg: OfficialQQMessage) -> None:
+                return None
+
+            client = QQOfficialBotClient(config=cfg, on_message=_noop)
+            client._min_heartbeat_interval_s = 0.08
+            client.start_background()
+            try:
+                await asyncio.wait_for(second_ready.wait(), timeout=5.0)
+                self.assertGreaterEqual(conn_count, 2)
+            finally:
+                await client.close()
+        finally:
+            await platform.stop()
 
 
 if __name__ == "__main__":

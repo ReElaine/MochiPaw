@@ -12,7 +12,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from mochipaw.bridge.acp_runner import build_subprocess_env
+from mochipaw.bridge.acp_runner import build_subprocess_env, windows_no_window_kwargs
 
 logger = logging.getLogger(__name__)
 
@@ -146,6 +146,7 @@ def _get_process_image_name(pid: int) -> str | None:
                 errors="replace",
                 timeout=4.0,
                 stdin=subprocess.DEVNULL,
+                **windows_no_window_kwargs(),
             )
             for line in (proc.stdout or "").splitlines():
                 line = line.strip()
@@ -200,6 +201,7 @@ def cleanup_stale_managed_pids(data_dir: Path | str) -> list[int]:
                     stderr=subprocess.DEVNULL,
                     stdin=subprocess.DEVNULL,
                     timeout=5.0,
+                    **windows_no_window_kwargs(),
                 )
             else:
                 os.kill(pid, 15)
@@ -256,6 +258,7 @@ def get_git_head_info(repo_dir: Path | str | None = None) -> tuple[str, str]:
             errors="replace",
             stdin=subprocess.DEVNULL,
             timeout=5.0,
+            **windows_no_window_kwargs(),
         )
         r_line = subprocess.run(
             ["git", "-C", str(root), "log", "-1", "--oneline"],
@@ -265,6 +268,7 @@ def get_git_head_info(repo_dir: Path | str | None = None) -> tuple[str, str]:
             errors="replace",
             stdin=subprocess.DEVNULL,
             timeout=5.0,
+            **windows_no_window_kwargs(),
         )
         short_h = (r_hash.stdout or "").strip() if r_hash.returncode == 0 else "unknown"
         oneline = (r_line.stdout or "").strip() if r_line.returncode == 0 else short_h
@@ -300,6 +304,7 @@ async def _run_cmd_capture(
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
+        **windows_no_window_kwargs(),
     )
     try:
         stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
@@ -314,6 +319,7 @@ async def _run_cmd_capture(
                     str(proc.pid),
                     stdout=asyncio.subprocess.DEVNULL,
                     stderr=asyncio.subprocess.DEVNULL,
+                    **windows_no_window_kwargs(),
                 )
                 await asyncio.wait_for(killer.wait(), timeout=8.0)
             except Exception:
@@ -460,9 +466,10 @@ def spawn_detached_relaunch(
     """Fallback self-relaunch when worker was started without the built-in supervisor."""
     workdir = str(Path(cwd or Path.cwd()).resolve())
     helper_code = (
-        "import subprocess, sys, time; "
+        "import os, subprocess, sys, time; "
         f"time.sleep({max(0.5, float(delay_seconds)):.2f}); "
-        f"subprocess.Popen({argv!r}, cwd={workdir!r})"
+        "kw = {'creationflags': getattr(subprocess, 'CREATE_NO_WINDOW', 0)} if os.name == 'nt' else {}; "
+        f"subprocess.Popen({argv!r}, cwd={workdir!r}, **kw)"
     )
     cmd = [sys.executable, "-c", helper_code]
     kwargs: dict[str, Any] = {
@@ -476,6 +483,7 @@ def spawn_detached_relaunch(
         kwargs["creationflags"] = (
             getattr(subprocess, "DETACHED_PROCESS", 0)
             | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0)
         )
     else:
         kwargs["start_new_session"] = True

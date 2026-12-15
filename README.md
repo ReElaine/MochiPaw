@@ -207,17 +207,17 @@ arknights:
 # 若使用 agy 后端，同步安装 AGY 插件与 CLI 权限（dsh 后端会自动跳过）
 .\.venv\Scripts\python.exe -m mochipaw install-agy-plugin -c config.yaml --only-when-agy
 
-# 启动常驻服务（QQ Bot + 本地 HTTP MCP + 通用 ACP 桥接 + 外层自重启守护）
-scripts\start_mochipaw_qq.bat
+# 启动常驻服务（无黑框后台运行推荐：wscript //nologo scripts\start_mochipaw_qq_bg.vbs；需要看终端调试可跑：scripts\start_mochipaw_qq.bat）
+wscript.exe //nologo scripts\start_mochipaw_qq_bg.vbs
 ```
 
 <details>
-<summary>🪟 配置 Windows 登录自动静默启动（管理员 Session 1 任务计划）</summary>
+<summary>🪟 配置 Windows 登录自动静默启动（管理员 Session 1 无黑框后台任务计划）</summary>
 
-为了确保 Keyring 凭据、MuMu 12 与原生 `MAA.exe` 权限正常，推荐在管理员 PowerShell 中注册交互式任务计划：
+为了确保 Keyring 凭据、MuMu 12 与原生 `MAA.exe` 权限正常，同时避免桌面弹出终端黑框及 Windows 快速编辑模式误触卡死，推荐在管理员 PowerShell 中注册无窗口交互式任务计划（运行日志自动轮转写入 `data\logs\mochipaw.log`）：
 
 ```powershell
-$action    = New-ScheduledTaskAction -Execute "cmd.exe" -Argument '/c "D:\MochiPaw\scripts\start_mochipaw_qq.bat"' -WorkingDirectory "D:\MochiPaw"
+$action    = New-ScheduledTaskAction -Execute "wscript.exe" -Argument '//nologo "D:\MochiPaw\scripts\start_mochipaw_qq_bg.vbs"' -WorkingDirectory "D:\MochiPaw"
 $trigger   = New-ScheduledTaskTrigger -AtLogOn -User "$env:COMPUTERNAME\$env:USERNAME"
 $trigger.Delay = "PT15S"
 $principal = New-ScheduledTaskPrincipal -UserId "$env:COMPUTERNAME\$env:USERNAME" -LogonType Interactive -RunLevel Highest

@@ -3,12 +3,13 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import logging.handlers
 import os
 import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from mochipaw.bot.onebot_v11 import IncomingQQMessage, OneBotV11Server, download_qq_images
 from mochipaw.bot.router import MessageRouter
@@ -241,10 +242,48 @@ async def run_mcp(
         await registry.shutdown_all()
 
 
-def _resolve_venv_python() -> str:
+def disable_windows_console_quick_edit() -> bool:
+    """Disable Windows Console QuickEdit Mode on this process's stdin to prevent output stalls."""
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        std_input_handle = -10
+        enable_quick_edit_mode = 0x0040
+        enable_extended_flags = 0x0080
+
+        handle = kernel32.GetStdHandle(std_input_handle)
+        if not handle or handle == -1:
+            return False
+        mode = ctypes.c_uint32()
+        if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            return False
+        new_mode = (mode.value & ~enable_quick_edit_mode) | enable_extended_flags
+        if new_mode == mode.value:
+            return True
+        return bool(kernel32.SetConsoleMode(handle, new_mode))
+    except Exception:
+        return False
+
+
+def _is_windowless_runtime() -> bool:
+    if os.environ.get("MOCHIPAW_BACKGROUND", "").strip() == "1":
+        return True
+    if sys.stderr is None:
+        return True
+    return Path(sys.executable).name.lower() == "pythonw.exe"
+
+
+def _resolve_venv_python(*, prefer_windowless: bool = False) -> str:
     """Prefer the active virtualenv wrapper executable (important for uv trampolines on Windows)."""
     prefix = Path(sys.prefix)
-    for rel in (("Scripts", "python.exe"), ("bin", "python")):
+    candidates: list[tuple[str, str]] = []
+    if os.name == "nt" and prefer_windowless:
+        candidates.append(("Scripts", "pythonw.exe"))
+    candidates.extend([("Scripts", "python.exe"), ("bin", "python")])
+    for rel in candidates:
         cand = prefix.joinpath(*rel)
         if cand.is_file():
             return str(cand)
@@ -265,7 +304,14 @@ async def run_acp_qq(config: AppConfig, config_path: Path | str = "config.yaml")
         if is_running_under_supervisor():
             logger.info("Exiting worker with restart code %d for supervisor respawn.", EXIT_CODE_RESTART)
             return EXIT_CODE_RESTART
-        relaunch_cmd = [_resolve_venv_python(), "-m", "mochipaw", "acp-qq", "-c", str(config_path)]
+        relaunch_cmd = [
+            _resolve_venv_python(prefer_windowless=_is_windowless_runtime()),
+            "-m",
+            "mochipaw",
+            "acp-qq",
+            "-c",
+            str(config_path),
+        ]
         if config.arknights.mock_mode:
             relaunch_cmd.append("--mock")
         logger.info("No outer supervisor detected; spawning detached relaunch helper.")
@@ -285,16 +331,31 @@ def run_supervised_worker(
     respawn_delay: float = 1.5,
 ) -> int:
     """Lightweight outer supervisor loop that respawns a fresh worker process on EXIT_CODE_RESTART (42)."""
-    child_cmd = [_resolve_venv_python(), "-m", "mochipaw", command, "--no-supervisor", "-c", str(config_path)]
+    windowless = _is_windowless_runtime()
+    child_cmd = [
+        _resolve_venv_python(prefer_windowless=windowless),
+        "-m",
+        "mochipaw",
+        command,
+        "--no-supervisor",
+        "-c",
+        str(config_path),
+    ]
     if mock:
         child_cmd.append("--mock")
     env = dict(os.environ)
     env[ENV_SUPERVISED] = "1"
+    popen_kwargs: dict[str, Any] = {"env": env}
+    if os.name == "nt" and windowless:
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        popen_kwargs["stdin"] = subprocess.DEVNULL
+        popen_kwargs["stdout"] = subprocess.DEVNULL
+        popen_kwargs["stderr"] = subprocess.DEVNULL
 
     while True:
         logger.info("[Supervisor] Launching worker: %s", " ".join(child_cmd))
         try:
-            proc = subprocess.Popen(child_cmd, env=env)
+            proc = subprocess.Popen(child_cmd, **popen_kwargs)
             rc = proc.wait()
         except KeyboardInterrupt:
             logger.info("[Supervisor] KeyboardInterrupt received; stopping worker...")
@@ -318,19 +379,36 @@ def run_supervised_worker(
         return rc
 
 
-def _setup_logging(level_name: str) -> None:
+def _setup_logging(level_name: str, *, log_file: Path | None = None) -> None:
     level = getattr(logging, level_name.upper(), logging.INFO)
-    logging.basicConfig(
-        level=level,
-        stream=sys.stderr,
-        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S",
-    )
+    handlers: list[logging.Handler] = []
+    if sys.stderr is not None:
+        handlers.append(logging.StreamHandler(sys.stderr))
+    if log_file is not None:
+        log_file.parent.mkdir(parents=True, exist_ok=True)
+        handlers.append(
+            logging.handlers.RotatingFileHandler(
+                log_file,
+                maxBytes=5 * 1024 * 1024,
+                backupCount=5,
+                encoding="utf-8",
+            )
+        )
+    if handlers:
+        logging.basicConfig(
+            level=level,
+            handlers=handlers,
+            format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+            datefmt="%Y-%m-%d %H:%M:%S",
+            force=True,
+        )
+    else:
+        logging.basicConfig(level=level, force=True)
 
 
 def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
-        if hasattr(stream, "reconfigure"):
+        if stream is not None and hasattr(stream, "reconfigure"):
             try:
                 stream.reconfigure(encoding="utf-8", errors="replace")
             except Exception:
@@ -398,7 +476,13 @@ def main(argv: list[str] | None = None) -> int:
     config = load_config(config_path)
     if args.mock:
         config.arknights.mock_mode = True
-    _setup_logging(config.runtime.log_level)
+    is_resident = args.command in ("acp-qq", "agy-qq", "serve")
+    if is_resident:
+        disable_windows_console_quick_edit()
+        log_file = Path(config.runtime.data_dir) / "logs" / "mochipaw.log"
+    else:
+        log_file = None
+    _setup_logging(config.runtime.log_level, log_file=log_file)
 
     if args.command == "check":
         return run_check(config)
