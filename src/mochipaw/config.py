@@ -109,6 +109,7 @@ class QQOfficialConfig:
 class AcpBridgeConfig:
     backend: str = "agy"  # "agy" (Antigravity CLI), "dsh" (DeepSeek Harness ACP), or "codex" (Codex App Server)
     agy_bin: str = "agy"
+    agy_plugin_sync: bool = True  # Sync global ~/.gemini/config/plugins/mochipaw on startup/update (disable on secondary instances)
     dsh_bin: str = "dsh"
     dsh_profile: str = "acp"
     dsh_patch: str = ""  # Optional extra Cordis YAML patch file for DSH (--patch)
@@ -289,7 +290,7 @@ def load_config(
     if "auto_compact_threshold_ratio" in bridge_raw and bridge_raw["auto_compact_threshold_ratio"] is not None:
         bridge_raw["auto_compact_threshold_ratio"] = float(bridge_raw["auto_compact_threshold_ratio"])
 
-    for bool_key in ("auto_compact_enabled", "auto_compact_notify"):
+    for bool_key in ("agy_plugin_sync", "auto_compact_enabled", "auto_compact_notify"):
         if bool_key in bridge_raw and bridge_raw[bool_key] is not None:
             raw_b = bridge_raw[bool_key]
             if isinstance(raw_b, str):

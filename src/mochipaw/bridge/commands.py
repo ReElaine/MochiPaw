@@ -353,15 +353,18 @@ class BridgeCommandsMixin:
             plugin_synced = False
             plugin_note = ""
             if self._plugin_sync_override is not None or self.acp.backend == "agy" or "agy" in self.acp._backends.values():
-                try:
-                    if self._plugin_sync_override is not None:
-                        self._plugin_sync_override()
-                    else:
-                        install_agy_plugin(config=self.config, config_path=self._config_path, mode="http")
-                    plugin_synced = True
-                    plugin_note = "✅ AGY 插件与规则已同步"
-                except Exception as exc:
-                    plugin_note = f"⚠️ 插件同步出现警告（重启启动时将自动重试）：{exc}"
+                if not self.config.acp_bridge.agy_plugin_sync:
+                    plugin_note = "ℹ️ 已关闭 agy_plugin_sync，跳过全局 AGY 插件同步"
+                else:
+                    try:
+                        if self._plugin_sync_override is not None:
+                            self._plugin_sync_override()
+                        else:
+                            install_agy_plugin(config=self.config, config_path=self._config_path, mode="http")
+                        plugin_synced = True
+                        plugin_note = "✅ AGY 插件与规则已同步"
+                    except Exception as exc:
+                        plugin_note = f"⚠️ 插件同步出现警告（重启启动时将自动重试）：{exc}"
             elif self.acp.backend == "codex":
                 plugin_note = "ℹ️ Codex 后端通过 App Server -c 覆盖自动挂载本地 MCP，无需插件同步"
             else:

@@ -203,12 +203,38 @@ async def run_acp_qq(config: AppConfig, config_path: Path | str = "config.yaml")
 run_agy_qq = run_acp_qq
 
 
+def _open_worker_stderr_log(path: Path, *, max_bytes: int = 2 * 1024 * 1024) -> Any:
+    """Open worker stderr log in binary append mode with simple single-backup rotation."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if path.is_file() and path.stat().st_size >= max_bytes:
+            backup = path.with_name(f"{path.name}.1")
+            os.replace(path, backup)
+    except OSError:
+        pass
+    return path.open("ab")
+
+
+def _read_stderr_tail(path: Path, start_offset: int, *, max_chars: int = 1200) -> str:
+    try:
+        with path.open("rb") as fh:
+            fh.seek(max(0, start_offset))
+            data = fh.read()
+        text = data.decode("utf-8", errors="replace").strip()
+        if len(text) > max_chars:
+            return "..." + text[-max_chars:]
+        return text
+    except OSError:
+        return ""
+
+
 def run_supervised_worker(
     command: str,
     *,
     config_path: Path,
     mock: bool = False,
     respawn_delay: float = 1.5,
+    stderr_log_path: Path | None = None,
 ) -> int:
     """Lightweight outer supervisor loop that respawns a fresh worker process on EXIT_CODE_RESTART (42)."""
     windowless = _is_windowless_runtime()
@@ -225,15 +251,27 @@ def run_supervised_worker(
         child_cmd.append("--mock")
     env = dict(os.environ)
     env[ENV_SUPERVISED] = "1"
-    popen_kwargs: dict[str, Any] = {"env": env}
+    base_popen_kwargs: dict[str, Any] = {"env": env}
     if os.name == "nt" and windowless:
-        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        popen_kwargs["stdin"] = subprocess.DEVNULL
-        popen_kwargs["stdout"] = subprocess.DEVNULL
-        popen_kwargs["stderr"] = subprocess.DEVNULL
+        base_popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        base_popen_kwargs["stdin"] = subprocess.DEVNULL
+        base_popen_kwargs["stdout"] = subprocess.DEVNULL
+        base_popen_kwargs["stderr"] = subprocess.DEVNULL
 
     while True:
         logger.info("[Supervisor] Launching worker: %s", " ".join(child_cmd))
+        popen_kwargs = dict(base_popen_kwargs)
+        stderr_file: Any = None
+        stderr_offset = 0
+        if os.name == "nt" and windowless and stderr_log_path is not None:
+            try:
+                stderr_file = _open_worker_stderr_log(stderr_log_path)
+                stderr_offset = stderr_file.tell()
+                popen_kwargs["stderr"] = stderr_file
+            except OSError as exc:
+                logger.warning("[Supervisor] Failed to open worker stderr log %s: %s", stderr_log_path, exc)
+                stderr_file = None
+
         try:
             proc = subprocess.Popen(child_cmd, **popen_kwargs)
             rc = proc.wait()
@@ -245,6 +283,12 @@ def run_supervised_worker(
             except Exception:
                 pass
             return 0
+        finally:
+            if stderr_file is not None:
+                try:
+                    stderr_file.close()
+                except OSError:
+                    pass
 
         if rc == EXIT_CODE_RESTART:
             logger.info(
@@ -255,14 +299,38 @@ def run_supervised_worker(
             time.sleep(respawn_delay)
             continue
 
-        logger.info("[Supervisor] Worker exited with code %d; supervisor exiting.", rc)
+        if rc != 0 and stderr_file is not None and stderr_log_path is not None:
+            tail = _read_stderr_tail(stderr_log_path, stderr_offset)
+            if tail:
+                logger.error(
+                    "[Supervisor] Worker exited with code %d; stderr captured in %s:\n%s",
+                    rc,
+                    stderr_log_path,
+                    tail,
+                )
+            else:
+                logger.error(
+                    "[Supervisor] Worker exited with code %d (stderr log: %s); supervisor exiting.",
+                    rc,
+                    stderr_log_path,
+                )
+        else:
+            logger.info("[Supervisor] Worker exited with code %d; supervisor exiting.", rc)
         return rc
 
 
-def _setup_logging(level_name: str, *, log_file: Path | None = None) -> None:
+def _setup_logging(
+    level_name: str,
+    *,
+    log_file: Path | None = None,
+    include_console: bool | None = None,
+) -> None:
     level = getattr(logging, level_name.upper(), logging.INFO)
     handlers: list[logging.Handler] = []
-    if sys.stderr is not None:
+    if include_console is None:
+        # In windowless mode with a log file, keep sys.stderr reserved for raw startup tracebacks.
+        include_console = (sys.stderr is not None) and not (log_file is not None and _is_windowless_runtime())
+    if include_console and sys.stderr is not None:
         handlers.append(logging.StreamHandler(sys.stderr))
     if log_file is not None:
         log_file.parent.mkdir(parents=True, exist_ok=True)
@@ -370,6 +438,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.only_when_agy and config.acp_bridge.backend != "agy":
             print(f"[SKIP] 当前 acp_bridge.backend={config.acp_bridge.backend}，无需安装 AGY 插件。")
             return 0
+        if args.only_when_agy and not config.acp_bridge.agy_plugin_sync:
+            print("[SKIP] 已配置 acp_bridge.agy_plugin_sync=false，跳过全局 AGY 插件同步。")
+            return 0
         info = install_agy_plugin(
             config=config,
             config_path=config_path,
@@ -384,7 +455,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command in ("acp-qq", "agy-qq"):
         if not args.no_supervisor and not is_running_under_supervisor():
-            return run_supervised_worker("acp-qq", config_path=config_path, mock=args.mock)
+            stderr_log = Path(config.runtime.data_dir) / "logs" / "mochipaw_worker_stderr.log"
+            return run_supervised_worker(
+                "acp-qq",
+                config_path=config_path,
+                mock=args.mock,
+                stderr_log_path=stderr_log,
+            )
         return asyncio.run(run_acp_qq(config, config_path=config_path))
     if args.command == "mcp":
         asyncio.run(

@@ -656,6 +656,154 @@ class BridgeLifecycleAndUtilsTests(unittest.IsolatedAsyncioTestCase):
                 root_logger.handlers = orig_handlers
                 root_logger.setLevel(orig_level)
 
+    def test_windowless_logging_avoids_stderr_duplication_and_supervisor_captures_crash(self) -> None:
+        import io
+        from mochipaw.main import _setup_logging, run_supervised_worker
+
+        root_logger = logging.getLogger()
+        orig_handlers = list(root_logger.handlers)
+        orig_level = root_logger.level
+        with tempfile.TemporaryDirectory() as td:
+            log_path = Path(td) / "logs" / "mochipaw.log"
+            stderr_buf = io.StringIO()
+            try:
+                with (
+                    mock.patch.dict(os.environ, {"MOCHIPAW_BACKGROUND": "1"}),
+                    mock.patch.object(sys, "stderr", stderr_buf),
+                ):
+                    _setup_logging("INFO", log_file=log_path)
+                    logging.getLogger("mochipaw.test").info("file-only-info")
+                for h in list(root_logger.handlers):
+                    h.flush()
+                    h.close()
+                root_logger.handlers.clear()
+                self.assertIn("file-only-info", log_path.read_text(encoding="utf-8"))
+                self.assertEqual(stderr_buf.getvalue(), "")
+            finally:
+                for h in list(root_logger.handlers):
+                    try:
+                        h.close()
+                    except Exception:
+                        pass
+                root_logger.handlers = orig_handlers
+                root_logger.setLevel(orig_level)
+
+            if os.name == "nt":
+                stderr_log = Path(td) / "logs" / "mochipaw_worker_stderr.log"
+                real_popen = subprocess.Popen
+                calls = {"n": 0}
+
+                def _fake_popen(_cmd: list[str], **kwargs: Any) -> subprocess.Popen[Any]:
+                    calls["n"] += 1
+                    if calls["n"] == 1:
+                        script = "import sys; sys.exit(42)"
+                    else:
+                        script = "import sys; print('Traceback: boom-startup', file=sys.stderr); sys.exit(1)"
+                    return real_popen([sys.executable, "-c", script], **kwargs)
+
+                with (
+                    mock.patch.dict(os.environ, {"MOCHIPAW_BACKGROUND": "1"}),
+                    mock.patch("mochipaw.main.subprocess.Popen", side_effect=_fake_popen),
+                    self.assertLogs("mochipaw.main", level="ERROR") as cm,
+                ):
+                    rc = run_supervised_worker(
+                        "acp-qq",
+                        config_path=Path(td) / "config.yaml",
+                        respawn_delay=0.05,
+                        stderr_log_path=stderr_log,
+                    )
+                self.assertEqual(rc, 1)
+                self.assertEqual(calls["n"], 2)
+                self.assertTrue(stderr_log.is_file())
+                self.assertIn("Traceback: boom-startup", stderr_log.read_text(encoding="utf-8"))
+                self.assertTrue(any("Traceback: boom-startup" in line for line in cm.output))
+
+    async def test_agy_plugin_sync_false_skips_cli_hook_update_and_post_update_start(self) -> None:
+        from mochipaw.bridge.lifecycle import RestartNotice, save_restart_notice
+        from mochipaw.main import main as cli_main
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_file = root / "config_bot2.yaml"
+            cfg_file.write_text(
+                'acp_bridge:\n  backend: "agy"\n  agy_plugin_sync: false\n',
+                encoding="utf-8",
+            )
+            with mock.patch("mochipaw.main.install_agy_plugin") as m_install:
+                rc_skip = cli_main(["install-agy-plugin", "-c", str(cfg_file), "--only-when-agy"])
+                self.assertEqual(rc_skip, 0)
+                m_install.assert_not_called()
+
+                m_install.return_value = {"plugin_dir": str(root / "p"), "mcp_mode": "http"}
+                rc_explicit = cli_main(["install-agy-plugin", "-c", str(cfg_file)])
+                self.assertEqual(rc_explicit, 0)
+                m_install.assert_called_once()
+
+            data_dir = root / "data"
+            mock_script = root / "mock_acp_basic.py"
+            mock_script.write_text(MOCK_ACP_BASIC_SCRIPT, encoding="utf-8")
+            sync_calls = {"n": 0}
+
+            def _fake_sync() -> dict[str, Any]:
+                sync_calls["n"] += 1
+                return {"plugin_dir": str(root)}
+
+            async def _fake_pull(_repo: Path) -> GitUpdateResult:
+                return GitUpdateResult(
+                    ok=True,
+                    updated=True,
+                    old_commit="aaa1111",
+                    new_commit="bbb2222",
+                    new_oneline="bbb2222 feat",
+                    changed_files=["src/mochipaw/main.py"],
+                    commits_summary="bbb2222 feat",
+                    deps_changed=False,
+                )
+
+            cfg = AppConfig(
+                arknights=ArknightsConfig(enabled=False, mock_mode=True),
+                runtime=RuntimeConfig(data_dir=str(data_dir), screenshot_dir=str(root / "shots")),
+                qq_official=QQOfficialConfig(
+                    app_id="1020002",
+                    client_secret="secret_xyz",
+                    allowed_openids=["OPENID_ADMIN"],
+                    inbound_media_dir=str(root / "inbound"),
+                    outbound_media_dir=str(root / "outbox"),
+                ),
+                acp_bridge=AcpBridgeConfig(
+                    backend="agy",
+                    agy_plugin_sync=False,
+                    workdir=str(root),
+                    prewarm_on_startup=False,
+                    mcp_port=0,
+                    sessions_file=str(data_dir / "acp_sessions.json"),
+                ),
+            )
+            svc = AgyQQBridgeService(
+                cfg,
+                agy_command_override=[sys.executable, str(mock_script)],
+                repo_dir=root,
+                git_pull_override=_fake_pull,
+                plugin_sync_override=_fake_sync,
+            )
+            reply = await svc._handle_update_command(
+                OfficialQQMessage(msg_id="m_upd", user_openid="OPENID_ADMIN", text="/update"),
+                "",
+            )
+            self.assertIn("跳过全局 AGY 插件同步", reply)
+            self.assertEqual(sync_calls["n"], 0)
+
+            save_restart_notice(
+                data_dir,
+                RestartNotice(trigger="update", openid="", prev_commit="aaa1111", target_commit="bbb2222"),
+            )
+            with mock.patch.object(svc.qq, "start_background"):
+                await svc.start()
+                try:
+                    self.assertEqual(sync_calls["n"], 0)
+                finally:
+                    await svc.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

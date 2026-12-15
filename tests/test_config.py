@@ -147,6 +147,7 @@ acp_bridge:
         self.assertEqual(defaults.auto_compact_idle_delay_seconds, 75)
         self.assertEqual(defaults.auto_compact_cooldown_seconds, 600)
         self.assertTrue(defaults.auto_compact_notify)
+        self.assertTrue(defaults.agy_plugin_sync)
 
         with tempfile.TemporaryDirectory() as td:
             cfg_file = Path(td) / "config_ac.yaml"
@@ -161,6 +162,7 @@ acp_bridge:
   auto_compact_idle_delay_seconds: 45
   auto_compact_cooldown_seconds: 300
   auto_compact_notify: false
+  agy_plugin_sync: "false"
 """,
                 encoding="utf-8",
             )
@@ -173,6 +175,7 @@ acp_bridge:
             self.assertEqual(loaded.acp_bridge.auto_compact_idle_delay_seconds, 45)
             self.assertEqual(loaded.acp_bridge.auto_compact_cooldown_seconds, 300)
             self.assertFalse(loaded.acp_bridge.auto_compact_notify)
+            self.assertFalse(loaded.acp_bridge.agy_plugin_sync)
 
 
 if __name__ == "__main__":

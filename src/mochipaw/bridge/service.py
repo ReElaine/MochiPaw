@@ -341,13 +341,16 @@ class AcpQQBridgeService(BridgeCommandsMixin):
 
         notice = pop_restart_notice(data_dir)
         if notice and notice.trigger == "update":
-            try:
-                if self._plugin_sync_override is not None:
-                    self._plugin_sync_override()
-                elif (self.acp.backend == "agy" or "agy" in self.acp._backends.values()) and not self.config.arknights.mock_mode:
-                    install_agy_plugin(config=self.config, config_path=self._config_path, mode="http")
-            except Exception as exc:
-                logger.warning("Post-update plugin sync skipped: %s", exc)
+            if not self.config.acp_bridge.agy_plugin_sync:
+                logger.info("Post-update AGY plugin sync skipped (agy_plugin_sync=false).")
+            else:
+                try:
+                    if self._plugin_sync_override is not None:
+                        self._plugin_sync_override()
+                    elif (self.acp.backend == "agy" or "agy" in self.acp._backends.values()) and not self.config.arknights.mock_mode:
+                        install_agy_plugin(config=self.config, config_path=self._config_path, mode="http")
+                except Exception as exc:
+                    logger.warning("Post-update plugin sync skipped: %s", exc)
 
         await self.registry.startup_all()
         await self.mcp_server.start()

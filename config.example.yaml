@@ -100,6 +100,8 @@ acp_bridge:
   backend: "agy"
   # agy 可执行文件（留 "agy" 会自动查找 PATH 及 %LOCALAPPDATA%\agy\bin\agy.exe）
   agy_bin: "agy"
+  # 是否在启动与 /update 时同步全局 AGY 插件（~/.gemini/config/plugins/mochipaw）；多开副实例可设为 false 避免覆盖主实例的 mcp_config.json
+  agy_plugin_sync: true
   # dsh 可执行文件（留 "dsh" 会自动查找 PATH 及 %APPDATA%\npm\dsh.cmd，并直连 Node 进程）
   dsh_bin: "dsh"
   # DSH 启动使用的 profile（默认 "acp"）
