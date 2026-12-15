@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import time
+import tomllib
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -294,6 +295,71 @@ class GitUpdateResult:
     error_output: str = ""
 
 
+def _parse_pyproject_runtime_deps(toml_text: str) -> tuple[str, tuple[str, ...]] | None:
+    """Extract (requires_python, sorted runtime dependencies) from pyproject.toml text."""
+    try:
+        data = tomllib.loads(toml_text)
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    project = data.get("project")
+    if not isinstance(project, dict):
+        return None
+    requires_python = str(project.get("requires-python") or "").strip()
+    raw_deps = project.get("dependencies")
+    if raw_deps is None:
+        deps_list: list[str] = []
+    elif isinstance(raw_deps, list) and all(isinstance(d, str) for d in raw_deps):
+        deps_list = raw_deps
+    else:
+        return None
+    normalized = tuple(sorted(d.strip() for d in deps_list if d.strip()))
+    return requires_python, normalized
+
+
+async def _did_dependencies_change(
+    root: Path,
+    old_commit: str,
+    new_commit: str,
+    changed_files: list[str],
+    *,
+    env: dict[str, str],
+) -> bool:
+    """Return True only when actual dependency specs or lockfiles changed between commits."""
+    if any(Path(f).name in ("uv.lock", "requirements.txt") for f in changed_files):
+        return True
+    pyproject_files = [f for f in changed_files if Path(f).name == "pyproject.toml"]
+    if not pyproject_files:
+        return False
+    if not old_commit or old_commit == "unknown" or not new_commit or new_commit == "unknown":
+        return True
+
+    for rel_path in pyproject_files:
+        git_path = Path(rel_path).as_posix()
+        rc_old, out_old, _ = await run_subprocess_capture(
+            ["git", "show", f"{old_commit}:{git_path}"],
+            cwd=root,
+            env=env,
+            timeout=15.0,
+        )
+        rc_new, out_new, _ = await run_subprocess_capture(
+            ["git", "show", f"{new_commit}:{git_path}"],
+            cwd=root,
+            env=env,
+            timeout=15.0,
+        )
+        if rc_old != 0 or rc_new != 0:
+            return True
+        old_parsed = _parse_pyproject_runtime_deps(out_old)
+        new_parsed = _parse_pyproject_runtime_deps(out_new)
+        if old_parsed is None or new_parsed is None:
+            return True
+        if old_parsed != new_parsed:
+            return True
+    return False
+
+
 async def run_git_pull_ff_only(
     repo_dir: Path | str,
     *,
@@ -375,7 +441,13 @@ async def run_git_pull_ff_only(
         if rc_log == 0 and out_log:
             commits_summary = out_log
 
-    deps_changed = any(Path(f).name in ("pyproject.toml", "uv.lock", "requirements.txt") for f in changed_files)
+    deps_changed = await _did_dependencies_change(
+        root,
+        old_commit,
+        new_commit,
+        changed_files,
+        env=env,
+    )
     return GitUpdateResult(
         ok=True,
         updated=True,
@@ -394,17 +466,58 @@ async def sync_dependencies_if_needed(
     proxy_url: str = "auto",
     timeout: float = 120.0,
 ) -> tuple[bool, str]:
-    """Attempt `uv sync --no-dev` when dependency manifests changed; never raises."""
+    """Sync runtime dependencies into the active interpreter; safe for standard venvs on Windows."""
     root = Path(repo_dir).resolve()
-    uv_bin = shutil.which("uv")
-    if not uv_bin:
-        return False, "检测到依赖清单（pyproject.toml / uv.lock）变更，本机未找到 uv，请按需手动同步依赖。"
     env = _build_git_env(proxy_url=proxy_url)
-    rc, out, err = await run_subprocess_capture([uv_bin, "sync", "--no-dev"], cwd=root, env=env, timeout=timeout)
-    if rc == 0:
-        return True, "依赖清单已通过 uv sync 自动同步完成。"
-    detail = (err or out or f"exit={rc}")[:240]
-    return False, f"检测到依赖清单变更，自动 uv sync 失败（{detail}），请按需手动同步。"
+
+    install_args: list[str] = []
+    pyproject_path = root / "pyproject.toml"
+    req_path = root / "requirements.txt"
+    parsed_pyproject: tuple[str, tuple[str, ...]] | None = None
+    if pyproject_path.is_file():
+        try:
+            parsed_pyproject = _parse_pyproject_runtime_deps(pyproject_path.read_text(encoding="utf-8-sig"))
+        except Exception:
+            parsed_pyproject = None
+    if parsed_pyproject is not None:
+        install_args.extend(parsed_pyproject[1])
+    if req_path.is_file():
+        install_args.extend(["-r", str(req_path)])
+
+    if pyproject_path.is_file() and parsed_pyproject is not None and not install_args:
+        return True, "依赖清单未包含运行时第三方依赖，无需同步。"
+
+    uv_bin = shutil.which("uv")
+    attempts: list[tuple[str, list[str]]] = []
+    if install_args:
+        if uv_bin:
+            uv_cmd = [uv_bin, "pip", "install", "--python", sys.executable]
+            if os.name == "nt":
+                uv_cmd.append("--link-mode=copy")
+            uv_cmd.extend(install_args)
+            attempts.append(("uv pip", uv_cmd))
+        attempts.append(
+            (
+                "pip",
+                [sys.executable, "-m", "pip", "install", "--disable-pip-version-check", *install_args],
+            )
+        )
+    elif uv_bin:
+        attempts.append(("uv sync", [uv_bin, "sync", "--no-dev"]))
+    else:
+        return False, "检测到依赖清单变更，未能解析依赖列表且本机未找到 uv，请按需手动同步。"
+
+    last_detail = ""
+    for label, cmd in attempts:
+        rc, out, err = await run_subprocess_capture(cmd, cwd=root, env=env, timeout=timeout)
+        if rc == 0:
+            if label == "uv sync":
+                return True, "依赖清单已通过 uv sync 自动同步完成。"
+            return True, f"运行时依赖已通过 {label} 自动同步完成。"
+        last_detail = (err or out or f"exit={rc}").strip()
+
+    detail = (last_detail or "unknown error")[:240]
+    return False, f"检测到依赖清单变更，自动同步失败（{detail}），请按需手动同步。"
 
 
 def is_running_under_supervisor() -> bool:

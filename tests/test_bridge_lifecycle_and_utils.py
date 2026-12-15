@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import subprocess
 import sys
 import tempfile
@@ -18,7 +19,7 @@ from mochipaw.bridge.acp_runner import (
     resolve_dsh_command,
 )
 from mochipaw.bridge.jsonrpc_stdio import JsonRpcStdioProcess
-from mochipaw.bridge.lifecycle import GitUpdateResult, run_git_pull_ff_only
+from mochipaw.bridge.lifecycle import GitUpdateResult, run_git_pull_ff_only, sync_dependencies_if_needed
 from mochipaw.bridge.plugin_installer import install_agy_plugin
 from mochipaw.bridge.process_utils import (
     build_subprocess_env,
@@ -362,7 +363,10 @@ class BridgeLifecycleAndUtilsTests(unittest.IsolatedAsyncioTestCase):
             _git(work_a, "config", "user.email", "test@example.com")
             _git(work_a, "config", "user.name", "Tester")
             (work_a / "hello.txt").write_text("v1\n", encoding="utf-8")
-            (work_a / "pyproject.toml").write_text('version = "0.1.0"\n', encoding="utf-8")
+            (work_a / "pyproject.toml").write_text(
+                '[project]\nname = "demo"\nversion = "0.1.0"\ndescription = "init"\ndependencies = ["httpx>=0.27.0"]\n',
+                encoding="utf-8",
+            )
             _git(work_a, "add", ".")
             _git(work_a, "commit", "-m", "init v1")
             _git(work_a, "push", "-u", "origin", "HEAD")
@@ -375,7 +379,10 @@ class BridgeLifecycleAndUtilsTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(r_same.ok)
             self.assertFalse(r_same.updated)
 
-            (work_a / "pyproject.toml").write_text('version = "0.2.0"\n', encoding="utf-8")
+            (work_a / "pyproject.toml").write_text(
+                '[project]\nname = "demo"\nversion = "0.2.0"\ndescription = "updated"\ndependencies = ["httpx>=0.27.0"]\n',
+                encoding="utf-8",
+            )
             _git(work_a, "add", "pyproject.toml")
             _git(work_a, "commit", "-m", "bump version to 0.2.0")
             _git(work_a, "push")
@@ -390,9 +397,81 @@ class BridgeLifecycleAndUtilsTests(unittest.IsolatedAsyncioTestCase):
             r_ff = await run_git_pull_ff_only(work_b, proxy_url="none")
             self.assertTrue(r_ff.ok)
             self.assertTrue(r_ff.updated)
-            self.assertTrue(r_ff.deps_changed)
+            self.assertFalse(r_ff.deps_changed)
             self.assertIn("bump version to 0.2.0", r_ff.commits_summary)
             self.assertIn('version = "0.2.0"', (work_b / "pyproject.toml").read_text(encoding="utf-8"))
+
+            (work_a / "pyproject.toml").write_text(
+                '[project]\nname = "demo"\nversion = "0.2.0"\ndescription = "updated"\ndependencies = ["httpx>=0.27.0", "PyYAML>=6.0"]\n',
+                encoding="utf-8",
+            )
+            _git(work_a, "add", "pyproject.toml")
+            _git(work_a, "commit", "-m", "add PyYAML dependency")
+            _git(work_a, "push")
+
+            r_dep = await run_git_pull_ff_only(work_b, proxy_url="none")
+            self.assertTrue(r_dep.ok)
+            self.assertTrue(r_dep.updated)
+            self.assertTrue(r_dep.deps_changed)
+
+    async def test_sync_dependencies_prefers_uv_pip_and_falls_back_to_python_pip(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "pyproject.toml").write_text(
+                '[project]\nname = "demo"\nversion = "0.1.0"\ndependencies = ["httpx>=0.27.0", "PyYAML>=6.0"]\n',
+                encoding="utf-8",
+            )
+
+            seen_cmds: list[list[str]] = []
+
+            async def _fake_uv_ok(cmd: list[str], **_kwargs: Any) -> tuple[int, str, str]:
+                seen_cmds.append(list(cmd))
+                return 0, "installed", ""
+
+            with (
+                mock.patch("mochipaw.bridge.lifecycle.shutil.which", return_value="C:\\Tools\\uv.exe"),
+                mock.patch("mochipaw.bridge.lifecycle.run_subprocess_capture", side_effect=_fake_uv_ok),
+            ):
+                ok, note = await sync_dependencies_if_needed(root, proxy_url="none")
+            self.assertTrue(ok)
+            self.assertIn("uv pip", note)
+            self.assertEqual(len(seen_cmds), 1)
+            self.assertEqual(seen_cmds[0][:5], ["C:\\Tools\\uv.exe", "pip", "install", "--python", sys.executable])
+            self.assertNotIn("sync", seen_cmds[0])
+            if os.name == "nt":
+                self.assertIn("--link-mode=copy", seen_cmds[0])
+            self.assertIn("httpx>=0.27.0", seen_cmds[0])
+            self.assertIn("PyYAML>=6.0", seen_cmds[0])
+
+            seen_cmds.clear()
+
+            async def _fake_uv_fail_pip_ok(cmd: list[str], **_kwargs: Any) -> tuple[int, str, str]:
+                seen_cmds.append(list(cmd))
+                if cmd[0].endswith("uv.exe"):
+                    return 1, "", "uv lock failed"
+                return 0, "pip ok", ""
+
+            with (
+                mock.patch("mochipaw.bridge.lifecycle.shutil.which", return_value="C:\\Tools\\uv.exe"),
+                mock.patch("mochipaw.bridge.lifecycle.run_subprocess_capture", side_effect=_fake_uv_fail_pip_ok),
+            ):
+                ok2, note2 = await sync_dependencies_if_needed(root, proxy_url="none")
+            self.assertTrue(ok2)
+            self.assertIn("pip", note2)
+            self.assertEqual(len(seen_cmds), 2)
+            self.assertEqual(seen_cmds[1][:4], [sys.executable, "-m", "pip", "install"])
+            self.assertIn("httpx>=0.27.0", seen_cmds[1])
+
+            async def _fake_all_fail(cmd: list[str], **_kwargs: Any) -> tuple[int, str, str]:
+                return 1, "", f"failed: {cmd[0]}"
+
+            with (
+                mock.patch("mochipaw.bridge.lifecycle.shutil.which", return_value="C:\\Tools\\uv.exe"),
+                mock.patch("mochipaw.bridge.lifecycle.run_subprocess_capture", side_effect=_fake_all_fail),
+            ):
+                ok3, note3 = await sync_dependencies_if_needed(root, proxy_url="none")
+            self.assertFalse(ok3)
+            self.assertIn("failed:", note3)
 
     def test_resolve_dsh_command_and_parse_acp_config_options(self) -> None:
         with tempfile.TemporaryDirectory() as td:
