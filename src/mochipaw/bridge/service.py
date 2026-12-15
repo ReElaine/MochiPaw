@@ -347,7 +347,7 @@ class AcpQQBridgeService(BridgeCommandsMixin):
                 try:
                     if self._plugin_sync_override is not None:
                         self._plugin_sync_override()
-                    elif (self.acp.backend == "agy" or "agy" in self.acp._backends.values()) and not self.config.arknights.mock_mode:
+                    elif self.acp.requires_plugin_sync and not self.config.arknights.mock_mode:
                         install_agy_plugin(config=self.config, config_path=self._config_path, mode="http")
                 except Exception as exc:
                     logger.warning("Post-update plugin sync skipped: %s", exc)

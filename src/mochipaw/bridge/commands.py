@@ -352,7 +352,7 @@ class BridgeCommandsMixin:
 
             plugin_synced = False
             plugin_note = ""
-            if self._plugin_sync_override is not None or self.acp.backend == "agy" or "agy" in self.acp._backends.values():
+            if self._plugin_sync_override is not None or self.acp.requires_plugin_sync:
                 if not self.config.acp_bridge.agy_plugin_sync:
                     plugin_note = "ℹ️ 已关闭 agy_plugin_sync，跳过全局 AGY 插件同步"
                 else:
@@ -365,10 +365,8 @@ class BridgeCommandsMixin:
                         plugin_note = "✅ AGY 插件与规则已同步"
                     except Exception as exc:
                         plugin_note = f"⚠️ 插件同步出现警告（重启启动时将自动重试）：{exc}"
-            elif self.acp.backend == "codex":
-                plugin_note = "ℹ️ Codex 后端通过 App Server -c 覆盖自动挂载本地 MCP，无需插件同步"
             else:
-                plugin_note = "ℹ️ DSH 后端通过标准 ACP mcpServers 自动挂载本地 MCP，无需插件同步"
+                plugin_note = self.acp.provider_for().capabilities.plugin_sync_skip_note
 
             deps_note = ""
             if res.deps_changed:
@@ -659,11 +657,11 @@ class BridgeCommandsMixin:
 
     async def _handle_usage_command(self, openid: str, cli_cmd: str = "/usage") -> str:
         eff_backend = self.acp.effective_backend(openid)
-        if eff_backend == "codex":
+        if self.acp.supports_account_usage_for(openid):
             try:
-                usage_info = await self.acp.get_codex_account_usage(openid)
+                usage_info = await self.acp.get_account_usage(openid)
             except Exception as exc:
-                return f"⚠️ 查询 Codex 配额失败：{exc}"
+                return f"⚠️ 查询 {self.acp.backend_display_name_for(openid)} 配额失败：{exc}"
             return format_codex_usage_summary(
                 usage_info,
                 context_usage=self.acp.get_context_usage(openid),
@@ -681,7 +679,7 @@ class BridgeCommandsMixin:
                 )
             return f"ℹ️ 当前使用 {backend_lbl} 后端，不支持 AGY 账号配额查询。"
         try:
-            rc, out, err = await self.acp.run_cli_oneshot(["-p", cli_cmd], timeout=25.0)
+            rc, out, err = await self.acp.run_cli_oneshot(["-p", cli_cmd], timeout=25.0, backend=eff_backend)
         except Exception as exc:
             return f"⚠️ 查询 {cli_cmd} 失败：{exc}"
         if rc != 0 and not out:

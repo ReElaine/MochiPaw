@@ -859,6 +859,51 @@ class BridgeLifecycleAndUtilsTests(unittest.IsolatedAsyncioTestCase):
             job.close()
             job.close()
 
+    def test_provider_registry_and_capabilities_contract(self) -> None:
+        from mochipaw.bridge.providers import (
+            SUPPORTED_BACKENDS,
+            check_command_argv_available,
+            get_provider,
+            list_providers,
+            normalize_backend_name,
+            resolve_provider,
+        )
+
+        self.assertEqual(SUPPORTED_BACKENDS, ("agy", "dsh", "codex"))
+        self.assertEqual([p.id for p in list_providers()], ["agy", "dsh", "codex"])
+        self.assertEqual(normalize_backend_name("antigravity"), "agy")
+        self.assertEqual(normalize_backend_name("deepseek-harness"), "dsh")
+        self.assertEqual(normalize_backend_name("openai-codex"), "codex")
+        self.assertEqual(normalize_backend_name("default"), "")
+        with self.assertRaises(ValueError):
+            normalize_backend_name("nonexistent")
+        with self.assertRaises(KeyError):
+            get_provider("nonexistent")
+        self.assertEqual(resolve_provider("nonexistent").id, "agy")
+
+        agy = get_provider("agy")
+        dsh = get_provider("dsh")
+        codex = get_provider("codex")
+        self.assertTrue(agy.capabilities.requires_plugin_sync)
+        self.assertTrue(agy.capabilities.supports_steering)
+        self.assertTrue(agy.capabilities.supports_usage_cli)
+        self.assertEqual(agy.format_conv_storage_key("U1", "gemini"), "U1")
+        self.assertEqual(agy.format_conv_storage_key("U1", "claude"), "U1::persona:claude")
+
+        self.assertFalse(dsh.capabilities.supports_steering)
+        self.assertTrue(dsh.capabilities.supports_dynamic_mcp)
+        self.assertFalse(dsh.capabilities.requires_plugin_sync)
+        self.assertEqual(dsh.format_conv_storage_key("U1", "deepseek"), "U1::backend:dsh::persona:deepseek")
+
+        self.assertTrue(codex.capabilities.supports_steering)
+        self.assertTrue(codex.capabilities.supports_account_usage)
+        self.assertTrue(codex.capabilities.uses_codex_protocol)
+        self.assertEqual(codex.format_conv_storage_key("U1", ""), "U1::backend:codex")
+
+        self.assertTrue(check_command_argv_available([sys.executable]))
+        self.assertFalse(check_command_argv_available([]))
+        self.assertFalse(check_command_argv_available(["__definitely_missing_binary_xyz__"]))
+
 
 if __name__ == "__main__":
     unittest.main()
