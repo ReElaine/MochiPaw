@@ -14,7 +14,7 @@
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows-0078d4?style=flat-square" />
   <img alt="Protocol" src="https://img.shields.io/badge/protocol-MCP%20%7C%20ACP%20v1%20%7C%20App%20Server-0ea5e9?style=flat-square" />
   <img alt="Backends" src="https://img.shields.io/badge/backends-AGY%20%7C%20DSH%20%7C%20Codex-8b5cf6?style=flat-square" />
-  <img alt="Tests" src="https://img.shields.io/badge/tests-81%20passed-10b981?style=flat-square" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-86%20passed-10b981?style=flat-square" />
 </p>
 
 <p>
@@ -37,7 +37,7 @@ MochiPaw 采用清晰的三层解耦架构：**`QQ Bot（交互入口）` → `A
 
 ### 1. 💬 QQ Bot 交互层
 
-- **官方 QQ Bot 原生流式 & 自适应渲染**：基于 QQ 官方 C2C WebSocket 网关，支持原生打字机流式 Markdown（`/stream`）；未开放原生 Markdown 权限时自动无感降级为高清 Markdown 卡片图或去星号美化纯文本（`/md`），同时保留独立 OneBot v11 模式（`mochipaw serve`）。
+- **官方 QQ Bot 原生流式 & 自适应渲染**：基于 QQ 官方 C2C WebSocket 网关，支持原生打字机流式 Markdown（`/stream`）；未开放原生 Markdown 权限时自动无感降级为高清 Markdown 卡片图或去星号美化纯文本（`/md`）。
 - **双向多模态与受限文件收发**：支持自动把本机截图推送到 QQ、接收用户发图看图排障，以及受扩展名 + MIME 双重白名单与三层大小上限保护的非图片文件附件（`.json` / `.txt` / `.md` / `.yaml` / `.csv` / `.log` / `.pdf` / `.zip` 等）；反向也能通过 `qq_send_file` 把本机生成的 PDF / Markdown / 压缩包以 QQ 文件卡片发到手机（>5MB 自动分片上传，仅允许外发配置目录内文件并拦截 `.env` / `config.yaml` / 私钥等敏感文件）。
 - **零配额快捷指令 & 后台反向唤醒**：桥接层秒级响应 `/model`、`/effort`、`/status`、`/stop`、`/compact`、`/new` 等高频指令；长耗时挂机结束后自动携带结算截图 / OCR 或日志摘要反向唤醒汇报。
 - **白名单远程热更新**：管理员可直接发送 `/restart` 或 `/update`，由外层守护进程自动执行 `git pull --ff-only`、按需同步插件、优雅重启并在就绪后主动推送 QQ 回执（存在活跃任务或 `MAA.exe` 运行中时默认拦截防撞车）。
@@ -106,7 +106,7 @@ flowchart LR
 </details>
 
 > [!NOTE]
-> 除主力 `acp-qq` 桥接外，MochiPaw 同时保留标准 MCP Server（`mochipaw mcp --transport stdio|http`），可直接接入 Claude Code、Codex、Cursor 等任意 MCP 客户端；以及独立的 OneBot v11 / 本地 CLI 调试模式（`mochipaw serve` / `mochipaw cli`）。
+> 除主力 `acp-qq` 桥接外，MochiPaw 同时提供标准 MCP Server（`mochipaw mcp --transport stdio|http`），可直接接入 Claude Code、Codex、Cursor 等任意 MCP 客户端。
 
 ---
 
@@ -228,7 +228,7 @@ Register-ScheduledTask -TaskName "MochiPaw_AGY_QQ" -Action $action -Trigger $tri
 </details>
 
 <details>
-<summary>🔧 其他运行模式（独立 MCP Server / OneBot v11 / 本地 CLI 调试）</summary>
+<summary>🔧 独立 MCP Server 运行模式</summary>
 
 ```powershell
 # 标准 stdio MCP（适用于任意本地 IDE / CLI 客户端）
@@ -236,10 +236,6 @@ Register-ScheduledTask -TaskName "MochiPaw_AGY_QQ" -Action $action -Trigger $tri
 
 # Streamable HTTP MCP（跨机或容器接入，也可直接运行 scripts\start_mcp_http.bat）
 .\.venv\Scripts\python.exe -m mochipaw mcp -c config.yaml --transport http --host 127.0.0.1 --port 8765 --token YOUR_TOKEN
-
-# 独立 OneBot v11 / 本地终端调试（无模拟器可加 --mock）
-.\.venv\Scripts\python.exe -m mochipaw serve -c config.yaml
-.\.venv\Scripts\python.exe -m mochipaw cli -c config.yaml --mock
 ```
 
 </details>
@@ -253,16 +249,16 @@ MochiPaw/
 ├── config.example.yaml                     # 完整配置模板（支持 .env 变量注入）
 ├── personas/                               # 按模型家族切换的角色提示词（gemini.md / claude.md / codex.md）
 ├── integrations/agy-plugin/mochipaw/       # AGY CLI 插件清单与明日方舟规则/Skill
-├── scripts/                                # Windows 启动与登录脚本
+├── scripts/                                # Windows 启动、后台无窗托管与登录脚本
 ├── src/mochipaw/
-│   ├── bot/                                # QQ 官方 WebSocket / 流式 Markdown 卡片 / 附件安全处理 / OneBot
-│   ├── bridge/                             # 通用 Agent Runner (AGY/DSH/Codex) · QQ 桥接服务 · 守护重启生命周期 · 插件安装
-│   ├── core/                               # ToolRegistry · TaskManager 互斥与状态管理 · 内置调试 Agent
+│   ├── bot/                                # QQ 官方 WebSocket / 流式推送 / Markdown 卡片 / 收发媒体校验
+│   ├── bridge/                             # 通用 Agent Runner (AGY/DSH/Codex) · JSON-RPC/进程公共基座 · QQ 指令与服务 · 自重启/CLI 更新
+│   ├── core/                               # ToolRegistry · TaskManager 互斥与后台任务管理
 │   ├── games/
 │   │   ├── emulator/                       # MuMu 12 · ADB 稳定帧抓拍 · WinRT OCR · Windows 计划任务查询
-│   │   └── arknights/                      # PRTS 抄作业 · MaaCore 隔离 Worker · MAA 配置/日志/更新 · 森空岛/解包/企鹅物流规划
+│   │   └── arknights/                      # PRTS 抄作业 · MaaCore 隔离 Worker · MAA 配置/日志/更新 · 森空岛/解包/企鹅物流规划（按域拆分）
 │   └── mcp/                                # 标准 stdio & Streamable HTTP MCP Server
-└── tests/                                  # 覆盖桥接、MCP、OCR、PRTS、森空岛与规划求解的 81 项单元测试
+└── tests/                                  # 覆盖桥接、生命周期、自动压缩、MCP、OCR、PRTS、森空岛与规划求解的 86 项单元测试
 ```
 
 </details>
@@ -276,7 +272,7 @@ MochiPaw/
 - **热更新防撞车**：`/restart` 与 `/update` 仅限 `qq_official.allowed_openids` 白名单管理员触发；存在活跃任务或 `MAA.exe` 运行中时默认拦截，防止误杀挂机。
 - **入站附件安全**：QQ 文件附件接收执行扩展名与 MIME 双重白名单、文件名穿越与保留字清洗，以及元数据 / `Content-Length` / 流式分块三层大小上限拦截。
 
-运行全量单元测试（共 81 项，Mock 全链路覆盖 QQ、AGY/DSH/Codex 三后端、MCP、OCR、PRTS 与企鹅物流求解）：
+运行全量单元测试（共 86 项，Mock 全链路覆盖 QQ、AGY/DSH/Codex 三后端、MCP、OCR、PRTS 与企鹅物流求解）：
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v

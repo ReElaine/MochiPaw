@@ -4,10 +4,8 @@ import asyncio
 import base64
 import hashlib
 import inspect
-import io
 import json
 import logging
-import re
 import time
 import uuid
 from collections import OrderedDict
@@ -18,13 +16,49 @@ from urllib.parse import unquote, urlsplit
 
 import httpx
 import websockets
-from PIL import Image
 
 from mochipaw.bot.qq_markdown import (
     has_rich_markdown,
     markdown_to_clean_text,
     render_markdown_card_png,
     sanitize_for_qq_markdown,
+)
+from mochipaw.bot.qq_media import (
+    DEFAULT_ALLOWED_FILE_EXTENSIONS,
+    DEFAULT_INBOUND_MAX_FILE_BYTES,
+    DEFAULT_OUTBOUND_MAX_FILE_BYTES,
+    FILE_MIME_TO_EXT,
+    IMAGE_EXTENSIONS,
+    IMAGE_MIME_TO_EXT,
+    QQ_DIRECT_UPLOAD_MAX_BYTES,
+    QQ_FILE_TYPE_FILE,
+    QQ_MD5_10M_BYTES,
+    QQ_RETRYABLE_UPLOAD_CODES,
+    QQ_UPLOAD_ATTEMPTS,
+    InboundAttachment,
+    OutboundFileError,
+    _GENERIC_CONTENT_TYPES,
+    _VALID_EXT_RE,
+    _as_int,
+    _ensure_qq_image_size,
+    _is_loopback_url,
+    _split_text_chunks,
+    classify_inbound_attachment,
+    extract_content_disposition_filename,
+    format_file_size,
+    is_sensitive_outbound_path,
+    normalize_content_type,
+    resolve_outbound_file,
+    sanitize_inbound_filename,
+)
+from mochipaw.bot.qq_stream import (
+    MAX_STREAM_FLUSH_RETRIES,
+    MIN_STREAM_THROTTLE_MS,
+    STREAM_CONTENT_TYPE_MARKDOWN,
+    STREAM_INPUT_MODE_REPLACE,
+    STREAM_INPUT_STATE_DONE,
+    STREAM_INPUT_STATE_GENERATING,
+    C2CStreamSession,
 )
 from mochipaw.config import QQOfficialConfig
 
@@ -43,339 +77,6 @@ OP_HEARTBEAT_ACK = 11
 # Official QQ Bot Intent: GROUP_AND_C2C_EVENT (1 << 25 = 33554432)
 INTENT_GROUP_AND_C2C_EVENT = 1 << 25
 
-# Official QQ C2C Stream Message constants (per @tencent-connect/qqbot-nodejs)
-STREAM_INPUT_MODE_REPLACE = "replace"
-STREAM_INPUT_STATE_GENERATING = 1
-STREAM_INPUT_STATE_DONE = 10
-STREAM_CONTENT_TYPE_MARKDOWN = "markdown"
-MIN_STREAM_THROTTLE_MS = 300
-MAX_STREAM_FLUSH_RETRIES = 3
-
-# Inbound attachment download allowlist & safety bounds
-DEFAULT_INBOUND_MAX_FILE_BYTES = 10 * 1024 * 1024  # 10 MB
-
-# Outbound rich-media file sending (QQ OpenAPI v2 file_type=4)
-QQ_FILE_TYPE_FILE = 4
-DEFAULT_OUTBOUND_MAX_FILE_BYTES = 50 * 1024 * 1024  # 50 MB
-QQ_DIRECT_UPLOAD_MAX_BYTES = 5 * 1024 * 1024  # base64 file_data path limit
-QQ_MD5_10M_BYTES = 10002432  # `md5_10m` covers only the first 10002432 bytes
-QQ_UPLOAD_ATTEMPTS = 3
-QQ_RETRYABLE_UPLOAD_CODES: tuple[str, ...] = ("40093001", "850027")
-_SENSITIVE_DIR_NAMES: frozenset[str] = frozenset({".ssh", ".git", ".gnupg", ".aws", ".azure", ".kube"})
-_SENSITIVE_FILE_NAMES: frozenset[str] = frozenset({
-    "config.yaml",
-    "config.yml",
-    "acp_sessions.json",
-    "agy_sessions.json",
-    "known_hosts",
-    "authorized_keys",
-    "administrators_authorized_keys",
-    ".netrc",
-    ".npmrc",
-    ".pypirc",
-    ".git-credentials",
-})
-_SENSITIVE_SUFFIXES: frozenset[str] = frozenset({".pem", ".key", ".p12", ".pfx", ".kdbx", ".ppk", ".keystore", ".jks"})
-_SENSITIVE_NAME_PREFIXES: tuple[str, ...] = (".env", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa")
-_SENSITIVE_NAME_KEYWORDS: tuple[str, ...] = ("credential", "secret", "private_key", "privatekey")
-
-IMAGE_EXTENSIONS: frozenset[str] = frozenset({
-    ".png",
-    ".jpg",
-    ".jpeg",
-    ".gif",
-    ".webp",
-    ".bmp",
-})
-DEFAULT_ALLOWED_FILE_EXTENSIONS: frozenset[str] = frozenset({
-    ".json",
-    ".jsonc",
-    ".txt",
-    ".md",
-    ".markdown",
-    ".yaml",
-    ".yml",
-    ".toml",
-    ".ini",
-    ".cfg",
-    ".conf",
-    ".csv",
-    ".tsv",
-    ".log",
-    ".xml",
-    ".pdf",
-    ".zip",
-})
-IMAGE_MIME_TO_EXT: dict[str, str] = {
-    "image/png": ".png",
-    "image/jpeg": ".jpg",
-    "image/jpg": ".jpg",
-    "image/gif": ".gif",
-    "image/webp": ".webp",
-    "image/bmp": ".bmp",
-}
-FILE_MIME_TO_EXT: dict[str, str] = {
-    "application/json": ".json",
-    "text/json": ".json",
-    "text/plain": ".txt",
-    "text/markdown": ".md",
-    "text/x-markdown": ".md",
-    "application/yaml": ".yaml",
-    "application/x-yaml": ".yaml",
-    "text/yaml": ".yaml",
-    "text/x-yaml": ".yaml",
-    "application/toml": ".toml",
-    "text/toml": ".toml",
-    "text/csv": ".csv",
-    "text/tab-separated-values": ".tsv",
-    "application/xml": ".xml",
-    "text/xml": ".xml",
-    "application/pdf": ".pdf",
-    "application/zip": ".zip",
-    "application/x-zip-compressed": ".zip",
-}
-_GENERIC_CONTENT_TYPES: frozenset[str] = frozenset({
-    "",
-    "file",
-    "application/octet-stream",
-    "binary/octet-stream",
-})
-_WINDOWS_RESERVED_STEMS: frozenset[str] = frozenset(
-    {"CON", "PRN", "AUX", "NUL"}
-    | {f"COM{i}" for i in range(1, 10)}
-    | {f"LPT{i}" for i in range(1, 10)}
-)
-_INVALID_FILENAME_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f]+')
-_VALID_EXT_RE = re.compile(r"^\.[a-z0-9]{1,12}$")
-
-
-def normalize_content_type(raw_ctype: str) -> str:
-    return (raw_ctype or "").split(";", 1)[0].strip().lower()
-
-
-def format_file_size(size_bytes: int) -> str:
-    size = max(0, int(size_bytes))
-    if size < 1024:
-        return f"{size} B"
-    if size < 1024 * 1024:
-        return f"{size / 1024:.1f} KB"
-    return f"{size / (1024 * 1024):.2f} MB"
-
-
-def extract_content_disposition_filename(header_value: str) -> str:
-    """Extract filename from HTTP Content-Disposition (supports RFC 5987 filename* and filename)."""
-    raw = (header_value or "").strip()
-    if not raw:
-        return ""
-    m_star = re.search(r"filename\*\s*=\s*(?:utf-8|UTF-8)''([^;\r\n]+)", raw)
-    if m_star:
-        return unquote(m_star.group(1).strip().strip('"'))
-    m_quoted = re.search(r'filename\s*=\s*"([^"]+)"', raw, flags=re.IGNORECASE)
-    if m_quoted:
-        return m_quoted.group(1).strip()
-    m_bare = re.search(r"filename\s*=\s*([^;\r\n]+)", raw, flags=re.IGNORECASE)
-    if m_bare:
-        return m_bare.group(1).strip().strip("'\"")
-    return ""
-
-
-def sanitize_inbound_filename(raw_name: str, *, fallback_stem: str = "") -> tuple[str, str]:
-    """Sanitize an untrusted inbound filename against path traversal and Windows reserved chars/names.
-
-    Returns `(safe_stem, normalized_ext)` where `normalized_ext` is lowercased with leading dot or `""`.
-    """
-    text = (raw_name or "").replace("\x00", "").strip()
-    if not text:
-        return fallback_stem, ""
-
-    # Strip any POSIX/Windows directory prefixes; reject pure "." / ".." traversal tokens.
-    parts = [seg for seg in re.split(r"[/\\]+", text) if seg]
-    leaf = parts[-1].strip() if parts else ""
-    if not leaf or leaf in (".", ".."):
-        return fallback_stem, ""
-
-    cleaned = _INVALID_FILENAME_CHARS_RE.sub("_", leaf).strip()
-    # Avoid dotfiles like ".env" being misinterpreted as an extension-only name
-    cleaned = cleaned.lstrip(".")
-    if not cleaned:
-        return fallback_stem, ""
-
-    p = Path(cleaned)
-    raw_ext = p.suffix.lower()
-    if raw_ext and _VALID_EXT_RE.match(raw_ext):
-        stem = p.stem
-        ext = raw_ext
-    else:
-        stem = cleaned
-        ext = ""
-
-    stem = re.sub(r"\s+", " ", stem).strip(" .")
-    stem = re.sub(r"_+", "_", stem).strip("_ .")
-    if len(stem) > 80:
-        stem = stem[:80].rstrip(" ._")
-    if not stem:
-        stem = fallback_stem
-    if stem and stem.upper() in _WINDOWS_RESERVED_STEMS:
-        stem = f"_{stem}"
-    return stem, ext
-
-
-def classify_inbound_attachment(
-    ext: str,
-    content_type: str,
-    allowed_file_exts: frozenset[str] = DEFAULT_ALLOWED_FILE_EXTENSIONS,
-) -> tuple[str | None, str]:
-    """Classify an inbound attachment as `('image', ext)`, `('file', ext)`, or `(None, ext)`.
-
-    When an explicit file extension is present, it is always checked against the allowlists so
-    disallowed executables/binaries cannot bypass validation via spoofed MIME types.
-    """
-    ctype = normalize_content_type(content_type)
-    norm_ext = ext.lower() if ext else ""
-
-    if norm_ext:
-        if norm_ext in IMAGE_EXTENSIONS:
-            return "image", norm_ext
-        if norm_ext in allowed_file_exts:
-            return "file", norm_ext
-        return None, norm_ext
-
-    if ctype in IMAGE_MIME_TO_EXT:
-        return "image", IMAGE_MIME_TO_EXT[ctype]
-    if ctype.startswith("image/"):
-        return "image", ".jpg"
-    if ctype in FILE_MIME_TO_EXT:
-        inferred = FILE_MIME_TO_EXT[ctype]
-        if inferred in allowed_file_exts:
-            return "file", inferred
-    return None, ""
-
-
-def _is_loopback_url(url: str) -> bool:
-    host = (urlsplit(url).hostname or "").lower()
-    return host in ("127.0.0.1", "localhost", "::1")
-
-
-class OutboundFileError(ValueError):
-    """Raised when a local file is not allowed to be sent to QQ (missing, oversized, sensitive, or outside roots)."""
-
-
-def is_sensitive_outbound_path(path: Path) -> bool:
-    """Return True for credentials, private keys, env files and other secrets that must never leave the host."""
-    name = path.name.lower()
-    if any(part.lower() in _SENSITIVE_DIR_NAMES for part in path.parts[:-1]):
-        return True
-    if name in _SENSITIVE_FILE_NAMES:
-        return True
-    if path.suffix.lower() in _SENSITIVE_SUFFIXES:
-        return True
-    if any(name.startswith(prefix) for prefix in _SENSITIVE_NAME_PREFIXES):
-        return True
-    return any(kw in name for kw in _SENSITIVE_NAME_KEYWORDS)
-
-
-def resolve_outbound_file(
-    file_path: str | Path,
-    allowed_roots: list[Path] | list[str],
-    max_bytes: int = DEFAULT_OUTBOUND_MAX_FILE_BYTES,
-) -> Path:
-    """Validate a local file for outbound QQ sending and return its resolved absolute path.
-
-    Enforces: existence, regular file, allowed root directories (after resolving symlinks / `..`),
-    sensitive-file blocklist, and non-empty size within `max_bytes`.
-    """
-    raw = str(file_path or "").strip().strip('"')
-    if not raw:
-        raise OutboundFileError("未提供要发送的文件路径。")
-    try:
-        resolved = Path(raw).expanduser().resolve(strict=True)
-    except (FileNotFoundError, OSError):
-        raise OutboundFileError(f"文件不存在: {raw}") from None
-    if not resolved.is_file():
-        raise OutboundFileError(f"不是普通文件，无法发送: {resolved}")
-
-    if is_sensitive_outbound_path(resolved):
-        raise OutboundFileError(f"出于安全保护，禁止发送敏感文件（凭据/密钥/配置）: {resolved.name}")
-
-    roots: list[Path] = []
-    for r in allowed_roots or []:
-        r_text = str(r or "").strip()
-        if not r_text:
-            continue
-        try:
-            roots.append(Path(r_text).expanduser().resolve())
-        except OSError:
-            continue
-    if not roots:
-        raise OutboundFileError("未配置允许外发文件的目录（qq_official.outbound_allowed_roots）。")
-    if not any(resolved == root or resolved.is_relative_to(root) for root in roots):
-        roots_str = "; ".join(str(r) for r in roots)
-        raise OutboundFileError(f"文件不在允许外发的目录内（{roots_str}），已拦截: {resolved}")
-
-    size = resolved.stat().st_size
-    if size <= 0:
-        raise OutboundFileError(f"文件为空，无法发送: {resolved.name}")
-    limit = max(1024, int(max_bytes or DEFAULT_OUTBOUND_MAX_FILE_BYTES))
-    if size > limit:
-        raise OutboundFileError(
-            f"文件过大（{format_file_size(size)}，上限 {format_file_size(limit)}），已拦截: {resolved.name}"
-        )
-    return resolved
-
-
-def _as_int(value: Any, default: int = 0) -> int:
-    try:
-        return int(float(str(value).strip()))
-    except (TypeError, ValueError):
-        return default
-
-
-def _split_text_chunks(text: str, max_len: int = 1800) -> list[str]:
-    clean = text.strip()
-    if not clean:
-        return []
-    if len(clean) <= max_len:
-        return [clean]
-    chunks: list[str] = []
-    remaining = clean
-    while remaining:
-        if len(remaining) <= max_len:
-            chunks.append(remaining)
-            break
-        cut = remaining.rfind("\n", 0, max_len)
-        if cut < max_len // 2:
-            cut = max_len
-        chunks.append(remaining[:cut].rstrip())
-        remaining = remaining[cut:].lstrip()
-    return [c for c in chunks if c]
-
-
-def _ensure_qq_image_size(image_bytes: bytes, max_bytes: int = 4_200_000) -> tuple[bytes, str]:
-    """Ensure image stays well under QQ Bot's 5MB base64 file_data limit."""
-    if len(image_bytes) <= max_bytes:
-        ext = "png" if image_bytes.startswith(b"\x89PNG") else "jpg"
-        return image_bytes, ext
-    img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
-    for quality in (82, 70, 55):
-        buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=quality, optimize=True)
-        out = buf.getvalue()
-        if len(out) <= max_bytes:
-            return out, "jpg"
-    img.thumbnail((1280, 1280), Image.Resampling.LANCZOS)
-    buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=65, optimize=True)
-    return buf.getvalue(), "jpg"
-
-
-@dataclass
-class InboundAttachment:
-    path: str
-    kind: str  # "image" | "file"
-    filename: str
-    content_type: str = ""
-    size_bytes: int = 0
-
 
 @dataclass
 class OfficialQQMessage:
@@ -393,243 +94,6 @@ class OfficialQQMessage:
 
 
 OfficialMessageHandler = Callable[[OfficialQQMessage], Awaitable[None]]
-
-
-def _longest_common_prefix_len(a: str, b: str) -> int:
-    limit = min(len(a), len(b))
-    i = 0
-    while i < limit and a[i] == b[i]:
-        i += 1
-    return i
-
-
-class C2CStreamSession:
-    """QQ Open Platform native C2C streaming session (`POST /v2/users/{openid}/stream_messages`).
-
-    Mirrors `@tencent-connect/qqbot-nodejs` `StreamSession` + `StreamingController`:
-    - Uses `input_mode="replace"` + `content_type="markdown"` for live in-place typewriter Markdown.
-    - Keeps a single `msg_seq` across all frames of one stream while monotonically incrementing `index` (0, 1, 2...).
-    - Preserves already-sent prefix on replace frames as required by QQ's protocol.
-    - Throttles intermediate updates (default 500ms, min 300ms) and retries rate-limits (429 / 50002).
-    - Sends a terminal `input_state=10` (DONE) frame on `complete()`.
-    """
-
-    def __init__(
-        self,
-        client: QQOfficialBotClient,
-        user_openid: str,
-        *,
-        msg_id: str,
-        event_id: str = "",
-        throttle_ms: int = 500,
-    ) -> None:
-        self.client = client
-        self.user_openid = user_openid
-        self.msg_id = msg_id
-        self.event_id = event_id or msg_id
-        self.throttle_s = max(MIN_STREAM_THROTTLE_MS, int(throttle_ms)) / 1000.0
-
-        self.stream_msg_id: str = ""
-        self.msg_seq: int | None = None
-        self.index: int = 0
-        self.sent_chunk_count: int = 0
-        self.last_sent_text: str = ""
-        self.pending_text: str = ""
-        self.failed: bool = False
-        self.completed: bool = False
-
-        self._last_flush_at: float = 0.0
-        self._flush_lock = asyncio.Lock()
-        self._timer_task: asyncio.Task[None] | None = None
-
-    @property
-    def has_sent_chunks(self) -> bool:
-        return self.sent_chunk_count > 0
-
-    def _align_prefix(self, incoming: str) -> str:
-        """Preserve already-sent prefix as required by QQ replace-mode stream_messages."""
-        if not self.last_sent_text:
-            return incoming
-        if incoming.startswith(self.last_sent_text):
-            return incoming
-        lcp = _longest_common_prefix_len(self.last_sent_text, incoming)
-        extra = incoming[lcp:]
-        return self.last_sent_text + extra
-
-    async def update(self, full_text: str) -> None:
-        """Feed latest cumulative text for live streaming. First non-empty chunk flushes immediately."""
-        if self.completed or self.failed:
-            return
-        candidate = (full_text or "").lstrip()
-        if not candidate:
-            return
-        # Guard against out-of-order async callbacks shrinking already queued cumulative text
-        if self.pending_text and len(candidate) < len(self.pending_text) and self.pending_text.startswith(candidate):
-            return
-        self.pending_text = candidate
-
-        if self._flush_lock.locked():
-            return
-
-        now = time.monotonic()
-        elapsed = now - self._last_flush_at
-        if self.sent_chunk_count == 0 or elapsed >= self.throttle_s:
-            self._cancel_timer()
-            await self._flush(STREAM_INPUT_STATE_GENERATING)
-            return
-
-        if self._timer_task is None or self._timer_task.done():
-            wait = max(0.05, self.throttle_s - elapsed)
-
-            async def _deferred_flush() -> None:
-                try:
-                    await asyncio.sleep(wait)
-                    if not self.completed and not self.failed:
-                        await self._flush(STREAM_INPUT_STATE_GENERATING)
-                except asyncio.CancelledError:
-                    pass
-                except Exception as exc:
-                    logger.debug("QQ stream deferred flush failed: %s", exc)
-
-            self._timer_task = asyncio.create_task(_deferred_flush(), name=f"qq:stream_flush:{self.user_openid[:8]}")
-
-    async def complete(self, final_text: str | None = None) -> bool:
-        """Finalize stream with `input_state=10` (DONE). Returns True if content was delivered via stream."""
-        if self.completed:
-            return self.sent_chunk_count > 0
-        self.completed = True
-        self._cancel_timer()
-
-        # Wait for any in-flight GENERATING HTTP flush to finish so sent_chunk_count is exact
-        async with self._flush_lock:
-            pass
-
-        if final_text and final_text.strip() and not self.failed:
-            cleaned = final_text.strip()
-            if self.sent_chunk_count > 0:
-                self.pending_text = self._align_prefix(cleaned)
-            elif not self.pending_text:
-                self.pending_text = cleaned
-
-        if self.failed:
-            return self.sent_chunk_count > 0
-        if self.sent_chunk_count == 0:
-            # Never opened a bubble on QQ — let caller use normal static/markdown delivery
-            return False
-
-        try:
-            await self._flush(STREAM_INPUT_STATE_DONE)
-        except Exception as exc:
-            logger.warning("QQ stream finalize (DONE) failed for openid=%s: %s", self.user_openid, exc)
-        return self.sent_chunk_count > 0
-
-    def cancel(self) -> None:
-        self.completed = True
-        self._cancel_timer()
-
-    def _cancel_timer(self) -> None:
-        if self._timer_task is not None and not self._timer_task.done():
-            self._timer_task.cancel()
-        self._timer_task = None
-
-    @staticmethod
-    def _is_rate_limit_error(exc: Exception) -> bool:
-        msg = str(exc).lower()
-        return "429" in msg or "50002" in msg or "rate limit" in msg
-
-    @staticmethod
-    def _is_permanent_unsupported_error(exc: Exception) -> bool:
-        msg = str(exc).lower()
-        markers = (
-            "(403)",
-            "(404)",
-            "11253",
-            "privilege",
-            "permission",
-            "not support",
-            "not found",
-            "无权限",
-            "权限",
-        )
-        return any(m in msg for m in markers)
-
-    async def _flush(self, state: int) -> None:
-        async with self._flush_lock:
-            if self.failed:
-                return
-            text = self._align_prefix(self.pending_text) if self.pending_text else self.last_sent_text
-            if not text:
-                return
-            if text == self.last_sent_text and state != STREAM_INPUT_STATE_DONE:
-                return
-
-            if self.msg_seq is None:
-                self.msg_seq = self.client._next_msg_seq(self.msg_id)
-
-            path = f"/v2/users/{self.user_openid}/stream_messages"
-            req: dict[str, Any] = {
-                "input_mode": STREAM_INPUT_MODE_REPLACE,
-                "input_state": state,
-                "content_type": STREAM_CONTENT_TYPE_MARKDOWN,
-                "content_raw": text,
-                "event_id": self.event_id,
-                "msg_id": self.msg_id,
-                "msg_seq": self.msg_seq,
-                "index": self.index,
-            }
-            self.index += 1
-            if self.stream_msg_id:
-                req["stream_msg_id"] = self.stream_msg_id
-
-            last_exc: Exception | None = None
-            for attempt in range(MAX_STREAM_FLUSH_RETRIES + 1):
-                try:
-                    resp = await self.client._post_api(path, req)
-                    if isinstance(resp, dict) and resp.get("id") and not self.stream_msg_id:
-                        self.stream_msg_id = str(resp["id"])
-                    self.last_sent_text = text
-                    self.sent_chunk_count += 1
-                    self._last_flush_at = time.monotonic()
-                    self.client._stream_messages_supported = True
-                    last_exc = None
-                    break
-                except Exception as exc:
-                    last_exc = exc
-                    if self._is_rate_limit_error(exc) and attempt < MAX_STREAM_FLUSH_RETRIES:
-                        delay = 1.0 * (2**attempt)
-                        logger.debug("QQ stream rate limited; retry %d/%d in %.1fs", attempt + 1, MAX_STREAM_FLUSH_RETRIES, delay)
-                        await asyncio.sleep(delay)
-                        req["index"] = self.index
-                        self.index += 1
-                        continue
-                    break
-
-            if last_exc is not None:
-                self.failed = True
-                if self.sent_chunk_count == 0 and self._is_permanent_unsupported_error(last_exc):
-                    self.client._stream_messages_supported = False
-                    logger.info(
-                        "QQ native C2C stream_messages unavailable on this bot (%s); falling back to static replies.",
-                        last_exc,
-                    )
-                else:
-                    logger.warning("QQ stream_messages flush failed (state=%d): %s", state, last_exc)
-                return
-
-        # Trailing flush if newer text arrived while this HTTP flush was in flight
-        if (
-            not self.failed
-            and not self.completed
-            and state != STREAM_INPUT_STATE_DONE
-            and self.pending_text
-            and self.pending_text != self.last_sent_text
-            and (self._timer_task is None or self._timer_task.done())
-        ):
-            now = time.monotonic()
-            if (now - self._last_flush_at) >= self.throttle_s:
-                await self._flush(STREAM_INPUT_STATE_GENERATING)
-            else:
-                await self.update(self.pending_text)
 
 
 class QQOfficialBotClient:

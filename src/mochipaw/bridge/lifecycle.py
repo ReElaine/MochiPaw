@@ -12,7 +12,11 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from mochipaw.bridge.acp_runner import build_subprocess_env, windows_no_window_kwargs
+from mochipaw.bridge.process_utils import (
+    build_subprocess_env,
+    run_subprocess_capture,
+    windows_no_window_kwargs,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -290,56 +294,6 @@ class GitUpdateResult:
     error_output: str = ""
 
 
-async def _run_cmd_capture(
-    cmd: list[str],
-    *,
-    cwd: Path,
-    env: dict[str, str],
-    timeout: float = 60.0,
-) -> tuple[int, str, str]:
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        cwd=str(cwd),
-        env=env,
-        stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        **windows_no_window_kwargs(),
-    )
-    try:
-        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-    except asyncio.TimeoutError:
-        if os.name == "nt" and proc.pid:
-            try:
-                killer = await asyncio.create_subprocess_exec(
-                    "taskkill",
-                    "/F",
-                    "/T",
-                    "/PID",
-                    str(proc.pid),
-                    stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.DEVNULL,
-                    **windows_no_window_kwargs(),
-                )
-                await asyncio.wait_for(killer.wait(), timeout=8.0)
-            except Exception:
-                pass
-        try:
-            proc.kill()
-        except Exception:
-            pass
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=5.0)
-        except Exception:
-            pass
-        return 124, "", f"命令执行超时（>{timeout:.0f}s）：{' '.join(cmd)}"
-    return (
-        proc.returncode or 0,
-        stdout_b.decode("utf-8", errors="replace").strip(),
-        stderr_b.decode("utf-8", errors="replace").strip(),
-    )
-
-
 async def run_git_pull_ff_only(
     repo_dir: Path | str,
     *,
@@ -354,7 +308,7 @@ async def run_git_pull_ff_only(
     env = _build_git_env(proxy_url=proxy_url)
 
     # 1. Refuse if tracked files have uncommitted local modifications
-    rc_st, out_st, err_st = await _run_cmd_capture(
+    rc_st, out_st, err_st = await run_subprocess_capture(
         ["git", "status", "--porcelain", "--untracked-files=no"],
         cwd=root,
         env=env,
@@ -372,7 +326,7 @@ async def run_git_pull_ff_only(
     old_commit, old_oneline = get_git_head_info(root)
 
     # 2. Fast-forward only pull
-    rc_pull, out_pull, err_pull = await _run_cmd_capture(
+    rc_pull, out_pull, err_pull = await run_subprocess_capture(
         ["git", "pull", "--ff-only"],
         cwd=root,
         env=env,
@@ -403,7 +357,7 @@ async def run_git_pull_ff_only(
     changed_files: list[str] = []
     commits_summary = ""
     if old_commit and old_commit != "unknown":
-        rc_diff, out_diff, _ = await _run_cmd_capture(
+        rc_diff, out_diff, _ = await run_subprocess_capture(
             ["git", "diff", "--name-only", f"{old_commit}..{new_commit}"],
             cwd=root,
             env=env,
@@ -412,7 +366,7 @@ async def run_git_pull_ff_only(
         if rc_diff == 0 and out_diff:
             changed_files = [ln.strip() for ln in out_diff.splitlines() if ln.strip()]
 
-        rc_log, out_log, _ = await _run_cmd_capture(
+        rc_log, out_log, _ = await run_subprocess_capture(
             ["git", "log", "--oneline", "-n", "10", f"{old_commit}..{new_commit}"],
             cwd=root,
             env=env,
@@ -446,7 +400,7 @@ async def sync_dependencies_if_needed(
     if not uv_bin:
         return False, "检测到依赖清单（pyproject.toml / uv.lock）变更，本机未找到 uv，请按需手动同步依赖。"
     env = _build_git_env(proxy_url=proxy_url)
-    rc, out, err = await _run_cmd_capture([uv_bin, "sync", "--no-dev"], cwd=root, env=env, timeout=timeout)
+    rc, out, err = await run_subprocess_capture([uv_bin, "sync", "--no-dev"], cwd=root, env=env, timeout=timeout)
     if rc == 0:
         return True, "依赖清单已通过 uv sync 自动同步完成。"
     detail = (err or out or f"exit={rc}")[:240]

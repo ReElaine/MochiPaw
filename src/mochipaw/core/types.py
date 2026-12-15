@@ -45,10 +45,3 @@ class SessionContext:
     async def notify(self, text: str, images: list[ImageAttachment] | None = None) -> None:
         if self.notify_callback is not None:
             await self.notify_callback(text, images or [])
-
-
-@dataclass
-class AgentReply:
-    text: str
-    images: list[ImageAttachment] = field(default_factory=list)
-    tool_calls_used: int = 0

@@ -14,7 +14,7 @@ class ConfigTests(unittest.TestCase):
             root = Path(td)
             dotenv = root / ".env"
             dotenv.write_text(
-                'TEST_LLM_KEY="sk-demo-12345"\nTEST_OB_TOKEN=secret-token-xyz\n',
+                'TEST_QQ_APP_ID="102030405"\nTEST_QQ_SECRET=secret-qq-xyz\n',
                 encoding="utf-8",
             )
             cfg_file = root / "config.yaml"
@@ -22,16 +22,16 @@ class ConfigTests(unittest.TestCase):
                 """
 llm:
   base_url: "https://example.com/v1"
-  api_key: "${TEST_LLM_KEY}"
-  model: "gpt-4o-mini"
-  max_tool_steps: 9
+  vision_max_width: 960
+  vision_jpeg_quality: 82
 onebot:
   host: "127.0.0.1"
   port: 9091
-  ws_path: "/ob/ws"
-  access_token: "${TEST_OB_TOKEN}"
-  allowed_users: ["10001", 10002]
-  allowed_groups: [20001]
+qq_official:
+  app_id: "${TEST_QQ_APP_ID}"
+  client_secret: "${TEST_QQ_SECRET}"
+  sandbox: true
+  allowed_openids: ["USER_OPENID_1"]
 arknights:
   maa_dir: "D:\\\\MAA"
   mock_mode: true
@@ -42,20 +42,21 @@ runtime:
                 % (str(root / "data").replace("\\", "\\\\"), str(root / "shots").replace("\\", "\\\\")),
                 encoding="utf-8",
             )
-            os.environ.pop("TEST_LLM_KEY", None)
-            os.environ.pop("TEST_OB_TOKEN", None)
+            os.environ.pop("TEST_QQ_APP_ID", None)
+            os.environ.pop("TEST_QQ_SECRET", None)
             try:
                 cfg = load_config(cfg_file, dotenv_path=dotenv)
                 cfg.ensure_directories()
             finally:
-                os.environ.pop("TEST_LLM_KEY", None)
-                os.environ.pop("TEST_OB_TOKEN", None)
+                os.environ.pop("TEST_QQ_APP_ID", None)
+                os.environ.pop("TEST_QQ_SECRET", None)
 
-            self.assertEqual(cfg.llm.api_key, "sk-demo-12345")
-            self.assertEqual(cfg.llm.max_tool_steps, 9)
-            self.assertEqual(cfg.onebot.access_token, "secret-token-xyz")
-            self.assertEqual(cfg.onebot.allowed_users, [10001, 10002])
-            self.assertEqual(cfg.onebot.allowed_groups, [20001])
+            self.assertEqual(cfg.qq_official.app_id, "102030405")
+            self.assertEqual(cfg.qq_official.client_secret, "secret-qq-xyz")
+            self.assertTrue(cfg.qq_official.sandbox)
+            self.assertEqual(cfg.qq_official.allowed_openids, ["USER_OPENID_1"])
+            self.assertEqual(cfg.runtime.vision_max_width, 960)
+            self.assertEqual(cfg.runtime.vision_jpeg_quality, 82)
             self.assertTrue(cfg.arknights.mock_mode)
             self.assertTrue((root / "data").is_dir())
             self.assertTrue((root / "shots").is_dir())

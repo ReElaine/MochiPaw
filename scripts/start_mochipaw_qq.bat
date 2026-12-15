@@ -9,9 +9,9 @@ if not exist ".venv\Scripts\python.exe" (
 )
 
 echo ============================================================
-echo   MochiPaw x ACP Agent (AGY / DSH) + QQ Official Bot
+echo   MochiPaw x Agent CLI (AGY / DSH / Codex) + QQ Official Bot
 echo ============================================================
-echo [1/2] Syncing AGY plugin (skipped automatically when backend=dsh)...
+echo [1/2] Syncing AGY plugin (skipped automatically when backend is not agy)...
 ".venv\Scripts\python.exe" -m mochipaw install-agy-plugin -c config.yaml --only-when-agy
 if errorlevel 1 (
     echo [WARN] Plugin install returned non-zero; continuing startup...

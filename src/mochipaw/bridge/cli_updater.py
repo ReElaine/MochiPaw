@@ -13,15 +13,10 @@ from urllib.parse import urlparse
 
 import httpx
 
-from mochipaw.bridge.acp_runner import (
-    build_subprocess_env,
-    resolve_agy_binary,
-    resolve_codex_base_command,
-    resolve_dsh_base_command,
-    windows_no_window_kwargs,
-)
-from mochipaw.bridge.codex_app_server import detect_codex_install_kind
+from mochipaw.bridge.agy_transcript import resolve_agy_binary, resolve_dsh_base_command
+from mochipaw.bridge.codex_app_server import detect_codex_install_kind, resolve_codex_base_command
 from mochipaw.bridge.lifecycle import _build_git_env, find_git_repo_root, get_git_head_info
+from mochipaw.bridge.process_utils import build_subprocess_env, run_subprocess_capture, windows_no_window_kwargs
 from mochipaw.config import AcpBridgeConfig
 
 logger = logging.getLogger(__name__)
@@ -196,56 +191,6 @@ def _is_command_available(argv: list[str]) -> bool:
     return True
 
 
-async def _run_subprocess_capture(
-    cmd: list[str],
-    *,
-    cwd: Path | None = None,
-    env: dict[str, str] | None = None,
-    timeout: float = 30.0,
-) -> tuple[int, str, str]:
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        cwd=str(cwd) if cwd is not None else None,
-        env=env,
-        stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        **windows_no_window_kwargs(),
-    )
-    try:
-        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-    except asyncio.TimeoutError:
-        if os.name == "nt" and proc.pid:
-            try:
-                killer = await asyncio.create_subprocess_exec(
-                    "taskkill",
-                    "/F",
-                    "/T",
-                    "/PID",
-                    str(proc.pid),
-                    stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.DEVNULL,
-                    **windows_no_window_kwargs(),
-                )
-                await asyncio.wait_for(killer.wait(), timeout=8.0)
-            except Exception:
-                pass
-        try:
-            proc.kill()
-        except Exception:
-            pass
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=5.0)
-        except Exception:
-            pass
-        return 124, "", f"命令执行超时（>{timeout:.0f}s）：{' '.join(cmd)}"
-    return (
-        int(proc.returncode or 0),
-        stdout_b.decode("utf-8", errors="replace").strip(),
-        stderr_b.decode("utf-8", errors="replace").strip(),
-    )
-
-
 async def _http_get_text(
     url: str,
     *,
@@ -285,7 +230,7 @@ async def check_agy_update(
     local_err = ""
     if installed:
         try:
-            rc, out, err = await _run_subprocess_capture([*cmd_base, "--version"], env=env, timeout=12.0)
+            rc, out, err = await run_subprocess_capture([*cmd_base, "--version"], env=env, timeout=12.0)
             local_ver = extract_version_string(out or err)
             if rc != 0 and not local_ver:
                 local_err = (err or out or f"exit={rc}")[:200]
@@ -345,7 +290,7 @@ async def check_dsh_update(
     local_err = ""
     if installed:
         try:
-            rc, out, err = await _run_subprocess_capture([*cmd_base, "--version"], env=env, timeout=12.0)
+            rc, out, err = await run_subprocess_capture([*cmd_base, "--version"], env=env, timeout=12.0)
             local_ver = extract_version_string(out or err)
             if rc != 0 and not local_ver:
                 local_err = (err or out or f"exit={rc}")[:200]
@@ -357,7 +302,7 @@ async def check_dsh_update(
     npm_cmd = list(npm_cmd_override) if npm_cmd_override else resolve_npm_command()
     if _is_command_available(npm_cmd):
         try:
-            rc_n, out_n, err_n = await _run_subprocess_capture(
+            rc_n, out_n, err_n = await run_subprocess_capture(
                 [*npm_cmd, "view", package_name, "dist-tags", "--json"],
                 env=env,
                 timeout=timeout,
@@ -433,7 +378,7 @@ async def check_codex_update(
     local_err = ""
     if installed:
         try:
-            rc, out, err = await _run_subprocess_capture([*cmd_base, "--version"], env=env, timeout=12.0)
+            rc, out, err = await run_subprocess_capture([*cmd_base, "--version"], env=env, timeout=12.0)
             local_ver = extract_version_string(out or err)
             if rc != 0 and not local_ver:
                 local_err = (err or out or f"exit={rc}")[:200]
@@ -445,7 +390,7 @@ async def check_codex_update(
     npm_cmd = list(npm_cmd_override) if npm_cmd_override else resolve_npm_command()
     if _is_command_available(npm_cmd):
         try:
-            rc_n, out_n, err_n = await _run_subprocess_capture(
+            rc_n, out_n, err_n = await run_subprocess_capture(
                 [*npm_cmd, "view", package_name, "dist-tags", "--json"],
                 env=env,
                 timeout=timeout,
@@ -519,7 +464,7 @@ async def check_repo_update(
     local_short, oneline = get_git_head_info(root)
     env = _build_git_env(proxy_url=proxy_url)
 
-    rc_head, local_full, err_head = await _run_subprocess_capture(
+    rc_head, local_full, err_head = await run_subprocess_capture(
         ["git", "-C", str(root), "rev-parse", "HEAD"],
         cwd=root,
         env=env,
@@ -528,7 +473,7 @@ async def check_repo_update(
     if rc_head != 0 or not local_full:
         return {"ok": False, "local_short": local_short, "oneline": oneline, "has_update": None, "error": err_head}
 
-    rc_up, upstream_full, _ = await _run_subprocess_capture(
+    rc_up, upstream_full, _ = await run_subprocess_capture(
         ["git", "-C", str(root), "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
         cwd=root,
         env=env,
@@ -541,7 +486,7 @@ async def check_repo_update(
         remote_name = "origin"
         remote_ref = "HEAD"
 
-    rc_ls, out_ls, err_ls = await _run_subprocess_capture(
+    rc_ls, out_ls, err_ls = await run_subprocess_capture(
         ["git", "-C", str(root), "ls-remote", remote_name, remote_ref],
         cwd=root,
         env=env,
@@ -584,10 +529,10 @@ async def update_agy_cli(
         )
 
     env = build_subprocess_env(proxy_url=config.proxy_url)
-    _, old_out, old_err = await _run_subprocess_capture([*cmd_base, "--version"], env=env, timeout=12.0)
+    _, old_out, old_err = await run_subprocess_capture([*cmd_base, "--version"], env=env, timeout=12.0)
     old_ver = extract_version_string(old_out or old_err)
 
-    rc, out, err = await _run_subprocess_capture([*cmd_base, "update"], env=env, timeout=timeout)
+    rc, out, err = await run_subprocess_capture([*cmd_base, "update"], env=env, timeout=timeout)
     combined = "\n".join(x for x in (out, err) if x).strip()
     if rc != 0:
         return CliUpdateResult(
@@ -599,7 +544,7 @@ async def update_agy_cli(
             error=combined[:400] or f"agy update exited with code {rc}",
         )
 
-    _, new_out, new_err = await _run_subprocess_capture([*cmd_base, "--version"], env=env, timeout=12.0)
+    _, new_out, new_err = await run_subprocess_capture([*cmd_base, "--version"], env=env, timeout=12.0)
     new_ver = extract_version_string(new_out or new_err) or old_ver
     changed = bool(old_ver and new_ver and compare_versions(old_ver, new_ver) != 0)
     if not changed and any(tok in combined.lower() for tok in ("updated", "upgraded", "installed")):
@@ -629,7 +574,7 @@ async def update_dsh_cli(
 
     old_ver = ""
     if _is_command_available(cmd_base):
-        _, old_out, old_err = await _run_subprocess_capture([*cmd_base, "--version"], env=env, timeout=12.0)
+        _, old_out, old_err = await run_subprocess_capture([*cmd_base, "--version"], env=env, timeout=12.0)
         old_ver = extract_version_string(old_out or old_err)
 
     npm_cmd = list(npm_cmd_override) if npm_cmd_override else resolve_npm_command()
@@ -643,7 +588,7 @@ async def update_dsh_cli(
         )
 
     spec = f"{package_name}@{tag}" if tag else package_name
-    rc, out, err = await _run_subprocess_capture([*npm_cmd, "install", "-g", spec], env=env, timeout=timeout)
+    rc, out, err = await run_subprocess_capture([*npm_cmd, "install", "-g", spec], env=env, timeout=timeout)
     combined = "\n".join(x for x in (out, err) if x).strip()
     if rc != 0:
         return CliUpdateResult(
@@ -658,7 +603,7 @@ async def update_dsh_cli(
     post_cmd = list(dsh_cmd_override) if dsh_cmd_override else resolve_dsh_base_command(config.dsh_bin)
     new_ver = ""
     if _is_command_available(post_cmd):
-        _, new_out, new_err = await _run_subprocess_capture([*post_cmd, "--version"], env=env, timeout=12.0)
+        _, new_out, new_err = await run_subprocess_capture([*post_cmd, "--version"], env=env, timeout=12.0)
         new_ver = extract_version_string(new_out or new_err)
 
     changed = (not old_ver and bool(new_ver)) or bool(
@@ -690,7 +635,7 @@ async def update_codex_cli(
     old_ver = ""
     if installed:
         try:
-            _, old_out, old_err = await _run_subprocess_capture([*cmd_base, "--version"], env=env, timeout=12.0)
+            _, old_out, old_err = await run_subprocess_capture([*cmd_base, "--version"], env=env, timeout=12.0)
             old_ver = extract_version_string(old_out or old_err)
         except Exception:
             old_ver = ""
@@ -717,7 +662,7 @@ async def update_codex_cli(
         )
 
     spec = f"{package_name}@{tag}" if tag else package_name
-    rc, out, err = await _run_subprocess_capture([*npm_cmd, "install", "-g", spec], env=env, timeout=timeout)
+    rc, out, err = await run_subprocess_capture([*npm_cmd, "install", "-g", spec], env=env, timeout=timeout)
     combined = "\n".join(x for x in (out, err) if x).strip()
     if rc != 0:
         return CliUpdateResult(
@@ -732,7 +677,7 @@ async def update_codex_cli(
     post_cmd = list(codex_cmd_override) if codex_cmd_override else resolve_codex_base_command(config.codex_bin)
     new_ver = ""
     if _is_command_available(post_cmd):
-        _, new_out, new_err = await _run_subprocess_capture([*post_cmd, "--version"], env=env, timeout=12.0)
+        _, new_out, new_err = await run_subprocess_capture([*post_cmd, "--version"], env=env, timeout=12.0)
         new_ver = extract_version_string(new_out or new_err)
 
     changed = (not old_ver and bool(new_ver)) or bool(

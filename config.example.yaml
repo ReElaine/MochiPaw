@@ -2,46 +2,6 @@
 # 请复制为 config.yaml 并按你的宿主机环境修改路径与密钥。
 # 支持使用 ${ENV_NAME} 或 ${ENV_NAME:-default} 从环境变量（或 .env 文件）注入敏感配置。
 
-llm:
-  # OpenAI 兼容接口地址（例如 OpenAI / DeepSeek / OpenRouter / 自建中转）
-  base_url: "https://api.openai.com/v1"
-  api_key: "${LLM_API_KEY}"
-  # 推荐使用支持视觉（多模态图片输入）和 Tool Calling 的模型，如 gpt-4o / gpt-4.1 / gemini-2.5-pro / claude-sonnet-4 等
-  model: "gpt-4o"
-  temperature: 0.2
-  max_tokens: 4096
-  timeout_seconds: 90
-  # 单次对话最多连续调用几轮工具（防止死循环烧 Token）
-  max_tool_steps: 15
-  # 上下文中最多保留几条近期历史消息、以及最多保留几张截图（防 Token 爆炸）
-  max_history_messages: 30
-  max_images_in_context: 2
-  # 视觉模型识图尺寸与压缩质量
-  vision_max_width: 1280
-  vision_jpeg_quality: 75
-  # 可选：自定义人设/额外系统提示词
-  system_prompt_extra: ""
-
-onebot:
-  # OneBot v11 反向 WebSocket 服务端监听地址（NapCat / Lagrange / LLOneBot 主动连过来）
-  host: "127.0.0.1"
-  port: 8080
-  ws_path: "/onebot/v11/ws"
-  # 务必设置强随机 Token，与 QQ 协议端配置一致；留空则不校验（仅限纯本机测试）
-  access_token: "${ONEBOT_ACCESS_TOKEN:-}"
-  # 允许控制机器人的 QQ 号白名单（强烈建议填写你自己的 QQ 号；留空将拒绝所有人以防误操作！）
-  allowed_users:
-    - 123456789
-  # 允许响应的 QQ 群白名单（留空则仅允许私聊）
-  allowed_groups: []
-  # 群聊中是否需要 @机器人 或使用触发前缀才回复
-  group_require_at: true
-  command_prefixes:
-    - "/"
-    - "!"
-  # 自动推图/推进度通知的默认接收对象（如不填则推给触发任务的对应会话）
-  notify_user_id: null
-
 emulator:
   # MuMu 12 路径（以下为常见默认路径，按实际安装位置修改）
   mumu_manager_path: "C:\\Program Files\\Netease\\MuMu\\nx_main\\MuMuManager.exe"
@@ -96,6 +56,9 @@ runtime:
   data_dir: "data"
   screenshot_dir: "data\\screenshots"
   log_level: "INFO"
+  # 按需看图（include_image=True）与外发截图压缩尺寸和 JPEG 质量
+  vision_max_width: 1280
+  vision_jpeg_quality: 75
 
 # 官方 QQ 机器人（WebSocket 私聊 C2C 模式，配合 mochipaw acp-qq 使用）
 qq_official:
@@ -149,7 +112,7 @@ acp_bridge:
   codex_sandbox: "workspace-write"
   # Codex App Server 审批策略："never"（推荐，搭配本地 MCP）| "on-request" | "on-failure" | "untrusted"
   codex_approval_policy: "never"
-  # AGY 通信协议："acp"（默认，支持随时中途插话引导、不重启热切模型与快速取消）或 "stream-json"；DSH 后端固定使用标准 ACP
+  # AGY 通信协议（固定使用标准 ACP，支持随时中途插话引导、不重启热切模型与快速取消）
   protocol: "acp"
   # Agent 启动时的工作目录（建议设为 MochiPaw 项目根目录）
   workdir: "."

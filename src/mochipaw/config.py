@@ -50,35 +50,6 @@ def _expand_env(value: Any) -> Any:
 
 
 @dataclass
-class LLMConfig:
-    base_url: str = "https://api.openai.com/v1"
-    api_key: str = ""
-    model: str = "gpt-4o"
-    temperature: float = 0.2
-    max_tokens: int = 4096
-    timeout_seconds: float = 90.0
-    max_tool_steps: int = 15
-    max_history_messages: int = 30
-    max_images_in_context: int = 2
-    vision_max_width: int = 1280
-    vision_jpeg_quality: int = 75
-    system_prompt_extra: str = ""
-
-
-@dataclass
-class OneBotConfig:
-    host: str = "127.0.0.1"
-    port: int = 8080
-    ws_path: str = "/onebot/v11/ws"
-    access_token: str = ""
-    allowed_users: list[int] = field(default_factory=list)
-    allowed_groups: list[int] = field(default_factory=list)
-    group_require_at: bool = True
-    command_prefixes: list[str] = field(default_factory=lambda: ["/", "!"])
-    notify_user_id: int | None = None
-
-
-@dataclass
 class EmulatorConfig:
     mumu_manager_path: str = r"C:\Program Files\Netease\MuMu\nx_main\MuMuManager.exe"
     mumu_main_path: str = r"C:\Program Files\Netease\MuMu\nx_main\MuMuNxMain.exe"
@@ -144,7 +115,7 @@ class AcpBridgeConfig:
     codex_bin: str = "codex"
     codex_sandbox: str = "workspace-write"  # "read-only" | "workspace-write" | "danger-full-access"
     codex_approval_policy: str = "never"  # "never" | "on-request" | "on-failure" | "untrusted"
-    protocol: str = "acp"  # "acp" (live mid-turn steering + hot model switch) or "stream-json"
+    protocol: str = "acp"  # "acp" (live mid-turn steering + hot model switch)
     workdir: str = "."
     proxy_url: str = "auto"  # "auto" (read Windows system proxy), explicit URL, or "none"
     model: str = ""
@@ -180,12 +151,12 @@ class RuntimeConfig:
     data_dir: str = "data"
     screenshot_dir: str = r"data\screenshots"
     log_level: str = "INFO"
+    vision_max_width: int = 1280
+    vision_jpeg_quality: int = 75
 
 
 @dataclass(init=False)
 class AppConfig:
-    llm: LLMConfig = field(default_factory=LLMConfig)
-    onebot: OneBotConfig = field(default_factory=OneBotConfig)
     qq_official: QQOfficialConfig = field(default_factory=QQOfficialConfig)
     acp_bridge: AcpBridgeConfig = field(default_factory=AcpBridgeConfig)
     emulator: EmulatorConfig = field(default_factory=EmulatorConfig)
@@ -194,8 +165,6 @@ class AppConfig:
 
     def __init__(
         self,
-        llm: LLMConfig | None = None,
-        onebot: OneBotConfig | None = None,
         qq_official: QQOfficialConfig | None = None,
         acp_bridge: AcpBridgeConfig | None = None,
         emulator: EmulatorConfig | None = None,
@@ -204,8 +173,6 @@ class AppConfig:
         *,
         agy_bridge: AcpBridgeConfig | None = None,
     ) -> None:
-        self.llm = llm if llm is not None else LLMConfig()
-        self.onebot = onebot if onebot is not None else OneBotConfig()
         self.qq_official = qq_official if qq_official is not None else QQOfficialConfig()
         if acp_bridge is not None:
             self.acp_bridge = acp_bridge
@@ -258,14 +225,6 @@ def load_config(
 
     raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     expanded = _expand_env(raw)
-
-    onebot_raw = dict(expanded.get("onebot") or {})
-    if "allowed_users" in onebot_raw and onebot_raw["allowed_users"] is not None:
-        onebot_raw["allowed_users"] = [int(u) for u in onebot_raw["allowed_users"]]
-    if "allowed_groups" in onebot_raw and onebot_raw["allowed_groups"] is not None:
-        onebot_raw["allowed_groups"] = [int(g) for g in onebot_raw["allowed_groups"]]
-    if onebot_raw.get("notify_user_id") is not None:
-        onebot_raw["notify_user_id"] = int(onebot_raw["notify_user_id"])
 
     qq_raw = dict(expanded.get("qq_official") or {})
     if "allowed_openids" in qq_raw and qq_raw["allowed_openids"] is not None:
@@ -362,13 +321,19 @@ def load_config(
         if secret_key in ark_raw and ark_raw[secret_key] is not None:
             ark_raw[secret_key] = str(ark_raw[secret_key]).strip()
 
+    runtime_raw = dict(expanded.get("runtime") or {})
+    legacy_llm_raw = expanded.get("llm")
+    if isinstance(legacy_llm_raw, dict):
+        if "vision_max_width" not in runtime_raw and legacy_llm_raw.get("vision_max_width") is not None:
+            runtime_raw["vision_max_width"] = int(legacy_llm_raw["vision_max_width"])
+        if "vision_jpeg_quality" not in runtime_raw and legacy_llm_raw.get("vision_jpeg_quality") is not None:
+            runtime_raw["vision_jpeg_quality"] = int(legacy_llm_raw["vision_jpeg_quality"])
+
     cfg = AppConfig(
-        llm=_construct(LLMConfig, expanded.get("llm")),
-        onebot=_construct(OneBotConfig, onebot_raw),
         qq_official=_construct(QQOfficialConfig, qq_raw),
         acp_bridge=_construct(AcpBridgeConfig, bridge_raw),
         emulator=_construct(EmulatorConfig, expanded.get("emulator")),
         arknights=_construct(ArknightsConfig, ark_raw),
-        runtime=_construct(RuntimeConfig, expanded.get("runtime")),
+        runtime=_construct(RuntimeConfig, runtime_raw),
     )
     return cfg

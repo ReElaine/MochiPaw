@@ -9,10 +9,8 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
-from mochipaw.bot.onebot_v11 import IncomingQQMessage, OneBotV11Server, download_qq_images
-from mochipaw.bot.router import MessageRouter
 from mochipaw.bridge.acp_runner import resolve_agy_binary, resolve_codex_base_command, resolve_dsh_command
 from mochipaw.bridge.lifecycle import (
     ENV_SUPERVISED,
@@ -23,146 +21,28 @@ from mochipaw.bridge.lifecycle import (
 from mochipaw.bridge.plugin_installer import install_agy_plugin
 from mochipaw.bridge.service import AcpQQBridgeService
 from mochipaw.config import AppConfig, load_config
-from mochipaw.core.agent import GameAgent
 from mochipaw.core.registry import ToolRegistry
 from mochipaw.core.task_manager import TaskManager
-from mochipaw.core.types import ImageAttachment, SessionContext
 from mochipaw.games.arknights.plugin import ArknightsPlugin
-from mochipaw.llm.openai_client import OpenAICompatClient
 from mochipaw.mcp.server import MCPProtocolHandler, StreamableHTTPMCPServer, run_stdio_server
 
 logger = logging.getLogger(__name__)
 
 
-def build_application(
-    config: AppConfig,
-    *,
-    config_path: Path | str = "config.yaml",
-    on_restart_requested: Callable[[], None] | None = None,
-) -> tuple[MessageRouter, ToolRegistry, TaskManager]:
+def build_registry(config: AppConfig) -> tuple[ToolRegistry, TaskManager]:
     config.ensure_directories()
     registry = ToolRegistry()
     task_manager = TaskManager()
 
-    ark_plugin: ArknightsPlugin | None = None
     if config.arknights.enabled:
         ark_plugin = ArknightsPlugin(config=config, task_manager=task_manager)
         registry.register_plugin(ark_plugin)
 
-    llm_client = OpenAICompatClient(config.llm)
-    agent = GameAgent(llm_config=config.llm, llm_client=llm_client, registry=registry)
-    router = MessageRouter(
-        config=config,
-        agent=agent,
-        registry=registry,
-        task_manager=task_manager,
-        arknights_plugin=ark_plugin,
-        config_path=config_path,
-        on_restart_requested=on_restart_requested,
-    )
-    return router, registry, task_manager
-
-
-async def run_server(config: AppConfig, config_path: Path | str = "config.yaml") -> int:
-    stop_event = asyncio.Event()
-    restart_flag = {"requested": False}
-
-    def _on_restart() -> None:
-        restart_flag["requested"] = True
-        stop_event.set()
-
-    router, registry, task_manager = build_application(
-        config,
-        config_path=config_path,
-        on_restart_requested=_on_restart,
-    )
-    await registry.startup_all()
-
-    server_ref: list[OneBotV11Server] = []
-
-    async def _on_qq_message(msg: IncomingQQMessage) -> None:
-        server = server_ref[0]
-        logger.info(
-            "QQ [%s] from user=%s group=%s: %s",
-            msg.message_type,
-            msg.user_id,
-            msg.group_id,
-            msg.text[:120],
-        )
-
-        async def _notify(text: str, images: list[ImageAttachment]) -> None:
-            try:
-                await server.send_reply(msg, text, images=images)
-            except Exception as exc:
-                logger.warning("Failed to push notification to %s: %s", msg.session_id, exc)
-
-        ctx = SessionContext(
-            session_id=msg.session_id,
-            user_id=msg.user_id,
-            group_id=msg.group_id,
-            notify_callback=_notify,
-        )
-        user_images = await download_qq_images(msg.image_urls) if msg.image_urls else []
-        reply = await router.process(msg.text, ctx, user_images=user_images)
-        await server.send_reply(msg, reply.text, images=reply.images)
-
-    server = OneBotV11Server(config=config.onebot, on_message=_on_qq_message)
-    server_ref.append(server)
-    await server.start()
-
-    try:
-        await stop_event.wait()
-    except (KeyboardInterrupt, asyncio.CancelledError):
-        logger.info("Shutting down MochiPaw server...")
-    finally:
-        await task_manager.shutdown()
-        await server.stop()
-        await registry.shutdown_all()
-
-    if restart_flag["requested"]:
-        return EXIT_CODE_RESTART
-    return 0
-
-
-async def run_cli(config: AppConfig) -> None:
-    router, registry, task_manager = build_application(config)
-    await registry.startup_all()
-
-    async def _notify(text: str, images: list[ImageAttachment]) -> None:
-        img_note = f" [附带 {len(images)} 张截图]" if images else ""
-        print(f"\n[后台推送] {text}{img_note}\n你> ", end="", flush=True)
-
-    ctx = SessionContext(session_id="cli:local", user_id=0, notify_callback=_notify)
-    print("MochiPaw 本地交互调试端已启动（输入 /help 查看指令，输入 exit 退出）。")
-
-    try:
-        while True:
-            try:
-                user_text = await asyncio.to_thread(input, "你> ")
-            except EOFError:
-                break
-            if user_text.strip().lower() in ("exit", "quit"):
-                break
-            if not user_text.strip():
-                continue
-            reply = await router.process(user_text, ctx)
-            img_note = f" [附带 {len(reply.images)} 张截图]" if reply.images else ""
-            print(f"AI> {reply.text}{img_note}")
-    except KeyboardInterrupt:
-        pass
-    finally:
-        await task_manager.shutdown()
-        await registry.shutdown_all()
+    return registry, task_manager
 
 
 def run_check(config: AppConfig) -> int:
     print("=== MochiPaw 环境自检 ===")
-    print(f"LLM Base URL : {config.llm.base_url}")
-    print(f"LLM Model    : {config.llm.model}")
-    print(f"LLM API Key  : {'已配置' if config.llm.api_key else '未配置（请在 config.yaml 或 .env 设置 LLM_API_KEY）'}")
-    print(f"OneBot WS    : ws://{config.onebot.host}:{config.onebot.port}{config.onebot.ws_path}")
-    print(f"Access Token : {'已配置' if config.onebot.access_token else '未配置（建议设置强随机 Token）'}")
-    print(f"QQ 白名单    : users={config.onebot.allowed_users}, groups={config.onebot.allowed_groups}")
     print(f"QQ 官方 Bot  : app_id={'已配置' if config.qq_official.app_id else '未配置'}, sandbox={config.qq_official.sandbox}, allowed_openids={config.qq_official.allowed_openids}")
     backend = (config.acp_bridge.backend or "agy").strip().lower() or "agy"
     print(f"默认 ACP 后端: {backend}")
@@ -197,7 +77,7 @@ def run_check(config: AppConfig) -> int:
         status = "OK" if exists else "缺失（无模拟器环境测试可加 --mock）"
         print(f"  - {label:18s}: {status} ({path})")
 
-    _, registry, _ = build_application(config)
+    registry, _ = build_registry(config)
     print(f"已加载插件   : {[p.name for p in registry.plugins]}")
     print(f"已注册工具   : {len(registry.list_tool_names())} 个 -> {', '.join(registry.list_tool_names())}")
     return 0
@@ -211,7 +91,7 @@ async def run_mcp(
     path: str = "/mcp",
     token: str = "",
 ) -> None:
-    _, registry, task_manager = build_application(config)
+    registry, task_manager = build_registry(config)
     await registry.startup_all()
     handler = MCPProtocolHandler(registry=registry)
 
@@ -415,12 +295,12 @@ def main(argv: list[str] | None = None) -> int:
                 pass
     parser = argparse.ArgumentParser(
         prog="mochipaw",
-        description="MochiPaw — 通用游戏自动化 MCP Server、Agent CLI (AGY / DSH / Codex) × 官方 QQ Bot 桥接与 OneBot v11 助手",
+        description="MochiPaw — 通用游戏自动化 MCP Server & Agent CLI (AGY / DSH / Codex) × 官方 QQ Bot 桥接",
     )
     parser.add_argument(
         "command",
-        choices=["mcp", "acp-qq", "agy-qq", "install-agy-plugin", "serve", "cli", "check"],
-        help="acp-qq (兼容别名 agy-qq): 启动常驻官方 QQ Bot + 本地 HTTP MCP + 通用 Agent 桥接 (AGY/DSH/Codex); install-agy-plugin: 安装 AGY 插件并写入 CLI MCP 权限; mcp: 启动通用 MCP Server; serve: 独立 OneBot v11; cli: 本地调试; check: 环境自检",
+        choices=["mcp", "acp-qq", "agy-qq", "install-agy-plugin", "check"],
+        help="acp-qq (兼容别名 agy-qq): 启动常驻官方 QQ Bot + 本地 HTTP MCP + 通用 Agent 桥接 (AGY/DSH/Codex); install-agy-plugin: 安装 AGY 插件并写入 CLI MCP 权限; mcp: 启动通用 MCP Server; check: 环境自检",
     )
     parser.add_argument(
         "-c",
@@ -462,7 +342,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--no-supervisor",
         action="store_true",
-        help="仅用于 acp-qq / agy-qq / serve：直接单进程运行，不启用内置自重启守护循环",
+        help="仅用于 acp-qq / agy-qq：直接单进程运行，不启用内置自重启守护循环",
     )
     args = parser.parse_args(argv)
 
@@ -476,7 +356,7 @@ def main(argv: list[str] | None = None) -> int:
     config = load_config(config_path)
     if args.mock:
         config.arknights.mock_mode = True
-    is_resident = args.command in ("acp-qq", "agy-qq", "serve")
+    is_resident = args.command in ("acp-qq", "agy-qq")
     if is_resident:
         disable_windows_console_quick_edit()
         log_file = Path(config.runtime.data_dir) / "logs" / "mochipaw.log"
@@ -518,13 +398,6 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
         return 0
-    if args.command == "cli":
-        asyncio.run(run_cli(config))
-        return 0
-    if args.command == "serve":
-        if not args.no_supervisor and not is_running_under_supervisor():
-            return run_supervised_worker("serve", config_path=config_path, mock=args.mock)
-        return asyncio.run(run_server(config, config_path=config_path))
     return 1
 
 

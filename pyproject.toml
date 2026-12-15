@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "mochipaw"
 version = "0.2.0"
-description = "MochiPaw — AI-powered multi-game automation MCP server & Antigravity (agy) × QQ Bot bridge"
+description = "MochiPaw — AI-powered multi-game automation MCP server & universal Agent CLI (AGY / DSH / Codex) × QQ Official Bot bridge"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
