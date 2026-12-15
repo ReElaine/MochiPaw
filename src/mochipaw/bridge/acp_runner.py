@@ -35,6 +35,7 @@ from mochipaw.bridge.codex_app_server import (
     resolve_codex_base_command,
     resolve_codex_binary,
 )
+from mochipaw.bridge.job_object import ProcessJobObject
 from mochipaw.bridge.process_utils import (
     build_subprocess_env,
     detect_windows_system_proxy,
@@ -118,6 +119,7 @@ class AcpRunner:
         self._processes: dict[str, _LiveAcpProcess | _LiveCodexAppServerProcess] = {}
         self._locks: dict[str, asyncio.Lock] = {}
         self._busy_keys: set[str] = set()
+        self._job: ProcessJobObject | None = None
 
         self._load_sessions()
 
@@ -178,6 +180,13 @@ class AcpRunner:
 
     def supports_usage_cli_for(self, session_key: str | None = None) -> bool:
         return self.effective_backend(session_key) == "agy"
+
+    def _assign_child_to_job(self, pid: int | None) -> bool:
+        if not pid:
+            return False
+        if self._job is None:
+            self._job = ProcessJobObject()
+        return self._job.assign_pid(pid)
 
     def _track_child_pid(self, pid: int | None, *, backend: str | None = None) -> None:
         eff = (backend or self.backend).strip().lower()
@@ -883,6 +892,7 @@ class AcpRunner:
             limit=8 * 1024 * 1024,
             **windows_no_window_kwargs(),
         )
+        self._assign_child_to_job(proc.pid)
         self._track_child_pid(proc.pid, backend="codex")
         live = _LiveCodexAppServerProcess(
             proc=proc,
@@ -1003,6 +1013,7 @@ class AcpRunner:
             limit=8 * 1024 * 1024,
             **windows_no_window_kwargs(),
         )
+        self._assign_child_to_job(proc.pid)
         self._track_child_pid(proc.pid, backend=eff_backend)
         live = _LiveAcpProcess(proc=proc, backend=eff_backend)
         try:
@@ -1870,3 +1881,6 @@ class AcpRunner:
             old_b = getattr(live, "backend", self.backend)
             await live.close_gracefully(wait_timeout=3.0)
             self._untrack_child_pid(pid, backend=old_b)
+        if self._job is not None:
+            self._job.close()
+            self._job = None

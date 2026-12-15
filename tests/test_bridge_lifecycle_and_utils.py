@@ -804,6 +804,61 @@ class BridgeLifecycleAndUtilsTests(unittest.IsolatedAsyncioTestCase):
                 finally:
                     await svc.stop()
 
+    def test_build_subprocess_env_strips_host_runtime_vars_and_job_object_lifecycle(self) -> None:
+        from mochipaw.bridge.job_object import ProcessJobObject
+
+        env = build_subprocess_env(
+            proxy_url="none",
+            base_env={
+                "PATH": "C:\\Windows",
+                "ELECTRON_RUN_AS_NODE": "1",
+                "node_options": "--inspect",
+                "NODE_PATH": "C:\\bad",
+                "KEEP_ME": "ok",
+            },
+        )
+        self.assertEqual(env["KEEP_ME"], "ok")
+        for forbidden in ("ELECTRON_RUN_AS_NODE", "node_options", "NODE_PATH"):
+            self.assertNotIn(forbidden, env)
+
+        env_kept = build_subprocess_env(
+            proxy_url="none",
+            base_env={"NODE_OPTIONS": "--max-old-space-size=4096"},
+            strip_host_runtime_env=False,
+        )
+        self.assertEqual(env_kept["NODE_OPTIONS"], "--max-old-space-size=4096")
+
+        job = ProcessJobObject()
+        try:
+            self.assertFalse(job.assign_pid(None))
+            self.assertFalse(job.assign_pid(0))
+            self.assertFalse(job.assign_pid(-5))
+            if os.name == "nt":
+                self.assertTrue(job.active)
+                proc = subprocess.Popen(
+                    [sys.executable, "-c", "import time; time.sleep(30)"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                try:
+                    assigned = job.assign_pid(proc.pid)
+                    if assigned:
+                        job.close()
+                        self.assertFalse(job.active)
+                        proc.wait(timeout=5.0)
+                        self.assertIsNotNone(proc.returncode)
+                    else:
+                        proc.terminate()
+                        proc.wait(timeout=5.0)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=5.0)
+        finally:
+            job.close()
+            job.close()
+
 
 if __name__ == "__main__":
     unittest.main()

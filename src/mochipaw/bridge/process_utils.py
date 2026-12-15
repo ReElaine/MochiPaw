@@ -78,9 +78,21 @@ def detect_windows_system_proxy() -> tuple[str, str]:
         return "", ""
 
 
-def build_subprocess_env(proxy_url: str = "auto", base_env: dict[str, str] | None = None) -> dict[str, str]:
-    """Build subprocess environment with system proxy propagation and loopback NO_PROXY guard."""
+_HOST_RUNTIME_ENV_KEYS = frozenset({"ELECTRON_RUN_AS_NODE", "NODE_OPTIONS", "NODE_PATH"})
+
+
+def build_subprocess_env(
+    proxy_url: str = "auto",
+    base_env: dict[str, str] | None = None,
+    *,
+    strip_host_runtime_env: bool = True,
+) -> dict[str, str]:
+    """Build subprocess environment with host-runtime stripping, proxy propagation, and loopback NO_PROXY."""
     env = dict(os.environ if base_env is None else base_env)
+    if strip_host_runtime_env:
+        for key in list(env.keys()):
+            if key.upper() in _HOST_RUNTIME_ENV_KEYS:
+                env.pop(key, None)
 
     mode = (proxy_url or "").strip()
     mode_low = mode.lower()
