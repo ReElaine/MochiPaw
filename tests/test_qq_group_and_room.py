@@ -33,12 +33,21 @@ from mochipaw.config import (
 from mochipaw.core.task_manager import TaskRecord, TaskStatus
 from mochipaw.core.types import SessionContext
 from mochipaw.room import (
+    NEED_DECISION_MARKER,
+    NEED_DECISION_NOTICE,
+    SKIP_MARKER,
     RoomClient,
     RoomEvent,
     RoomHTTPServer,
     RoomHub,
+    RoomMember,
     RoomStore,
     compute_ingest_fingerprint,
+    draw_waiting_order,
+    extract_mentioned_member_ids,
+    has_need_decision_marker,
+    plan_turn,
+    strip_need_decision_marker,
     utf8_truncate,
     validate_room_id,
 )
@@ -815,6 +824,414 @@ class RoomStageB2Tests(unittest.IsolatedAsyncioTestCase):
                 await bad_client.close()
                 await platform.stop()
                 await server.stop()
+
+
+class RoomStageB3Tests(unittest.IsolatedAsyncioTestCase):
+    def test_draw_waiting_order_uniformity_and_large_n(self) -> None:
+        self.assertEqual(draw_waiting_order([]), [])
+        self.assertEqual([draw_waiting_order(["B"], draw=lambda _t, r=r: r) for r in range(2)], [[], ["B"]])
+        outcomes_2 = [tuple(draw_waiting_order(["B", "D"], draw=lambda _t, r=r: r)) for r in range(5)]
+        self.assertEqual(len(set(outcomes_2)), 5)
+        self.assertEqual(outcomes_2[0], ())
+
+        outcomes_3 = [tuple(draw_waiting_order(["B", "D", "F"], draw=lambda _t, r=r: r)) for r in range(16)]
+        self.assertEqual(len(set(outcomes_3)), 16)
+
+        large = [f"r{i}" for i in range(64)]
+        self.assertEqual(draw_waiting_order(large, draw=lambda total: total - 1), list(reversed(large)))
+
+    def test_plan_turn_two_stage_draw_no_lead_rescue_and_explicit_mentions(self) -> None:
+        # With lead and reply_probability=0.0 -> only lead wakes up and is guaranteed
+        p0 = plan_turn(["neko", "dragon", "fish"], lead_id="neko", reply_probability=0.0)
+        self.assertTrue(p0.is_public)
+        self.assertEqual(p0.immediate_ids, ["neko"])
+        self.assertEqual(p0.waiting_ids, [])
+        self.assertEqual(p0.skipped_by_draw, ["dragon", "fish"])
+        self.assertEqual(p0.guaranteed_member_id, "neko")
+
+        # 50/50 flips keep only dragon and put it in waiting behind neko
+        flips = iter([True, False])
+        p1 = plan_turn(
+            ["neko", "dragon", "fish"],
+            lead_id="neko",
+            reply_probability=0.5,
+            coin_flip=lambda _p: next(flips),
+            draw_order=lambda ids: list(ids),
+        )
+        self.assertEqual(p1.selected_members, ["dragon"])
+        self.assertEqual(p1.skipped_by_draw, ["fish"])
+        self.assertEqual(p1.immediate_ids, ["neko"])
+        self.assertEqual(p1.waiting_ids, ["dragon"])
+        self.assertEqual(p1.predecessors, {"dragon": "neko"})
+
+        # Both win, waiting=[fish] -> dragon is immediate, fish waits on neko (not dragon)
+        p2 = plan_turn(
+            ["neko", "dragon", "fish"],
+            lead_id="neko",
+            reply_probability=1.0,
+            draw_order=lambda _ids: ["fish"],
+        )
+        self.assertEqual(p2.immediate_ids, ["neko", "dragon"])
+        self.assertEqual(p2.waiting_ids, ["fish"])
+        self.assertEqual(p2.predecessors, {"fish": "neko"})
+
+        # No lead + all eliminated -> rescue exactly 1 member as guaranteed; waiting[0] has predecessor None
+        p_nolead = plan_turn(
+            ["dragon", "fish"],
+            lead_id=None,
+            reply_probability=0.0,
+            pick_one=lambda items: items[1],
+            draw_order=lambda ids: list(ids),
+        )
+        self.assertEqual(p_nolead.selected_members, ["fish"])
+        self.assertEqual(p_nolead.skipped_by_draw, ["dragon"])
+        self.assertEqual(p_nolead.guaranteed_member_id, "fish")
+        self.assertEqual(p_nolead.predecessors, {"fish": None})
+
+        # Explicit @ bypasses coin flip & waiting draw completely
+        called = False
+
+        def _should_not_draw(_ids: Any) -> list[str]:
+            nonlocal called
+            called = True
+            return []
+
+        p_exp = plan_turn(["neko", "dragon", "fish"], lead_id="neko", explicit_mention_ids=["fish"], draw_order=_should_not_draw)
+        self.assertFalse(called)
+        self.assertFalse(p_exp.is_public)
+        self.assertEqual(p_exp.immediate_ids, ["fish"])
+        self.assertEqual(p_exp.waiting_ids, [])
+
+    def test_markdown_safe_valves_and_mentions(self) -> None:
+        members = [
+            RoomMember(member_id="neko", display_name="哈基米猫娘", role="lead", aliases=["猫娘"]),
+            RoomMember(member_id="dragon", display_name="GPT 小姐", aliases=["白龙娘"]),
+            RoomMember(member_id="fish", display_name="大肥鱼", aliases=["DSH"]),
+        ]
+        code_only = (
+            f"示例：`{NEED_DECISION_MARKER}` 和 `@白龙娘`\n"
+            f"```text\n{NEED_DECISION_MARKER}\n@「大肥鱼」\n```\n"
+            f"链接 [点这里](https://example.com/@白龙娘/{NEED_DECISION_MARKER}) 邮箱 foo@neko.com @nekochan"
+        )
+        self.assertFalse(has_need_decision_marker(code_only))
+        self.assertEqual(extract_mentioned_member_ids(code_only, members), [])
+
+        mixed = f"说明里提到 `{NEED_DECISION_MARKER}`，请拍板：\n{NEED_DECISION_MARKER}\n"
+        self.assertTrue(has_need_decision_marker(mixed))
+        stripped = strip_need_decision_marker(mixed)
+        self.assertIn(f"`{NEED_DECISION_MARKER}`", stripped)
+        self.assertFalse(has_need_decision_marker(stripped))
+
+        self.assertEqual(
+            extract_mentioned_member_ids("请 @「白龙娘」 查日志，再叫 @大肥鱼 复核，别叫 @猫娘", members, exclude_member_id="neko"),
+            ["dragon", "fish"],
+        )
+
+    async def test_coalesce_lead_first_gate_waiting_chain_and_skip(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = RoomStore(td)
+            hub = RoomHub(
+                store,
+                coalesce_window_ms=80,
+                member_reply_probability=1.0,
+                lead_release_grace_seconds=0.0,
+                draw_order=lambda _ids: ["fish"],  # dragon immediate, fish waits on neko
+            )
+            hub.register("r1", member_id="neko", display_name="猫娘", role="lead", group_openid="G_N")
+            hub.register("r1", member_id="dragon", display_name="白龙娘", role="member", group_openid="G_D")
+            hub.register("r1", member_id="fish", display_name="大肥鱼", role="member", group_openid="G_F")
+
+            # Three bots ingest the same message inside the 80ms coalesce window
+            hub.ingest("r1", member_id="neko", text="今晚吃啥", msg_id="mn", group_openid="G_N", sender_name="E")
+            await asyncio.sleep(0.02)
+            hub.ingest("r1", member_id="dragon", text="今晚吃啥", msg_id="md", group_openid="G_D", sender_name="E")
+            hub.ingest("r1", member_id="fish", text="今晚吃啥", msg_id="mf", group_openid="G_F", sender_name="E")
+
+            # Not yet dispatched before coalesce finishes
+            self.assertEqual(await hub.poll("r1", member_id="neko", timeout=0.0), [])
+            await asyncio.sleep(0.1)
+
+            neko_jobs = await hub.poll("r1", member_id="neko", timeout=0.0)
+            dragon_jobs = await hub.poll("r1", member_id="dragon", timeout=0.0)
+            fish_jobs = await hub.poll("r1", member_id="fish", timeout=0.0)
+            self.assertEqual(len(neko_jobs), 1)
+            self.assertFalse(neko_jobs[0]["may_skip"])
+            self.assertEqual(len(dragon_jobs), 1)
+            self.assertTrue(dragon_jobs[0]["may_skip"])
+            self.assertEqual(fish_jobs, [])
+
+            # dragon finishes FIRST -> held by lead-first release gate until neko replies
+            order: list[str] = []
+
+            async def _dragon_reply() -> dict[str, Any]:
+                res = await hub.submit_reply("r1", member_id="dragon", job_id=dragon_jobs[0]["job_id"], text="本龙想吃烤肉")
+                order.append("dragon")
+                return res
+
+            d_task = asyncio.create_task(_dragon_reply())
+            await asyncio.sleep(0.05)
+            self.assertFalse(d_task.done())
+
+            n_res = await hub.submit_reply("r1", member_id="neko", job_id=neko_jobs[0]["job_id"], text="火锅吧喵！")
+            order.append("neko")
+            d_res = await d_task
+            self.assertEqual(order, ["neko", "dragon"])
+            self.assertTrue(n_res["should_send"])
+            self.assertTrue(d_res["should_send"])
+            self.assertEqual(n_res["reply_msg_id"], "mn")
+            self.assertEqual(d_res["reply_msg_id"], "md")
+
+            # Now fish wakes up and sees neko's reply in incremental context; responds [[SKIP]]
+            fish_jobs = await hub.poll("r1", member_id="fish", timeout=0.0)
+            self.assertEqual(len(fish_jobs), 1)
+            self.assertIn("火锅吧喵！", fish_jobs[0]["context_text"])
+            f_res = await hub.submit_reply("r1", member_id="fish", job_id=fish_jobs[0]["job_id"], text=f"  {SKIP_MARKER}  ")
+            self.assertTrue(f_res["silent"])
+            self.assertFalse(f_res["should_send"])
+            self.assertEqual(f_res["delivery_mode"], "skipped")
+
+            # Next turn: lead outputting literal [[SKIP]] is NOT swallowed (guaranteed)
+            hub.ingest("r1", member_id="neko", text="第二句", msg_id="mn2", group_openid="G_N", sender_name="E")
+            await asyncio.sleep(0.1)
+            nj2 = await hub.poll("r1", member_id="neko", timeout=0.0)
+            n_res2 = await hub.submit_reply("r1", member_id="neko", job_id=nj2[0]["job_id"], text=SKIP_MARKER)
+            self.assertTrue(n_res2["should_send"])
+            self.assertNotIn(SKIP_MARKER, nj2[0]["context_text"])
+            hub.shutdown()
+
+    async def test_delegation_takeover_wake_eliminated_and_need_decision_pause(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = RoomStore(td)
+            # dragon wins coin flip & enters waiting; fish is eliminated by coin flip
+            flips = iter([True, False])
+            hub = RoomHub(
+                store,
+                coalesce_window_ms=0,
+                member_reply_probability=0.5,
+                coin_flip=lambda _p: next(flips),
+                draw_order=lambda ids: list(ids),
+            )
+            hub.register("r1", member_id="neko", display_name="猫娘", role="lead", group_openid="G_N")
+            hub.register("r1", member_id="dragon", display_name="白龙娘", role="member", group_openid="G_D")
+            hub.register("r1", member_id="fish", display_name="大肥鱼", role="member", group_openid="G_F")
+
+            hub.ingest("r1", member_id="neko", text="排查一下", msg_id="mn", group_openid="G_N", sender_name="E")
+            hub.ingest("r1", member_id="dragon", text="排查一下", msg_id="md", group_openid="G_D", sender_name="E")
+            hub.ingest("r1", member_id="fish", text="排查一下", msg_id="mf", group_openid="G_F", sender_name="E")
+
+            nj = (await hub.poll("r1", member_id="neko", timeout=0.0))[0]
+            # Lead delegates to queued dragon (takeover) AND eliminated fish (force wake)
+            await hub.submit_reply("r1", member_id="neko", job_id=nj["job_id"], text="请 @「白龙娘」 查日志，请 @大肥鱼 复核配置")
+
+            dj = await hub.poll("r1", member_id="dragon", timeout=0.0)
+            fj = await hub.poll("r1", member_id="fish", timeout=0.0)
+            self.assertEqual(len(dj), 1)
+            self.assertEqual(dj[0]["kind"], "assign")
+            self.assertEqual(dj[0]["delegation_round"], 1)
+            self.assertFalse(dj[0]["may_skip"])
+            self.assertEqual(len(fj), 1)
+            self.assertEqual(fj[0]["kind"], "assign")
+
+            # No duplicate public slot queued for dragon
+            self.assertEqual(await hub.poll("r1", member_id="dragon", timeout=0.0), [])
+
+            # Non-lead @mention does NOT trigger delegation; [[NEED_USER_DECISION]] pauses automatic report to lead
+            f_res = await hub.submit_reply(
+                "r1",
+                member_id="fish",
+                job_id=fj[0]["job_id"],
+                text=f"需要删表吗？@白龙娘\n{NEED_DECISION_MARKER}",
+            )
+            self.assertTrue(f_res["needs_decision"])
+            self.assertNotIn(NEED_DECISION_MARKER, f_res["send_text"])
+            self.assertIn(NEED_DECISION_NOTICE, f_res["send_text"])
+
+            await hub.submit_reply("r1", member_id="dragon", job_id=dj[0]["job_id"], text="日志已看")
+            # Lead does NOT receive automatic report because decision_paused=True
+            self.assertEqual(await hub.poll("r1", member_id="neko", timeout=0.0), [])
+            self.assertTrue(hub.status("r1")["decision_paused"])
+
+    async def test_delegation_round_limit_continue_and_hard_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = RoomStore(td)
+            hub = RoomHub(
+                store,
+                coalesce_window_ms=0,
+                member_reply_probability=0.0,
+                max_delegation_rounds=3,
+                max_delegation_hard_cap=5,
+            )
+            hub.register("r1", member_id="neko", display_name="猫娘", role="lead", group_openid="G_N")
+            hub.register("r1", member_id="dragon", display_name="白龙娘", role="member", group_openid="G_D")
+            hub.ingest("r1", member_id="neko", text="开始迭代", msg_id="m1", group_openid="G_N", sender_name="E")
+
+            # Rounds 1, 2, 3 execute automatically
+            for r in (1, 2, 3):
+                nj = (await hub.poll("r1", member_id="neko", timeout=0.0))[0]
+                n_res = await hub.submit_reply("r1", member_id="neko", job_id=nj["job_id"], text=f"第{r}轮 @白龙娘")
+                self.assertNotIn("/continue", n_res["send_text"])
+                dj = (await hub.poll("r1", member_id="dragon", timeout=0.0))[0]
+                self.assertEqual(dj["delegation_round"], r)
+                await hub.submit_reply("r1", member_id="dragon", job_id=dj["job_id"], text=f"完成{r}")
+
+            # Round 4 hits default budget 3 -> paused with /continue hint
+            nj4 = (await hub.poll("r1", member_id="neko", timeout=0.0))[0]
+            n_res4 = await hub.submit_reply("r1", member_id="neko", job_id=nj4["job_id"], text="第4轮 @白龙娘")
+            self.assertIn("/continue", n_res4["send_text"])
+            self.assertTrue(hub.status("r1")["paused_delegation"])
+            self.assertEqual(await hub.poll("r1", member_id="dragon", timeout=0.0), [])
+
+            # /continue extends budget 3 -> 5 and runs round 4 & 5
+            ctrl = hub.control("r1", action="continue", member_id="neko")
+            self.assertTrue(ctrl["ok"])
+            self.assertEqual(ctrl["new_budget"], 5)
+            dj4 = (await hub.poll("r1", member_id="dragon", timeout=0.0))[0]
+            self.assertEqual(dj4["delegation_round"], 4)
+            await hub.submit_reply("r1", member_id="dragon", job_id=dj4["job_id"], text="完成4")
+
+            nj5 = (await hub.poll("r1", member_id="neko", timeout=0.0))[0]
+            await hub.submit_reply("r1", member_id="neko", job_id=nj5["job_id"], text="第5轮 @白龙娘")
+            dj5 = (await hub.poll("r1", member_id="dragon", timeout=0.0))[0]
+            self.assertEqual(dj5["delegation_round"], 5)
+            await hub.submit_reply("r1", member_id="dragon", job_id=dj5["job_id"], text="完成5")
+
+            # Round 6 hits hard cap 5 -> permanently stopped, no /continue
+            nj6 = (await hub.poll("r1", member_id="neko", timeout=0.0))[0]
+            n_res6 = await hub.submit_reply("r1", member_id="neko", job_id=nj6["job_id"], text="第6轮 @白龙娘")
+            self.assertIn("硬上限", n_res6["send_text"])
+            self.assertFalse(hub.status("r1")["paused_delegation"])
+            self.assertFalse(hub.control("r1", action="continue")["ok"])
+
+            # New user message clears any queued in-memory jobs
+            hub.ingest("r1", member_id="neko", text="新话题", msg_id="m2", group_openid="G_N", sender_name="E", now_monotonic=999.0)
+            self.assertEqual(hub.status("r1")["delegation_round"], 0)
+            self.assertEqual(hub.status("r1")["delegation_budget"], 3)
+
+    async def test_relay_summary_off_projection_and_config_example_loads(self) -> None:
+        # 1. relay_mode="relay": member without ticket -> lead gets relay job with 【display_name】 prefix
+        with tempfile.TemporaryDirectory() as td:
+            hub = RoomHub(RoomStore(td), coalesce_window_ms=0, member_reply_probability=0.0)
+            hub.register("r1", member_id="neko", display_name="猫娘", role="lead", group_openid="G_N")
+            hub.register("r1", member_id="dragon", display_name="白龙娘", role="member", relay_mode="relay", group_openid="G_D")
+            hub.register("r1", member_id="fish", display_name="大肥鱼", role="member", relay_mode="summary", group_openid="G_F")
+            hub.register("r1", member_id="ghost", display_name="隐身", role="member", relay_mode="off", group_openid="G_G")
+
+            # Only neko receives a msg_id ticket (e.g. group @ only or others' tickets expired)
+            hub.ingest("r1", member_id="neko", text="汇总", msg_id="mn", group_openid="G_N", sender_name="E")
+            nj = (await hub.poll("r1", member_id="neko", timeout=0.0))[0]
+            await hub.submit_reply("r1", member_id="neko", job_id=nj["job_id"], text="@白龙娘 @大肥鱼 @隐身 各报一句")
+
+            dj = (await hub.poll("r1", member_id="dragon", timeout=0.0))[0]
+            fj = (await hub.poll("r1", member_id="fish", timeout=0.0))[0]
+            gj = (await hub.poll("r1", member_id="ghost", timeout=0.0))[0]
+
+            d_res = await hub.submit_reply("r1", member_id="dragon", job_id=dj["job_id"], text="白龙内容")
+            self.assertEqual((d_res["should_send"], d_res["delivery_mode"]), (False, "relay"))
+            relay_job = (await hub.poll("r1", member_id="neko", timeout=0.0))[0]
+            self.assertEqual(relay_job["kind"], "relay")
+            self.assertEqual(relay_job["reply_msg_id"], "mn")
+            self.assertIn("【白龙娘】", relay_job["relay_text"])
+            self.assertIn("白龙内容", relay_job["relay_text"])
+
+            f_res = await hub.submit_reply("r1", member_id="fish", job_id=fj["job_id"], text="大肥鱼内容")
+            self.assertEqual((f_res["should_send"], f_res["delivery_mode"]), (False, "summary"))
+
+            g_res = await hub.submit_reply("r1", member_id="ghost", job_id=gj["job_id"], text="隐身内容")
+            self.assertEqual((g_res["should_send"], g_res["delivery_mode"]), (False, "off"))
+
+            # Lead receives final delegation report carrying fish's pending summary (NOT ghost's off reply)
+            rep_job = (await hub.poll("r1", member_id="neko", timeout=0.0))[0]
+            self.assertEqual(rep_job["kind"], "report")
+            self.assertIn("大肥鱼内容", rep_job["prompt"])
+            self.assertNotIn("隐身内容", rep_job["prompt"])
+
+        # 2. Expired ticket during service._handle_room_job send logs safely without crashing,
+        #    and relay job sends directly to QQ without invoking acp.ask.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data_dir = root / "data"
+            store = RoomStore(data_dir / "rooms")
+            hub = RoomHub(store, coalesce_window_ms=0, member_reply_probability=1.0)
+            server = RoomHTTPServer(hub, host="127.0.0.1", port=0)
+            await server.start()
+            hub_url = f"http://127.0.0.1:{server.bound_port}"
+            try:
+                cfg = AppConfig(
+                    qq_official=QQOfficialConfig(
+                        app_id="app_n",
+                        client_secret="sec_n",
+                        group_enabled=True,
+                        group_allow_active_fallback=False,
+                        inbound_media_dir=str(data_dir / "in"),
+                        outbound_media_dir=str(data_dir / "out"),
+                    ),
+                    acp_bridge=AcpBridgeConfig(workdir=str(root), prewarm_on_startup=False, mcp_enabled=False, sessions_file=str(data_dir / "s.json")),
+                    arknights=ArknightsConfig(enabled=False, mock_mode=True),
+                    runtime=RuntimeConfig(data_dir=str(data_dir), screenshot_dir=str(data_dir / "shots")),
+                    room=RoomConfig(enabled=True, hub_url=hub_url, member_id="neko", display_name="猫娘", role="lead", group_bindings={"G_N": "main"}),
+                )
+                svc = AcpQQBridgeService(config=cfg, repo_dir=root)
+                try:
+                    # /continue when nothing paused returns friendly message
+                    cont_txt = await svc._handle_quick_command(
+                        OfficialQQMessage(msg_id="mc", user_openid="M1", text="/continue", chat_type="group", group_openid="G_N", is_mention_me=True)
+                    )
+                    assert cont_txt is not None
+                    self.assertIn("没有等待续杯", cont_txt)
+
+                    # relay job delivers directly without calling acp.ask
+                    from mochipaw.room.models import DispatchJob
+
+                    sent_relay: list[tuple[str, str | None]] = []
+
+                    async def _fake_send_md(_u: str, text: str, reply_msg_id: str | None = None, **_kw: Any) -> str:
+                        if text == "TRIGGER_EXPIRE":
+                            raise GroupPassiveReplyExpiredError("expired")
+                        sent_relay.append((text, reply_msg_id))
+                        return "text"
+
+                    with mock.patch.object(svc.acp, "ask", side_effect=AssertionError("relay must not call acp.ask")), mock.patch.object(
+                        svc, "_send_markdown", side_effect=_fake_send_md
+                    ):
+                        await svc._handle_room_job(
+                            DispatchJob(
+                                job_id="j_rel",
+                                room_id="main",
+                                turn_id="t1",
+                                member_id="neko",
+                                kind="relay",
+                                group_openid="G_N",
+                                reply_msg_id="mn_rel",
+                                relay_text="【白龙娘】\n代发测试",
+                                is_lead=True,
+                            )
+                        )
+                    self.assertEqual(sent_relay, [("【白龙娘】\n代发测试", "mn_rel")])
+
+                    # GroupPassiveReplyExpiredError during direct reply does not crash and keeps event persisted
+                    hub.register("main", member_id="neko", display_name="猫娘", role="lead", group_openid="G_N")
+                    hub.ingest("main", member_id="neko", text="hi", msg_id="m_exp", group_openid="G_N", sender_name="E")
+                    raw_job = (await hub.poll("main", member_id="neko", timeout=0.0))[0]
+                    fake_res = mock.Mock(ok=True, cancelled=False, superseded=False, response="TRIGGER_EXPIRE", error="", status="end_turn")
+                    with mock.patch.object(svc.acp, "ask", return_value=fake_res), mock.patch.object(
+                        svc, "_send_markdown", side_effect=_fake_send_md
+                    ):
+                        await svc._handle_room_job(DispatchJob.from_dict(raw_job))
+                    self.assertTrue(any(e.text == "TRIGGER_EXPIRE" for e in store.tail("main", 10)))
+                finally:
+                    await svc.stop()
+            finally:
+                await server.stop()
+
+        # 3. config.example.yaml parses cleanly with zero-intrusion defaults
+        example_path = Path(__file__).resolve().parent.parent / "config.example.yaml"
+        example_cfg = load_config(example_path, dotenv_path=None)
+        self.assertFalse(example_cfg.qq_official.group_enabled)
+        self.assertFalse(example_cfg.qq_official.group_allow_active_fallback)
+        self.assertFalse(example_cfg.room.enabled)
+        self.assertEqual(example_cfg.room.relay_mode, "summary")
+        self.assertAlmostEqual(example_cfg.room.member_reply_probability, 0.5)
+        self.assertEqual(example_cfg.room.port, 8770)
 
 
 if __name__ == "__main__":

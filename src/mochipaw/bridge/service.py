@@ -876,7 +876,7 @@ class AcpQQBridgeService(BridgeCommandsMixin):
             stripped = msg.text.strip()
             if stripped.startswith("/"):
                 head = stripped.split(None, 1)[0].lower()
-                is_shared = head in ("/room", "/stop", "/continue")
+                is_shared = head in ("/room", "/stop", "/continue", "/继续")
                 if not msg.is_mention_me:
                     if not is_shared:
                         # Per-bot slash command targeting another bot in a shared room; never ingest as chat.

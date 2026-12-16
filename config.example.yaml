@@ -77,6 +77,20 @@ qq_official:
   sandbox: false
   # 允许控制机器人的 user_openid 白名单；首次留空启动后给机器人发消息会在控制台打印你的 openid，复制填入即可锁死白名单
   allowed_openids: []
+  # --- QQ 官方群聊（默认关闭，开启前请先在 QQ 群机器人设置中开启「获取群内全部消息」以支持免 @） ---
+  group_enabled: false
+  # 允许响应的群 group_openid 白名单（留空表示不限群；首次在群内发消息时日志会打印 group_openid 与 member_openid）
+  allowed_group_openids: []
+  # 允许在群内对话的 member_openid 白名单（留空 = 允许白名单群内全员）
+  allowed_group_member_openids: []
+  # 允许在群内执行 /restart 与 /update 的管理员 member_openid（与私聊 allowed_openids 命名空间独立，不可混用）
+  allowed_group_admin_openids: []
+  # 是否强制要求群内 @ 本机器人才触发（false = 支持 GROUP_MESSAGE_CREATE 免 @ 全量群消息；true = 仅 @ 触发）
+  group_require_mention: false
+  # 群聊被动回复 msg_id 过期后是否允许回退为主动群消息（强烈建议保持 false，避免消耗平台主动消息限额）
+  group_allow_active_fallback: false
+  # 群聊被动回复 msg_id 有效窗口（秒；官方约 5 分钟，默认保守设为 280）
+  group_passive_reply_window_seconds: 280
   # 被动回复 msg_id 有效窗口（秒）；超时后自动回退为主动消息
   passive_reply_window_seconds: 280
   # 接收用户私聊发来图片与文件附件（JSON/TXT/YAML/MD/CSV/LOG/PDF/ZIP 等）的缓存目录
@@ -180,3 +194,38 @@ acp_bridge:
     claude: "personas\\claude.md"
     codex: "personas\\codex.md"
     # deepseek: "personas\\gemini.md"
+
+# 可选：宿主机共享群聊 Room（唯一真相源；每个机器人仍保持 1 config = 1 进程，先另起一个 `mochipaw room` 进程）
+room:
+  enabled: false
+  # Room HTTP Hub 地址与可选 Bearer 鉴权 Token（也可通过环境变量 MOCHIPAW_ROOM_TOKEN 注入）
+  hub_url: "http://127.0.0.1:8770"
+  token: "${MOCHIPAW_ROOM_TOKEN:-}"
+  # 本实例在房间内的唯一 ID、显示名、初始角色（"lead" | "member"）与 @ 点名别名
+  member_id: ""
+  display_name: ""
+  role: "member"
+  aliases: []
+  # 未显式指定时 /room status、/room tail 使用的默认房间 ID
+  default_room_id: "default"
+  # 将本机器人的 QQ 群 group_openid 映射到共享逻辑 room_id（不同 app_id 的 group_openid 彼此隔离，映射到同一 room_id 即可同房协作）
+  group_bindings: {}
+    # "YOUR_BOT_GROUP_OPENID": "main"
+  # 当本成员缺少有效被动 msg_id 票据时的兜底策略：
+  #   "summary" = 等待主控汇总发回（推荐）
+  #   "relay"   = 交由持票主控带【显示名】前缀代发
+  #   "off"     = 仅保留在宿主机 Room 历史中（可发 /room tail 查阅）
+  relay_mode: "summary"
+  # 单次派发拼接的 [群聊近期动态] 增量上下文 UTF-8 字节上限（默认 12 KiB，仅含公开正文）
+  context_max_bytes: 12288
+  # 跨 Bot 汇聚窗（毫秒）：收齐各 Bot 对同一条群消息的 msg_id 票据与 @ 标记后再锁定本轮计划
+  coalesce_window_ms: 450
+  # 两段式抽签：公开消息中每个非 lead 成员独立参战概率（0.5 = 回复/不回复对半开；lead 始终参战且最先上墙）
+  member_reply_probability: 0.5
+  # 仅 lead 可触发的 @ 自动分派轮次上限（默认 3 轮暂停，发 /continue 每次 +2 轮，硬上限 12 轮）
+  max_delegation_rounds: 3
+  max_delegation_hard_cap: 12
+  # 以下三项仅在运行 `mochipaw room` 服务端进程时生效
+  data_dir: "data\\rooms"
+  host: "127.0.0.1"
+  port: 8770

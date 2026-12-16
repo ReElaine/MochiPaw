@@ -764,6 +764,13 @@ class BridgeCommandsMixin:
                 f"• 成员：{online_cnt}/{len(members)} 在线 | 历史事件：{st.get('event_count', 0)} 条（last_seq={st.get('last_seq', 0)}）",
                 f"• 活跃轮次：{st.get('active_turn_id') or '空闲'} | 待派发：{st.get('pending_jobs', 0)} | 执行中：{st.get('active_jobs', 0)}",
             ]
+            if st.get("delegation_round") or st.get("paused_delegation"):
+                pause_note = "（已暂停，发 /continue 续杯）" if st.get("paused_delegation") else ""
+                lines.append(
+                    f"• 自动分派：第 {st.get('delegation_round', 0)}/{st.get('delegation_budget', rcfg.max_delegation_rounds)} 轮{pause_note}"
+                )
+            if st.get("decision_paused"):
+                lines.append("• 决策状态：⏸️ 正在等待你的决定")
             for m in members:
                 if not isinstance(m, dict):
                     continue
@@ -804,6 +811,20 @@ class BridgeCommandsMixin:
             return "\n".join(lines)
 
         return "⚠️ 用法：/room status | /room tail [条数]"
+
+    async def _handle_continue_command(self, msg: OfficialQQMessage) -> str:
+        rcfg = self.config.room
+        if not rcfg.enabled:
+            return "ℹ️ 当前实例未启用宿主机共享房间，无待续杯的分派任务。"
+        client = self._ensure_room_client()  # type: ignore[attr-defined]
+        if client is None:
+            return "⚠️ 共享房间客户端未初始化。"
+        room_id = self._room_id_for_group(msg.group_openid) or (rcfg.default_room_id or "default")  # type: ignore[attr-defined]
+        try:
+            res = await client.control(room_id, "continue", member_id=self._room_member_id())  # type: ignore[attr-defined]
+        except Exception as exc:
+            return f"⚠️ 请求 RoomHub 续杯失败：{exc}"
+        return str(res.get("message") or ("▶️ 已继续派发。" if res.get("ok") else "当前没有等待续杯的分派任务。"))
 
     async def _handle_quick_command(
         self,
@@ -850,11 +871,18 @@ class BridgeCommandsMixin:
                 "• /compact — 压缩当前上下文以恢复秒回速度\n"
                 "• /autocompact [on|off|now] — 设置趁热缓存自动压缩（高占用空闲自动瘦身）\n"
                 f"• /new — 开启全新 {backend_lbl} 对话（清除上下文）\n"
-                + ("• /room [status|tail N] — 查看宿主机共享房间状态与最近记录\n" if self.config.room.enabled else "")
+                + (
+                    "• /room [status|tail N] — 查看宿主机共享房间状态与最近记录\n"
+                    "• /continue — 为暂停的主控自动分派续杯 +2 轮\n"
+                    if self.config.room.enabled
+                    else ""
+                )
                 + "• /help — 显示本帮助"
             )
         if head == "/room":
             return await self._handle_room_command(msg, rest)
+        if head in ("/continue", "/继续", "继续分派"):
+            return await self._handle_continue_command(msg)
         if head in ("/backend", "/agent", "切换后端"):
             return await self._handle_backend_command(sk, rest)
         if head in ("/checkupdate", "/version", "/versions", "检查更新"):

@@ -9,7 +9,7 @@ import time
 import uuid
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable, Sequence
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from mochipaw.room.models import (
@@ -21,7 +21,18 @@ from mochipaw.room.models import (
     validate_member_id,
     validate_room_id,
 )
+from mochipaw.room.scheduler import TurnPlan, draw_waiting_order, plan_turn
 from mochipaw.room.store import RoomStore
+from mochipaw.room.valves import (
+    NEED_DECISION_MARKER,
+    NEED_DECISION_NOTICE,
+    SKIP_MARKER,
+    extract_mentioned_member_ids,
+    has_need_decision_marker,
+    is_skip_reply,
+    resolve_user_explicit_mentions,
+    strip_need_decision_marker,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +94,19 @@ class _TurnState:
     coalesce_task: asyncio.Task[None] | None = None
     locked: bool = False
     cancelled: bool = False
+    plan: TurnPlan | None = None
+    member_states: dict[str, str] = field(default_factory=dict)
+    slot_jobs: dict[str, dict[str, Any]] = field(default_factory=dict)
+    lead_done_event: asyncio.Event | None = None
+    lead_settled: bool = False
+    decision_paused: bool = False
+    delegation_round: int = 0
+    delegation_budget: int = 0
+    active_delegation_targets: set[str] = field(default_factory=set)
+    active_delegation_results: list[tuple[str, str, str]] = field(default_factory=list)
+    paused_delegation: dict[str, Any] | None = None
+    pending_summary_items: list[tuple[str, str]] = field(default_factory=list)
+    report_in_flight: bool = False
 
 
 @dataclass
@@ -112,6 +136,11 @@ class RoomHub:
         max_delegation_rounds: int = 3,
         max_delegation_hard_cap: int = 12,
         passive_reply_window_seconds: int = 280,
+        lead_release_timeout_seconds: float = 120.0,
+        lead_release_grace_seconds: float = 0.05,
+        coin_flip: Callable[[float], bool] | None = None,
+        draw_order: Callable[[Sequence[str]], list[str]] | None = None,
+        pick_one: Callable[[Sequence[str]], str] | None = None,
     ) -> None:
         self.store = store
         self.context_max_bytes = max(256, int(context_max_bytes))
@@ -121,6 +150,11 @@ class RoomHub:
         self.max_delegation_rounds = max(0, int(max_delegation_rounds))
         self.max_delegation_hard_cap = max(self.max_delegation_rounds, int(max_delegation_hard_cap))
         self.passive_reply_window_seconds = max(10, int(passive_reply_window_seconds))
+        self.lead_release_timeout_seconds = max(0.1, float(lead_release_timeout_seconds))
+        self.lead_release_grace_seconds = max(0.0, float(lead_release_grace_seconds))
+        self._coin_flip = coin_flip
+        self._draw_order = draw_order or draw_waiting_order
+        self._pick_one = pick_one
         self._rooms: dict[str, _RoomState] = {}
         self._shutdown = False
 
@@ -131,6 +165,8 @@ class RoomHub:
             for turn in state.turns.values():
                 if turn.coalesce_task is not None and not turn.coalesce_task.done():
                     turn.coalesce_task.cancel()
+                if turn.lead_done_event is not None:
+                    turn.lead_done_event.set()
             for waiters in state.poll_waiters.values():
                 for ev in list(waiters):
                     ev.set()
@@ -243,6 +279,16 @@ class RoomHub:
         if member is not None:
             member.online = False
         state.pending_jobs.pop(mid, None)
+        if state.active_turn_id:
+            turn = state.turns.get(state.active_turn_id)
+            if turn is not None and not turn.cancelled and turn.plan is not None:
+                if mid == turn.plan.lead_id and not turn.lead_settled:
+                    turn.lead_settled = True
+                    if turn.lead_done_event is not None:
+                        turn.lead_done_event.set()
+                if turn.member_states.get(mid) in ("queued", "dispatched"):
+                    turn.member_states[mid] = "failed"
+                    self._advance_waiting_chain(state, turn)
         self._notify_member(state, mid)
         return {"ok": True, "room_id": rid, "member_id": mid}
 
@@ -350,6 +396,11 @@ class RoomHub:
                     turn.tickets[mid] = ticket
                 if is_mention_me:
                     turn.explicit_mention_ids.add(mid)
+                if mentions:
+                    existing_mentions = turn.meta.setdefault("raw_mentions", [])
+                    for item in mentions:
+                        if isinstance(item, dict) and item not in existing_mentions:
+                            existing_mentions.append(dict(item))
                 if clean_sender_name != "群成员" and turn.sender_name == "群成员":
                     turn.sender_name = clean_sender_name
             return {
@@ -434,6 +485,9 @@ class RoomHub:
             prev = state.turns.get(state.active_turn_id)
             if prev is not None:
                 prev.cancelled = True
+                prev.lead_settled = True
+                if prev.lead_done_event is not None:
+                    prev.lead_done_event.set()
                 if prev.coalesce_task is not None and not prev.coalesce_task.done():
                     prev.coalesce_task.cancel()
         state.active_turn_id = None
@@ -442,9 +496,28 @@ class RoomHub:
         return cleared
 
     def _on_new_turn(self, state: _RoomState, turn: _TurnState) -> None:
-        """Schedule dispatch for a newly ingested turn (overridden/extended by Stage B3 scheduler)."""
-        turn.locked = True
-        self._dispatch_turn_now(state, turn)
+        """Wait for the coalesce window (default 450ms) so cross-bot tickets/mentions merge before locking the plan."""
+        if self.coalesce_window_ms <= 0:
+            self._lock_and_start_turn(state, turn)
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._lock_and_start_turn(state, turn)
+            return
+
+        delay_s = self.coalesce_window_ms / 1000.0
+
+        async def _coalesce() -> None:
+            try:
+                await asyncio.sleep(delay_s)
+            except asyncio.CancelledError:
+                return
+            if self._shutdown or turn.cancelled or turn.locked or state.active_turn_id != turn.turn_id:
+                return
+            self._lock_and_start_turn(state, turn)
+
+        turn.coalesce_task = loop.create_task(_coalesce(), name=f"room:coalesce:{state.room_id}:{turn.turn_id}")
 
     def _format_context_line(self, ev: RoomEvent) -> str:
         if ev.kind == "lead_changed":
@@ -591,26 +664,379 @@ class RoomHub:
             meta=dict(meta or {}),
         )
 
-    def _dispatch_turn_now(self, state: _RoomState, turn: _TurnState) -> None:
-        if turn.cancelled:
+    def _lock_and_start_turn(self, state: _RoomState, turn: _TurnState) -> None:
+        if turn.locked or turn.cancelled:
             return
+        turn.locked = True
         online = [m for m in state.members.values() if m.online]
         if not online:
             return
-        if turn.explicit_mention_ids:
-            targets = [m for m in online if m.member_id in turn.explicit_mention_ids]
-        else:
-            targets = online
         lead_id = self.resolve_lead_id(state.room_id)
-        for member in targets:
+        explicit = resolve_user_explicit_mentions(
+            turn.raw_text,
+            turn.user_text,
+            turn.meta.get("raw_mentions") or [],
+            turn.explicit_mention_ids,
+            online,
+        )
+        plan = plan_turn(
+            [m.member_id for m in online],
+            lead_id=lead_id,
+            explicit_mention_ids=explicit,
+            reply_probability=self.member_reply_probability,
+            coin_flip=self._coin_flip,
+            draw_order=self._draw_order,
+            pick_one=self._pick_one,
+        )
+        turn.plan = plan
+        turn.delegation_budget = self.max_delegation_rounds
+        if plan.is_public and plan.lead_id:
+            turn.lead_done_event = asyncio.Event()
+        else:
+            turn.lead_settled = True
+
+        for mid in plan.skipped_by_draw:
+            turn.member_states[mid] = "eliminated"
+
+        if not plan.is_public:
+            targeted = set(plan.immediate_ids)
+            for m in online:
+                if m.member_id not in targeted:
+                    turn.member_states[m.member_id] = "not_targeted"
+
+        for mid in plan.immediate_ids:
+            turn.slot_jobs[mid] = {
+                "kind": "user",
+                "may_skip": bool(plan.is_public and mid != plan.guaranteed_member_id),
+            }
+            self._dispatch_slot(state, turn, mid)
+
+        for mid in plan.waiting_ids:
+            turn.member_states[mid] = "queued"
+            turn.slot_jobs[mid] = {
+                "kind": "user",
+                "may_skip": bool(plan.is_public and mid != plan.guaranteed_member_id),
+            }
+
+        self._advance_waiting_chain(state, turn)
+
+    def _compose_prompt_guidance(
+        self,
+        state: _RoomState,
+        turn: _TurnState,
+        member: RoomMember,
+        *,
+        kind: str,
+        is_lead: bool,
+        may_skip: bool,
+        delegation_round: int,
+        delegation_limit: int,
+        source_text: str = "",
+        summary_items: list[tuple[str, str]] | None = None,
+        delegation_results: list[tuple[str, str, str]] | None = None,
+        summary_only: bool = False,
+    ) -> str:
+        lines: list[str] = []
+        others = [m for m in state.members.values() if m.online and m.member_id != member.member_id]
+        lead_id = self.resolve_lead_id(state.room_id)
+        lead_member = state.members.get(lead_id) if lead_id else None
+        lead_name = lead_member.display_name if lead_member else (lead_id or "主控")
+
+        if kind == "assign":
+            lines.append(
+                f"主控「{lead_name}」本轮向你分派任务（第 {delegation_round}/{delegation_limit} 轮）："
+                "请专注完成她点名交给你负责的部分，回复结果后会自动回报主控。"
+            )
+            if source_text.strip():
+                lines.append(f"主控分派说明：\n{utf8_truncate(source_text.strip(), 2048)}")
+        elif kind == "report":
+            if summary_only:
+                lines.append("部分成员当前缺少 QQ 群被动回复票据，请帮我将她们以下回复简洁汇总发回群聊：")
+            else:
+                res_parts = [f"{disp}({st})" for _mid, disp, st in (delegation_results or [])]
+                res_note = f"（{'、'.join(res_parts)}）" if res_parts else ""
+                lines.append(
+                    f"第 {delegation_round}/{delegation_limit} 轮成员分派已全部结算{res_note}。"
+                    "请综合她们的回复给出结论或整合汇报。"
+                )
+            if summary_items:
+                lines.append("未直发成员的完整回复（请一并汇总给用户）：")
+                for disp, txt in summary_items:
+                    lines.append(f"- 【{disp}】{utf8_truncate(txt, 1500)}")
+
+        if is_lead and kind in ("user", "report") and others and not summary_only:
+            names_str = "、".join(f"「{m.display_name}」" for m in others)
+            if kind == "report" and delegation_round >= delegation_limit:
+                lines.append(f"本次请求的自动分派轮数已达上限（{delegation_limit} 轮），请不要再 @ 成员。")
+            elif delegation_limit > 0:
+                lines.append(
+                    f"如需其他成员协作，可在回复中写 @「名字」 并说明任务（可点名：{names_str}；"
+                    f"代码与链接中的 @ 不生效；当前上限 {delegation_limit} 轮）。不需要分派时不要写 @。"
+                )
+
+        if kind != "relay" and not summary_only:
+            lines.append(
+                f"如遇需要用户拍板的取舍或高风险操作，请写清选项并在回复末尾另起一行输出 {NEED_DECISION_MARKER}。"
+            )
+        if may_skip:
+            lines.append(
+                f"这是一条公开群聊消息。如果看过上面的讨论后没有需要补充的内容，也没有对你明确提出的请求，"
+                f"可以只输出 {SKIP_MARKER} 跳过发言。"
+            )
+        return "\n".join(lines).strip()
+
+    def _dispatch_slot(self, state: _RoomState, turn: _TurnState, member_id: str) -> DispatchJob | None:
+        if turn.cancelled:
+            return None
+        member = state.members.get(member_id)
+        if member is None or not member.online:
+            turn.member_states[member_id] = "failed"
+            return None
+        spec = turn.slot_jobs.get(member_id) or {"kind": "user", "may_skip": False}
+        kind = str(spec.get("kind") or "user")
+        may_skip = bool(spec.get("may_skip", False))
+        d_round = int(spec.get("delegation_round") or 0)
+        d_limit = int(spec.get("delegation_limit") or turn.delegation_budget or self.max_delegation_rounds)
+        lead_id = self.resolve_lead_id(state.room_id)
+        is_lead = member_id == lead_id
+        guidance = self._compose_prompt_guidance(
+            state,
+            turn,
+            member,
+            kind=kind,
+            is_lead=is_lead,
+            may_skip=may_skip,
+            delegation_round=d_round,
+            delegation_limit=d_limit,
+            source_text=str(spec.get("source_text") or ""),
+        )
+        job = self._build_user_dispatch_job(
+            state,
+            turn,
+            member,
+            is_lead=is_lead,
+            may_skip=may_skip,
+            prompt_suffix=guidance,
+            kind=kind,
+            delegation_round=d_round,
+            delegation_limit=d_limit,
+            exclude_user_seq=(kind == "user"),
+            meta={"slot_kind": kind},
+        )
+        turn.member_states[member_id] = "dispatched"
+        self._enqueue_job(state, job)
+        return job
+
+    def _advance_waiting_chain(self, state: _RoomState, turn: _TurnState) -> None:
+        if turn.cancelled or turn.decision_paused or turn.plan is None:
+            return
+        settled = {"done", "skipped", "failed"}
+        for mid in turn.plan.waiting_ids:
+            if turn.member_states.get(mid) != "queued":
+                continue
+            pred = turn.plan.predecessors.get(mid)
+            if pred is None or turn.member_states.get(pred) in settled:
+                self._dispatch_slot(state, turn, mid)
+
+    def _dispatch_delegation_round(
+        self,
+        state: _RoomState,
+        turn: _TurnState,
+        *,
+        targets: list[str],
+        next_round: int,
+        source_text: str,
+        takeover_ids: set[str] | None = None,
+    ) -> None:
+        takeover = takeover_ids or set()
+        turn.delegation_round = next_round
+        turn.active_delegation_targets = set(targets)
+        turn.active_delegation_results = []
+        for tid in targets:
+            turn.slot_jobs[tid] = {
+                "kind": "assign",
+                "may_skip": False,
+                "delegation_round": next_round,
+                "delegation_limit": turn.delegation_budget,
+                "source_text": source_text,
+            }
+            if tid in takeover and turn.member_states.get(tid) == "queued":
+                # Keep queued waiting-chain predecessor; slot will launch with kind="assign" when its turn arrives.
+                continue
+            self._dispatch_slot(state, turn, tid)
+
+    def _maybe_delegate_from_lead(
+        self,
+        state: _RoomState,
+        turn: _TurnState,
+        lead_member: RoomMember,
+        raw_reply_text: str,
+        source_seq: int,
+        *,
+        job_kind: str,
+        is_public_round: bool,
+    ) -> str:
+        """Process `@` delegation from the current lead; returns optional notice text appended to lead's reply."""
+        if turn.cancelled or turn.decision_paused or job_kind not in ("user", "report"):
+            return ""
+        online = [m for m in state.members.values() if m.online]
+        requested = extract_mentioned_member_ids(raw_reply_text, online, exclude_member_id=lead_member.member_id)
+        if not requested:
+            return ""
+
+        eligible: list[str] = []
+        takeover_ids: set[str] = set()
+        already_started: list[str] = []
+
+        for tid in requested:
+            st = turn.member_states.get(tid)
+            if st == "queued":
+                eligible.append(tid)
+                takeover_ids.add(tid)
+            elif st in ("eliminated", "not_targeted", None):
+                eligible.append(tid)
+            elif job_kind == "report" and st in ("done", "skipped", "failed"):
+                eligible.append(tid)
+            elif is_public_round and job_kind == "user":
+                already_started.append(tid)
+            else:
+                eligible.append(tid)
+
+        if already_started:
+            names = "、".join(state.members[t].display_name if t in state.members else t for t in already_started)
+            self.store.append(
+                state.room_id,
+                RoomEvent(
+                    room_id=state.room_id,
+                    turn_id=turn.turn_id,
+                    kind="notice",
+                    speaker_id="system",
+                    speaker_name="系统",
+                    role="system",
+                    text=f"成员 {names} 本轮已开始或已完成接话，未重复调用。",
+                    meta={"source_seq": source_seq, "internal": True},
+                ),
+            )
+
+        if not eligible:
+            return ""
+
+        next_round = turn.delegation_round + 1
+        if next_round > turn.delegation_budget:
+            if next_round <= self.max_delegation_hard_cap:
+                turn.paused_delegation = {
+                    "targets": eligible,
+                    "takeover_ids": list(takeover_ids),
+                    "next_round": next_round,
+                    "source_text": raw_reply_text,
+                    "source_seq": source_seq,
+                }
+                return (
+                    f"⏸️ 已达本轮 {turn.delegation_budget} 轮自动分派上限，未继续转发 @；"
+                    f"发 /continue 可再续 2 轮（硬上限 {self.max_delegation_hard_cap} 轮）。"
+                )
+            return f"⏹️ 已达自动分派硬上限（{self.max_delegation_hard_cap} 轮），未再继续转发 @。"
+
+        self._dispatch_delegation_round(
+            state,
+            turn,
+            targets=eligible,
+            next_round=next_round,
+            source_text=raw_reply_text,
+            takeover_ids=takeover_ids,
+        )
+        return ""
+
+    def _has_pending_non_report_work(self, turn: _TurnState) -> bool:
+        if turn.active_delegation_targets:
+            return True
+        for st in turn.member_states.values():
+            if st in ("queued", "dispatched"):
+                return True
+        return False
+
+    def _maybe_dispatch_report(self, state: _RoomState, turn: _TurnState, *, force_summary_check: bool = False) -> None:
+        if turn.cancelled or turn.decision_paused or turn.report_in_flight:
+            return
+        lead_id = self.resolve_lead_id(state.room_id)
+        if not lead_id:
+            return
+        lead_member = state.members.get(lead_id)
+        if lead_member is None or not lead_member.online:
+            return
+
+        if not force_summary_check:
+            if turn.active_delegation_targets or not turn.active_delegation_results:
+                return
+            summary_items = list(turn.pending_summary_items)
+            turn.pending_summary_items.clear()
+            results = list(turn.active_delegation_results)
+            turn.active_delegation_results.clear()
+            guidance = self._compose_prompt_guidance(
+                state,
+                turn,
+                lead_member,
+                kind="report",
+                is_lead=True,
+                may_skip=False,
+                delegation_round=turn.delegation_round,
+                delegation_limit=turn.delegation_budget,
+                summary_items=summary_items,
+                delegation_results=results,
+                summary_only=False,
+            )
             job = self._build_user_dispatch_job(
                 state,
                 turn,
-                member,
-                is_lead=(member.member_id == lead_id),
+                lead_member,
+                is_lead=True,
                 may_skip=False,
+                prompt_suffix=guidance,
+                kind="report",
+                delegation_round=turn.delegation_round,
+                delegation_limit=turn.delegation_budget,
+                exclude_user_seq=True,
+                meta={"summary_only": False},
             )
+            turn.report_in_flight = True
             self._enqueue_job(state, job)
+            return
+
+        if not turn.pending_summary_items or not turn.lead_settled or self._has_pending_non_report_work(turn):
+            return
+        lead_ticket = turn.tickets.get(lead_id)
+        lead_group = (lead_ticket.group_openid if lead_ticket and lead_ticket.group_openid else lead_member.group_openid)
+        if lead_ticket is None or not lead_ticket.is_valid() or not lead_group:
+            return
+        summary_items = list(turn.pending_summary_items)
+        turn.pending_summary_items.clear()
+        guidance = self._compose_prompt_guidance(
+            state,
+            turn,
+            lead_member,
+            kind="report",
+            is_lead=True,
+            may_skip=False,
+            delegation_round=turn.delegation_round,
+            delegation_limit=turn.delegation_budget,
+            summary_items=summary_items,
+            summary_only=True,
+        )
+        job = self._build_user_dispatch_job(
+            state,
+            turn,
+            lead_member,
+            is_lead=True,
+            may_skip=False,
+            prompt_suffix=guidance,
+            kind="report",
+            delegation_round=turn.delegation_round,
+            delegation_limit=turn.delegation_budget,
+            exclude_user_seq=True,
+            meta={"summary_only": True},
+        )
+        turn.report_in_flight = True
+        self._enqueue_job(state, job)
 
     async def poll(self, room_id: str, *, member_id: str, timeout: float = 25.0) -> list[dict[str, Any]]:
         rid = validate_room_id(room_id)
@@ -670,12 +1096,45 @@ class RoomHub:
 
         effective_turn_id = turn_id or (job.turn_id if job is not None else "")
         turn = state.turns.get(effective_turn_id) if effective_turn_id else None
-        if turn is not None and turn.cancelled:
-            return {"ok": True, "accepted": False, "reason": "turn_cancelled", "should_send": False}
+        lead_id = self.resolve_lead_id(rid)
+        job_kind = job.kind if job is not None else "user"
+        summary_only = bool(job.meta.get("summary_only")) if job is not None else False
 
+        if job_kind == "relay":
+            return {"ok": True, "accepted": True, "should_send": False, "delivery_mode": "relay_ack", "lead_id": lead_id}
+
+        if turn is not None and turn.cancelled:
+            return {"ok": True, "accepted": False, "reason": "turn_cancelled", "should_send": False, "lead_id": lead_id}
+
+        if job_kind == "report" and turn is not None:
+            turn.report_in_flight = False
+
+        plan = turn.plan if turn is not None else None
+        was_public_lead = bool(plan and plan.is_public and mid == plan.lead_id and job_kind == "user")
+        was_public_immediate_non_lead = bool(
+            plan and plan.is_public and mid in plan.immediate_ids and mid != plan.lead_id and job_kind == "user"
+        )
+        display_name = member.display_name if member else mid
         clean_text = (text or "").strip()
-        if not ok:
-            if clean_text or error:
+
+        def _settle_lead_if_needed() -> None:
+            if turn is not None and was_public_lead and not turn.lead_settled:
+                turn.lead_settled = True
+                if turn.lead_done_event is not None:
+                    turn.lead_done_event.set()
+
+        def _record_delegation_outcome(label: str) -> bool:
+            if turn is not None and job_kind == "assign" and mid in turn.active_delegation_targets:
+                turn.active_delegation_targets.discard(mid)
+                turn.active_delegation_results.append((mid, display_name, label))
+                return True
+            return False
+
+        if not ok or not clean_text:
+            if turn is not None:
+                if job_kind != "report":
+                    turn.member_states[mid] = "failed" if not ok else "done"
+            if not ok and (clean_text or error):
                 self.store.append(
                     rid,
                     RoomEvent(
@@ -683,18 +1142,66 @@ class RoomHub:
                         turn_id=effective_turn_id,
                         kind="notice",
                         speaker_id=mid,
-                        speaker_name=member.display_name if member else mid,
+                        speaker_name=display_name,
                         role="system",
                         text=f"回复失败：{error or clean_text}",
                         meta={"job_id": job_id, "internal": True},
                     ),
                 )
-            return {"ok": True, "accepted": False, "reason": "error", "should_send": False}
+            _settle_lead_if_needed()
+            if _record_delegation_outcome("失败" if not ok else "空回复") and turn is not None:
+                self._maybe_dispatch_report(state, turn)
+            if turn is not None:
+                self._advance_waiting_chain(state, turn)
+                self._maybe_dispatch_report(state, turn, force_summary_check=True)
+            return {
+                "ok": True,
+                "accepted": False,
+                "reason": "error" if not ok else "empty",
+                "should_send": False,
+                "lead_id": lead_id,
+            }
 
-        if not clean_text:
-            return {"ok": True, "accepted": False, "reason": "empty", "should_send": False}
+        may_skip = bool(job.may_skip) if job is not None else False
+        if may_skip and is_skip_reply(clean_text):
+            ev = self.store.append(
+                rid,
+                RoomEvent(
+                    room_id=rid,
+                    turn_id=effective_turn_id,
+                    kind="reply",
+                    speaker_id=mid,
+                    speaker_name=display_name,
+                    role="member",
+                    text=SKIP_MARKER,
+                    meta={"job_id": job_id, "silent": True},
+                ),
+            )
+            if member is not None and ev.seq > member.last_seen_seq:
+                member.last_seen_seq = ev.seq
+            if turn is not None:
+                turn.member_states[mid] = "skipped"
+                self._advance_waiting_chain(state, turn)
+                self._maybe_dispatch_report(state, turn, force_summary_check=True)
+            return {
+                "ok": True,
+                "accepted": True,
+                "silent": True,
+                "seq": ev.seq,
+                "event_id": ev.event_id,
+                "should_send": False,
+                "delivery_mode": "skipped",
+                "lead_id": lead_id,
+            }
 
-        lead_id = self.resolve_lead_id(rid)
+        needs_decision = has_need_decision_marker(clean_text)
+        send_text = strip_need_decision_marker(clean_text) if needs_decision else clean_text
+        if needs_decision:
+            send_text = f"{send_text}\n\n{NEED_DECISION_NOTICE}".strip() if send_text else NEED_DECISION_NOTICE
+            if turn is not None:
+                turn.decision_paused = True
+                turn.paused_delegation = None
+
         ev = self.store.append(
             rid,
             RoomEvent(
@@ -702,24 +1209,115 @@ class RoomHub:
                 turn_id=effective_turn_id,
                 kind="reply",
                 speaker_id=mid,
-                speaker_name=member.display_name if member else mid,
+                speaker_name=display_name,
                 role="lead" if mid == lead_id else "member",
-                text=clean_text,
-                meta={"job_id": job_id},
+                text=send_text,
+                meta={
+                    "job_id": job_id,
+                    "needs_decision": needs_decision,
+                    "job_kind": job_kind,
+                },
             ),
         )
         if member is not None and ev.seq > member.last_seen_seq:
             member.last_seen_seq = ev.seq
+        if turn is not None and job_kind != "report":
+            turn.member_states[mid] = "done"
 
+        # Lead-first release gate: parallel immediate non-lead members finish thinking concurrently,
+        # then hold QQ delivery until lead has settled (or timed out) so lead lands first in the group.
+        if (
+            turn is not None
+            and was_public_immediate_non_lead
+            and turn.lead_done_event is not None
+            and not turn.lead_settled
+            and not self._shutdown
+        ):
+            try:
+                await asyncio.wait_for(turn.lead_done_event.wait(), timeout=self.lead_release_timeout_seconds)
+            except asyncio.TimeoutError:
+                logger.warning("Lead-first release gate timed out in room=%s turn=%s; releasing %s.", rid, effective_turn_id, mid)
+            if turn.cancelled:
+                return {"ok": True, "accepted": False, "reason": "turn_cancelled", "should_send": False, "lead_id": lead_id}
+            if self.lead_release_grace_seconds > 0 and not self._shutdown:
+                await asyncio.sleep(self.lead_release_grace_seconds)
+                if turn.cancelled:
+                    return {"ok": True, "accepted": False, "reason": "turn_cancelled", "should_send": False, "lead_id": lead_id}
+
+        # Lead-only @ delegation (runs BEFORE advancing the waiting chain so queued waiting slots are taken over cleanly).
+        if turn is not None and member is not None and mid == lead_id and not summary_only and not needs_decision:
+            delegate_notice = self._maybe_delegate_from_lead(
+                state,
+                turn,
+                member,
+                clean_text,
+                ev.seq,
+                job_kind=job_kind,
+                is_public_round=bool(plan and plan.is_public),
+            )
+            if delegate_notice:
+                send_text = f"{send_text}\n\n{delegate_notice}".strip()
+
+        _settle_lead_if_needed()
+
+        # Resolve ticket-holder projection BEFORE dispatching the final delegation report so
+        # `relay_mode="summary"` items are already buffered when lead's report prompt is built.
         ticket = turn.tickets.get(mid) if turn is not None else None
-        reply_msg_id = ticket.msg_id if (ticket is not None and ticket.is_valid()) else ""
         group_openid = (
             (ticket.group_openid if ticket is not None and ticket.group_openid else "")
             or (member.group_openid if member is not None else "")
             or (job.group_openid if job is not None else "")
         )
-        if ticket is not None and ticket.is_valid():
+        reply_msg_id = ""
+        should_send = False
+        delivery_mode = "archived"
+
+        if ticket is not None and ticket.is_valid() and group_openid:
             ticket.consume()
+            reply_msg_id = ticket.msg_id
+            should_send = True
+            delivery_mode = "direct"
+        elif turn is not None and mid != lead_id:
+            rmode = (member.relay_mode if member is not None else "summary").strip().lower()
+            if rmode == "relay" and lead_id:
+                lead_member = state.members.get(lead_id)
+                lead_ticket = turn.tickets.get(lead_id)
+                lead_group = (
+                    (lead_ticket.group_openid if lead_ticket and lead_ticket.group_openid else "")
+                    or (lead_member.group_openid if lead_member else "")
+                )
+                if lead_member is not None and lead_member.online and lead_ticket is not None and lead_ticket.is_valid() and lead_group:
+                    lead_ticket.consume()
+                    relay_job = DispatchJob(
+                        job_id=f"j_{uuid.uuid4().hex[:12]}",
+                        room_id=rid,
+                        turn_id=turn.turn_id,
+                        member_id=lead_id,
+                        kind="relay",
+                        sender_name=turn.sender_name,
+                        sender_openid=turn.sender_openid,
+                        group_openid=lead_group,
+                        reply_msg_id=lead_ticket.msg_id,
+                        is_lead=True,
+                        relay_from_name=display_name,
+                        relay_text=f"【{display_name}】\n{send_text}",
+                        meta={"source_seq": ev.seq, "source_member_id": mid},
+                    )
+                    self._enqueue_job(state, relay_job)
+                    delivery_mode = "relay"
+                else:
+                    delivery_mode = "archived"
+            elif rmode == "summary":
+                turn.pending_summary_items.append((display_name, send_text))
+                delivery_mode = "summary"
+            elif rmode == "off":
+                delivery_mode = "off"
+
+        if _record_delegation_outcome("完成") and turn is not None:
+            self._maybe_dispatch_report(state, turn)
+        if turn is not None:
+            self._advance_waiting_chain(state, turn)
+            self._maybe_dispatch_report(state, turn, force_summary_check=True)
 
         return {
             "ok": True,
@@ -727,9 +1325,10 @@ class RoomHub:
             "seq": ev.seq,
             "event_id": ev.event_id,
             "lead_id": lead_id,
-            "should_send": bool(reply_msg_id and group_openid),
-            "delivery_mode": "direct" if reply_msg_id else "archived",
-            "send_text": clean_text,
+            "needs_decision": needs_decision,
+            "should_send": should_send,
+            "delivery_mode": delivery_mode,
+            "send_text": send_text,
             "reply_msg_id": reply_msg_id,
             "group_openid": group_openid,
         }
@@ -742,7 +1341,45 @@ class RoomHub:
             dropped = self._cancel_active_turn(state, reason=f"control:{act}")
             return {"ok": True, "room_id": rid, "action": "stop", "dropped_jobs": dropped}
         if act == "continue":
-            return {"ok": False, "room_id": rid, "action": "continue", "message": "当前没有等待续杯的分派任务。"}
+            turn = state.turns.get(state.active_turn_id) if state.active_turn_id else None
+            if turn is None or turn.cancelled or turn.paused_delegation is None:
+                return {"ok": False, "room_id": rid, "action": "continue", "message": "当前没有等待续杯的分派任务。"}
+            if turn.delegation_budget >= self.max_delegation_hard_cap:
+                return {
+                    "ok": False,
+                    "room_id": rid,
+                    "action": "continue",
+                    "message": f"⏹️ 已达自动分派硬上限（{self.max_delegation_hard_cap} 轮），无法继续续杯。",
+                }
+            turn.delegation_budget = min(self.max_delegation_hard_cap, turn.delegation_budget + 2)
+            paused = turn.paused_delegation
+            turn.paused_delegation = None
+            targets = [str(t) for t in (paused.get("targets") or []) if str(t) in state.members and state.members[str(t)].online]
+            takeover_ids = {str(t) for t in (paused.get("takeover_ids") or [])}
+            next_round = int(paused.get("next_round") or (turn.delegation_round + 1))
+            if not targets:
+                return {"ok": False, "room_id": rid, "action": "continue", "message": "⚠️ 等待续杯的目标成员当前均不在线。"}
+            self._dispatch_delegation_round(
+                state,
+                turn,
+                targets=targets,
+                next_round=next_round,
+                source_text=str(paused.get("source_text") or ""),
+                takeover_ids=takeover_ids,
+            )
+            self._advance_waiting_chain(state, turn)
+            return {
+                "ok": True,
+                "room_id": rid,
+                "action": "continue",
+                "new_budget": turn.delegation_budget,
+                "round": next_round,
+                "targets": targets,
+                "message": (
+                    f"▶️ 已续杯 2 轮（当前上限 {turn.delegation_budget}/{self.max_delegation_hard_cap} 轮），"
+                    f"正在继续派发第 {next_round} 轮任务…"
+                ),
+            }
         raise ValueError(f"Unsupported control action: {action!r}")
 
     def events(self, room_id: str, *, limit: int = 20, after_seq: int | None = None) -> dict[str, Any]:
@@ -765,6 +1402,7 @@ class RoomHub:
         state = self._rooms.get(rid)
         members = [m.to_dict() for m in (state.members.values() if state else ())]
         pending_count = sum(len(q) for q in state.pending_jobs.values()) if state else 0
+        active_turn = state.turns.get(state.active_turn_id) if (state and state.active_turn_id) else None
         return {
             "ok": True,
             "room_id": rid,
@@ -773,6 +1411,10 @@ class RoomHub:
             "persisted_lead_id": self.store.current_lead_id(rid),
             "lead_id": self.resolve_lead_id(rid),
             "active_turn_id": state.active_turn_id if state else None,
+            "delegation_round": active_turn.delegation_round if active_turn else 0,
+            "delegation_budget": active_turn.delegation_budget if active_turn else self.max_delegation_rounds,
+            "paused_delegation": bool(active_turn and active_turn.paused_delegation is not None),
+            "decision_paused": bool(active_turn and active_turn.decision_paused),
             "pending_jobs": pending_count,
             "active_jobs": len(state.active_jobs) if state else 0,
             "members": members,
