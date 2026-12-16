@@ -1,6 +1,7 @@
 """Host-side shared group-chat room hub, JSONL store, and long-poll client."""
 
 from mochipaw.room.client import RoomClient
+from mochipaw.room.election import ElectionState, match_member_by_name, parse_vote_target, tally_votes
 from mochipaw.room.hub import RoomHTTPServer, RoomHub, compute_ingest_fingerprint
 from mochipaw.room.models import (
     DispatchJob,
@@ -27,6 +28,7 @@ from mochipaw.room.valves import (
 
 __all__ = [
     "DispatchJob",
+    "ElectionState",
     "NEED_DECISION_MARKER",
     "NEED_DECISION_NOTICE",
     "RoomClient",
@@ -44,9 +46,12 @@ __all__ = [
     "has_need_decision_marker",
     "is_skip_reply",
     "mask_markdown_non_prose",
+    "match_member_by_name",
+    "parse_vote_target",
     "plan_turn",
     "resolve_user_explicit_mentions",
     "strip_need_decision_marker",
+    "tally_votes",
     "utf8_truncate",
     "validate_member_id",
     "validate_room_id",

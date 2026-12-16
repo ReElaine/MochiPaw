@@ -5,6 +5,7 @@ import hmac
 import json
 import logging
 import re
+import secrets
 import time
 import uuid
 from collections import deque
@@ -12,6 +13,16 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Sequence
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from mochipaw.room.election import (
+    ElectionState,
+    build_inauguration_hint,
+    build_speech_prompt,
+    build_vote_prompt,
+    format_tally_text,
+    match_member_by_name,
+    parse_vote_target,
+    tally_votes,
+)
 from mochipaw.room.models import (
     DispatchJob,
     RoomEvent,
@@ -37,7 +48,7 @@ from mochipaw.room.valves import (
 logger = logging.getLogger(__name__)
 
 _MAX_HTTP_BODY_BYTES = 2 * 1024 * 1024
-_PUBLIC_CONTEXT_KINDS = frozenset({"user", "reply", "lead_changed", "system"})
+_PUBLIC_CONTEXT_KINDS = frozenset({"user", "reply", "lead_changed"})
 _ROOM_ROUTE_RE = re.compile(r"^/v1/rooms/([^/]+)/([a-z]+)$")
 
 
@@ -120,6 +131,7 @@ class _RoomState:
     poll_waiters: dict[str, list[asyncio.Event]] = field(default_factory=dict)
     active_turn_id: str | None = None
     active_jobs: dict[str, DispatchJob] = field(default_factory=dict)  # job_id -> DispatchJob
+    active_election: ElectionState | None = None
 
 
 class RoomHub:
@@ -138,9 +150,13 @@ class RoomHub:
         passive_reply_window_seconds: int = 280,
         lead_release_timeout_seconds: float = 120.0,
         lead_release_grace_seconds: float = 0.05,
+        election_enabled: bool = False,
+        election_interval_hours: float = 168.0,
+        election_allow_self_vote: bool = False,
         coin_flip: Callable[[float], bool] | None = None,
         draw_order: Callable[[Sequence[str]], list[str]] | None = None,
         pick_one: Callable[[Sequence[str]], str] | None = None,
+        shuffle_fn: Callable[[list[str]], None] | None = None,
     ) -> None:
         self.store = store
         self.context_max_bytes = max(256, int(context_max_bytes))
@@ -152,9 +168,14 @@ class RoomHub:
         self.passive_reply_window_seconds = max(10, int(passive_reply_window_seconds))
         self.lead_release_timeout_seconds = max(0.1, float(lead_release_timeout_seconds))
         self.lead_release_grace_seconds = max(0.0, float(lead_release_grace_seconds))
+        self.election_enabled = bool(election_enabled)
+        self.election_interval_hours = max(0.0, float(election_interval_hours))
+        self.election_allow_self_vote = bool(election_allow_self_vote)
         self._coin_flip = coin_flip
         self._draw_order = draw_order or draw_waiting_order
         self._pick_one = pick_one
+        self._shuffle_fn = shuffle_fn or secrets.SystemRandom().shuffle
+        self._started_at = time.time()
         self._rooms: dict[str, _RoomState] = {}
         self._shutdown = False
 
@@ -289,6 +310,7 @@ class RoomHub:
                 if turn.member_states.get(mid) in ("queued", "dispatched"):
                     turn.member_states[mid] = "failed"
                     self._advance_waiting_chain(state, turn)
+        self._handle_election_member_offline(state, mid)
         self._notify_member(state, mid)
         return {"ok": True, "room_id": rid, "member_id": mid}
 
@@ -558,7 +580,9 @@ class RoomHub:
                 continue
             if ev.kind not in _PUBLIC_CONTEXT_KINDS:
                 continue
-            if ev.meta.get("silent") or ev.meta.get("internal"):
+            if ev.meta.get("silent") or ev.meta.get("internal") or ev.meta.get("context_exclude") or ev.meta.get("is_command_output"):
+                continue
+            if ev.kind == "user" and ev.text.strip().startswith("/"):
                 continue
             if ev.speaker_id == mid:
                 continue
@@ -633,6 +657,12 @@ class RoomHub:
         group_openid = (ticket.group_openid if ticket is not None and ticket.group_openid else member.group_openid)
 
         body_parts: list[str] = []
+        job_meta = dict(meta or {})
+        if kind == "user" and is_lead:
+            inaug = self.store.pending_inauguration(state.room_id)
+            if inaug is not None and str(inaug.meta.get("new_lead_id") or "").strip() == member.member_id:
+                body_parts.append(build_inauguration_hint(inaug))
+                job_meta["inauguration_election_id"] = str(inaug.meta.get("election_id") or inaug.event_id or "").strip()
         if kind == "user":
             if turn.user_text:
                 body_parts.append(f"[{turn.sender_name}] {turn.user_text}")
@@ -661,7 +691,7 @@ class RoomHub:
             is_lead=is_lead,
             delegation_round=delegation_round,
             delegation_limit=delegation_limit or self.max_delegation_rounds,
-            meta=dict(meta or {}),
+            meta=job_meta,
         )
 
     def _lock_and_start_turn(self, state: _RoomState, turn: _TurnState) -> None:
@@ -1103,6 +1133,9 @@ class RoomHub:
         if job_kind == "relay":
             return {"ok": True, "accepted": True, "should_send": False, "delivery_mode": "relay_ack", "lead_id": lead_id}
 
+        if job_kind in ("election_speech", "election_vote"):
+            return self._handle_election_reply(state, job, mid, member, ok=ok, text=text, error=error)
+
         if turn is not None and turn.cancelled:
             return {"ok": True, "accepted": False, "reason": "turn_cancelled", "should_send": False, "lead_id": lead_id}
 
@@ -1195,9 +1228,10 @@ class RoomHub:
             }
 
         needs_decision = has_need_decision_marker(clean_text)
-        send_text = strip_need_decision_marker(clean_text) if needs_decision else clean_text
+        body_text = strip_need_decision_marker(clean_text) if needs_decision else clean_text
+        send_text = body_text
         if needs_decision:
-            send_text = f"{send_text}\n\n{NEED_DECISION_NOTICE}".strip() if send_text else NEED_DECISION_NOTICE
+            send_text = f"{body_text}\n\n{NEED_DECISION_NOTICE}".strip() if body_text else NEED_DECISION_NOTICE
             if turn is not None:
                 turn.decision_paused = True
                 turn.paused_delegation = None
@@ -1211,7 +1245,7 @@ class RoomHub:
                 speaker_id=mid,
                 speaker_name=display_name,
                 role="lead" if mid == lead_id else "member",
-                text=send_text,
+                text=body_text or send_text,
                 meta={
                     "job_id": job_id,
                     "needs_decision": needs_decision,
@@ -1219,6 +1253,25 @@ class RoomHub:
                 },
             ),
         )
+        if job is not None and job.meta.get("inauguration_election_id"):
+            self.store.append(
+                rid,
+                RoomEvent(
+                    room_id=rid,
+                    turn_id=effective_turn_id,
+                    kind="system",
+                    speaker_id="system",
+                    speaker_name="选举委员会",
+                    role="system",
+                    text="新任主控已发表就职感言",
+                    meta={
+                        "inauguration_done": True,
+                        "election_id": str(job.meta.get("inauguration_election_id") or ""),
+                        "internal": True,
+                        "context_exclude": True,
+                    },
+                ),
+            )
         if member is not None and ev.seq > member.last_seen_seq:
             member.last_seen_seq = ev.seq
         if turn is not None and job_kind != "report":
@@ -1333,13 +1386,440 @@ class RoomHub:
             "group_openid": group_openid,
         }
 
-    def control(self, room_id: str, *, action: str, member_id: str = "") -> dict[str, Any]:
+    # ---------------- Stage B4: Silent background lead election ----------------
+
+    def _election_candidates(self, state: _RoomState, candidate_ids: Sequence[str]) -> list[RoomMember]:
+        return [state.members[cid] for cid in candidate_ids if cid in state.members]
+
+    def _cancel_active_election(self, state: _RoomState, *, reason: str = "stop") -> bool:
+        el = state.active_election
+        if el is None or el.phase in ("done", "cancelled"):
+            return False
+        el.phase = "cancelled"
+        state.active_election = None
+        for q in state.pending_jobs.values():
+            kept = deque(j for j in q if j.kind not in ("election_speech", "election_vote"))
+            q.clear()
+            q.extend(kept)
+        for jid in list(el.active_job_ids):
+            state.active_jobs.pop(jid, None)
+        self.store.append(
+            state.room_id,
+            RoomEvent(
+                room_id=state.room_id,
+                kind="system",
+                speaker_id="system",
+                speaker_name="选举委员会",
+                role="system",
+                text=f"后台主控选举已取消（{reason}）。",
+                meta={"election_id": el.election_id, "context_exclude": True, "internal": True},
+            ),
+        )
+        return True
+
+    def start_election(self, room_id: str, *, reason: str = "manual", force: bool = False) -> dict[str, Any]:
+        """Start a silent, zero-QQ-message lead election (1 round serial speech -> 1 round vote -> tally)."""
+        rid = validate_room_id(room_id)
+        state = self._state(rid)
+        if state.active_election is not None and state.active_election.phase in ("speech", "vote"):
+            phase_lbl = "拉票发言" if state.active_election.phase == "speech" else "投票表决"
+            return {
+                "ok": False,
+                "room_id": rid,
+                "message": f"⏳ 本轮主控选举正在后台进行中（当前阶段：{phase_lbl}），请稍候片刻。",
+            }
+        active_turn = state.turns.get(state.active_turn_id) if state.active_turn_id else None
+        if active_turn is not None and not active_turn.cancelled and self._has_pending_non_report_work(active_turn):
+            if not force:
+                return {
+                    "ok": False,
+                    "room_id": rid,
+                    "message": "⚠️ 当前有进行中的群聊轮次，请等待结束后再试，或发送 /room elect force 强制开始。",
+                }
+            self._cancel_active_turn(state, reason="election_force")
+
+        online = [m for m in state.members.values() if m.online]
+        if len(online) < 2:
+            return {"ok": False, "room_id": rid, "message": "⚠️ 当前在线成员不足 2 人，无法举行主控选举。"}
+
+        cids = [m.member_id for m in online]
+        order = list(cids)
+        self._shuffle_fn(order)
+        prev_lead_id = self.resolve_lead_id(rid)
+        el = ElectionState(
+            election_id=f"el_{uuid.uuid4().hex[:10]}",
+            room_id=rid,
+            reason=reason,
+            phase="speech",
+            started_at=time.time(),
+            prev_lead_id=prev_lead_id,
+            candidate_ids=cids,
+            speech_order=order,
+        )
+        state.active_election = el
+        names = "、".join(f"「{m.display_name}」" for m in online)
+        trigger_lbl = "群主强制发起" if reason == "manual" else "定期自动触发"
+        self.store.append(
+            rid,
+            RoomEvent(
+                room_id=rid,
+                kind="system",
+                speaker_id="system",
+                speaker_name="选举委员会",
+                role="system",
+                text=f"开始后台静默主控选举（{trigger_lbl}，参选：{names}，顺序：{' → '.join(state.members[c].display_name for c in order)}）。",
+                meta={"election_id": el.election_id, "reason": reason, "context_exclude": True},
+            ),
+        )
+        self._dispatch_next_election_speech(state, el)
+        return {
+            "ok": True,
+            "room_id": rid,
+            "election_id": el.election_id,
+            "candidates": cids,
+            "speech_order": order,
+            "message": (
+                f"🗳️ 已在宿主机后台发起主控选举（参选：{names}，不消耗 QQ 主动消息）。\n"
+                "大家正在闭门拉票与投票；选完后你下次在群里发消息时，新任主控会自动发表就职感言，随时可发 /room tail 20 围观完整辩论！"
+            ),
+        }
+
+    def _dispatch_next_election_speech(self, state: _RoomState, el: ElectionState) -> None:
+        if el.phase != "speech":
+            return
+        while el.speech_index < len(el.speech_order):
+            cid = el.speech_order[el.speech_index]
+            member = state.members.get(cid)
+            if member is None or not member.online:
+                disp = member.display_name if member else cid
+                el.speeches.append((cid, disp, "（离线弃权）"))
+                el.speech_index += 1
+                continue
+            prev_lead = state.members.get(el.prev_lead_id) if el.prev_lead_id else None
+            prev_name = prev_lead.display_name if prev_lead else (el.prev_lead_id or "无")
+            prompt = build_speech_prompt(
+                member,
+                all_candidates=self._election_candidates(state, el.candidate_ids),
+                prev_lead_name=prev_name,
+                prior_speeches=el.speeches,
+                reason=el.reason,
+            )
+            job = DispatchJob(
+                job_id=f"je_{uuid.uuid4().hex[:10]}",
+                room_id=state.room_id,
+                turn_id=el.election_id,
+                member_id=cid,
+                kind="election_speech",
+                prompt=prompt,
+                context_text="",
+                context_upto_seq=self.store.last_seq(state.room_id),
+                may_skip=False,
+                is_lead=(cid == el.prev_lead_id),
+                meta={"election_id": el.election_id, "silent_turn": True},
+            )
+            el.active_job_ids.add(job.job_id)
+            self._enqueue_job(state, job)
+            return
+
+        # All speeches finished -> move to parallel voting phase
+        el.phase = "vote"
+        all_cands = self._election_candidates(state, el.candidate_ids)
+        el.pending_voters = set(el.candidate_ids)
+        for cid in list(el.candidate_ids):
+            voter = state.members.get(cid)
+            if voter is None or not voter.online:
+                el.votes[cid] = None
+                el.vote_notes[cid] = "offline"
+                el.pending_voters.discard(cid)
+                continue
+            prompt = build_vote_prompt(
+                voter,
+                all_candidates=all_cands,
+                speeches=el.speeches,
+                allow_self_vote=self.election_allow_self_vote,
+            )
+            job = DispatchJob(
+                job_id=f"jv_{uuid.uuid4().hex[:10]}",
+                room_id=state.room_id,
+                turn_id=el.election_id,
+                member_id=cid,
+                kind="election_vote",
+                prompt=prompt,
+                context_text="",
+                context_upto_seq=self.store.last_seq(state.room_id),
+                may_skip=False,
+                is_lead=(cid == el.prev_lead_id),
+                meta={"election_id": el.election_id, "silent_turn": True},
+            )
+            el.active_job_ids.add(job.job_id)
+            self._enqueue_job(state, job)
+        if not el.pending_voters:
+            self._finalize_election(state, el)
+
+    def _finalize_election(self, state: _RoomState, el: ElectionState) -> None:
+        if el.phase in ("done", "cancelled"):
+            return
+        name_map = {
+            cid: (state.members[cid].display_name if cid in state.members else cid)
+            for cid in el.candidate_ids
+        }
+        online_cids = [cid for cid in el.candidate_ids if cid in state.members and state.members[cid].online]
+        eligible_pool = online_cids or list(el.candidate_ids)
+        res = tally_votes(el.votes, eligible_pool, pick_one=self._pick_one)
+        winner_id = str(res["winner_id"])
+        winner_name = name_map.get(winner_id, winner_id)
+        prev_id = el.prev_lead_id
+        prev_name = name_map.get(prev_id, prev_id) if prev_id else ""
+        reelected = bool(prev_id and winner_id == prev_id)
+        tally_text = format_tally_text(res["tally"], name_map)
+        tie_note = "（平票抽签决胜）" if res["tiebreak"] else ""
+        verb = "成功连任" if reelected else "当选新任"
+        summary = f"「{winner_name}」{verb}主控！票型：{tally_text}{tie_note}"
+
+        self.store.append(
+            state.room_id,
+            RoomEvent(
+                room_id=state.room_id,
+                turn_id=el.election_id,
+                kind="lead_changed",
+                speaker_id="system",
+                speaker_name="选举委员会",
+                role="system",
+                text=summary,
+                meta={
+                    "election_id": el.election_id,
+                    "reason": el.reason,
+                    "prev_lead_id": prev_id or "",
+                    "prev_lead_name": prev_name,
+                    "new_lead_id": winner_id,
+                    "new_lead_name": winner_name,
+                    "reelected": reelected,
+                    "votes": dict(el.votes),
+                    "vote_notes": dict(el.vote_notes),
+                    "tally": dict(res["tally"]),
+                    "tally_text": tally_text,
+                    "tiebreak": bool(res["tiebreak"]),
+                    "inauguration_pending": True,
+                },
+            ),
+        )
+        el.phase = "done"
+        state.active_election = None
+        logger.info("Room=%s election %s finished: %s", state.room_id, el.election_id, summary)
+
+    def _handle_election_member_offline(self, state: _RoomState, member_id: str) -> None:
+        el = state.active_election
+        if el is None or el.phase not in ("speech", "vote"):
+            return
+        disp = state.members[member_id].display_name if member_id in state.members else member_id
+        if el.phase == "speech" and el.speech_index < len(el.speech_order) and el.speech_order[el.speech_index] == member_id:
+            el.speeches.append((member_id, disp, "（离线弃权）"))
+            el.speech_index += 1
+            self._dispatch_next_election_speech(state, el)
+        elif el.phase == "vote" and member_id in el.pending_voters:
+            el.votes[member_id] = None
+            el.vote_notes[member_id] = "offline"
+            el.pending_voters.discard(member_id)
+            if not el.pending_voters:
+                self._finalize_election(state, el)
+
+    def _handle_election_reply(
+        self,
+        state: _RoomState,
+        job: DispatchJob | None,
+        member_id: str,
+        member: RoomMember | None,
+        *,
+        ok: bool,
+        text: str,
+        error: str,
+    ) -> dict[str, Any]:
+        rid = state.room_id
+        el = state.active_election
+        if job is not None and el is not None:
+            el.active_job_ids.discard(job.job_id)
+        if el is None or el.phase not in ("speech", "vote"):
+            return {"ok": True, "accepted": False, "reason": "no_active_election", "should_send": False, "lead_id": self.resolve_lead_id(rid)}
+        if job is not None and str(job.meta.get("election_id") or "") not in ("", el.election_id):
+            return {"ok": True, "accepted": False, "reason": "stale_election", "should_send": False, "lead_id": self.resolve_lead_id(rid)}
+
+        disp = member.display_name if member else member_id
+        clean = (text or "").strip()
+
+        if job is not None and job.kind == "election_speech" and el.phase == "speech":
+            if el.speech_index >= len(el.speech_order) or el.speech_order[el.speech_index] != member_id:
+                return {"ok": True, "accepted": False, "reason": "out_of_order", "should_send": False, "lead_id": self.resolve_lead_id(rid)}
+            speech_text = clean if (ok and clean) else f"（放弃发言：{error}）" if error else "（放弃发言）"
+            ev = self.store.append(
+                rid,
+                RoomEvent(
+                    room_id=rid,
+                    turn_id=el.election_id,
+                    kind="election_speech",
+                    speaker_id=member_id,
+                    speaker_name=disp,
+                    role="lead" if member_id == el.prev_lead_id else "member",
+                    text=speech_text,
+                    meta={"election_id": el.election_id, "context_exclude": True},
+                ),
+            )
+            if member is not None and ev.seq > member.last_seen_seq:
+                member.last_seen_seq = ev.seq
+            el.speeches.append((member_id, disp, speech_text))
+            el.speech_index += 1
+            self._dispatch_next_election_speech(state, el)
+            return {
+                "ok": True,
+                "accepted": True,
+                "seq": ev.seq,
+                "should_send": False,
+                "delivery_mode": "election_silent",
+                "lead_id": self.resolve_lead_id(rid),
+            }
+
+        if job is not None and job.kind == "election_vote" and el.phase == "vote":
+            if member_id not in el.pending_voters:
+                return {"ok": True, "accepted": False, "reason": "already_voted", "should_send": False, "lead_id": self.resolve_lead_id(rid)}
+            all_cands = self._election_candidates(state, el.candidate_ids)
+            if ok and clean:
+                target_id, status = parse_vote_target(
+                    clean,
+                    all_cands,
+                    voter_id=member_id,
+                    allow_self_vote=self.election_allow_self_vote,
+                )
+            else:
+                target_id, status = None, "error"
+            el.votes[member_id] = target_id
+            el.vote_notes[member_id] = status
+            el.pending_voters.discard(member_id)
+            target_name = state.members[target_id].display_name if (target_id and target_id in state.members) else (target_id or "弃权")
+            note_suffix = ""
+            if status == "self_vote_rejected":
+                note_suffix = "（违规投给自己，计为弃权）"
+            elif status == "invalid_or_missing":
+                note_suffix = "（未识别有效选票，计为弃权）"
+            elif status == "error":
+                note_suffix = f"（投票失败，计为弃权：{error}）" if error else "（投票失败，计为弃权）"
+            ev = self.store.append(
+                rid,
+                RoomEvent(
+                    room_id=rid,
+                    turn_id=el.election_id,
+                    kind="election_vote",
+                    speaker_id=member_id,
+                    speaker_name=disp,
+                    role="lead" if member_id == el.prev_lead_id else "member",
+                    text=(clean or f"投给「{target_name}」") + note_suffix,
+                    meta={
+                        "election_id": el.election_id,
+                        "target_id": target_id or "",
+                        "target_name": target_name,
+                        "status": status,
+                        "context_exclude": True,
+                    },
+                ),
+            )
+            if member is not None and ev.seq > member.last_seen_seq:
+                member.last_seen_seq = ev.seq
+            if not el.pending_voters:
+                self._finalize_election(state, el)
+            return {
+                "ok": True,
+                "accepted": True,
+                "seq": ev.seq,
+                "should_send": False,
+                "delivery_mode": "election_silent",
+                "lead_id": self.resolve_lead_id(rid),
+            }
+
+        return {"ok": True, "accepted": False, "reason": "phase_mismatch", "should_send": False, "lead_id": self.resolve_lead_id(rid)}
+
+    def check_scheduled_elections(self, *, now: float | None = None) -> list[str]:
+        """Trigger periodic silent elections for any idle room whose interval has elapsed."""
+        if not self.election_enabled or self.election_interval_hours <= 0.0 or self._shutdown:
+            return []
+        cur = time.time() if now is None else float(now)
+        interval_s = self.election_interval_hours * 3600.0
+        started: list[str] = []
+        for rid, state in list(self._rooms.items()):
+            if state.active_election is not None and state.active_election.phase in ("speech", "vote"):
+                continue
+            online = [m for m in state.members.values() if m.online]
+            if len(online) < 2:
+                continue
+            active_turn = state.turns.get(state.active_turn_id) if state.active_turn_id else None
+            if active_turn is not None and not active_turn.cancelled and self._has_pending_non_report_work(active_turn):
+                continue
+            last_el = self.store.last_election_ts(rid)
+            anchor = last_el if last_el > 0.0 else self._started_at
+            if (cur - anchor) >= interval_s:
+                res = self.start_election(rid, reason="scheduled", force=False)
+                if res.get("ok"):
+                    started.append(rid)
+        return started
+
+    def control(
+        self,
+        room_id: str,
+        *,
+        action: str,
+        member_id: str = "",
+        force: bool = False,
+        target: str = "",
+    ) -> dict[str, Any]:
         rid = validate_room_id(room_id)
         state = self._state(rid)
         act = (action or "").strip().lower()
         if act in ("stop", "clear", "cancel"):
             dropped = self._cancel_active_turn(state, reason=f"control:{act}")
-            return {"ok": True, "room_id": rid, "action": "stop", "dropped_jobs": dropped}
+            cancelled_el = self._cancel_active_election(state, reason="stop")
+            return {
+                "ok": True,
+                "room_id": rid,
+                "action": "stop",
+                "dropped_jobs": dropped,
+                "election_cancelled": cancelled_el,
+            }
+        if act == "elect":
+            return self.start_election(rid, reason="manual", force=force)
+        if act == "set_lead":
+            clean_target = (target or "").strip()
+            if not clean_target:
+                return {"ok": False, "room_id": rid, "message": "⚠️ 请指定要任命的成员名字或 ID（例如 /room lead 大肥鱼）。"}
+            matched = match_member_by_name(clean_target, list(state.members.values()))
+            if matched is None:
+                avail = "、".join(m.display_name for m in state.members.values()) or "无"
+                return {"ok": False, "room_id": rid, "message": f"⚠️ 未找到成员「{clean_target}」（已知成员：{avail}）。"}
+            prev_id = self.resolve_lead_id(rid)
+            prev_name = state.members[prev_id].display_name if (prev_id and prev_id in state.members) else (prev_id or "")
+            self._cancel_active_election(state, reason="manual_appoint")
+            self.store.append(
+                rid,
+                RoomEvent(
+                    room_id=rid,
+                    kind="lead_changed",
+                    speaker_id="system",
+                    speaker_name="系统",
+                    role="system",
+                    text=f"群主已任命「{matched.display_name}」为现任主控。",
+                    meta={
+                        "reason": "manual_appoint",
+                        "prev_lead_id": prev_id or "",
+                        "prev_lead_name": prev_name,
+                        "new_lead_id": matched.member_id,
+                        "new_lead_name": matched.display_name,
+                        "inauguration_pending": False,
+                    },
+                ),
+            )
+            return {
+                "ok": True,
+                "room_id": rid,
+                "action": "set_lead",
+                "lead_id": matched.member_id,
+                "message": f"👑 已任命「{matched.display_name}」（{matched.member_id}）为现任主控！",
+            }
         if act == "continue":
             turn = state.turns.get(state.active_turn_id) if state.active_turn_id else None
             if turn is None or turn.cancelled or turn.paused_delegation is None:
@@ -1415,6 +1895,8 @@ class RoomHub:
             "delegation_budget": active_turn.delegation_budget if active_turn else self.max_delegation_rounds,
             "paused_delegation": bool(active_turn and active_turn.paused_delegation is not None),
             "decision_paused": bool(active_turn and active_turn.decision_paused),
+            "pending_inauguration": self.store.pending_inauguration(rid) is not None,
+            "election": state.active_election.to_status_dict() if (state and state.active_election and state.active_election.phase in ("speech", "vote")) else None,
             "pending_jobs": pending_count,
             "active_jobs": len(state.active_jobs) if state else 0,
             "members": members,
@@ -1439,16 +1921,39 @@ class RoomHTTPServer:
         self._server: asyncio.AbstractServer | None = None
         self.bound_port: int = self.port
         self._client_writers: set[asyncio.StreamWriter] = set()
+        self._election_ticker_task: asyncio.Task[None] | None = None
 
     async def start(self) -> None:
         self._server = await asyncio.start_server(self._handle_client, self.host, self.port)
         sockets = self._server.sockets or []
         if sockets:
             self.bound_port = sockets[0].getsockname()[1]
+        if self.hub.election_enabled and self.hub.election_interval_hours > 0.0:
+            async def _ticker() -> None:
+                while not self.hub._shutdown:
+                    try:
+                        await asyncio.sleep(60.0)
+                    except asyncio.CancelledError:
+                        break
+                    if self.hub._shutdown:
+                        break
+                    try:
+                        self.hub.check_scheduled_elections()
+                    except Exception as exc:
+                        logger.warning("Scheduled election check failed: %s", exc)
+
+            self._election_ticker_task = asyncio.create_task(_ticker(), name="room:election_ticker")
         logger.info("MochiPaw Room HTTP Hub listening on http://%s:%d", self.host, self.bound_port)
 
     async def stop(self) -> None:
         self.hub.shutdown()
+        if self._election_ticker_task is not None and not self._election_ticker_task.done():
+            self._election_ticker_task.cancel()
+            try:
+                await self._election_ticker_task
+            except (asyncio.CancelledError, Exception):
+                pass
+            self._election_ticker_task = None
         for writer in list(self._client_writers):
             try:
                 writer.close()
@@ -1621,7 +2126,13 @@ class RoomHTTPServer:
                     writer,
                     200,
                     "OK",
-                    {"ok": True, "room_id": rid, "registered": is_reg, "jobs": jobs},
+                    {
+                        "ok": True,
+                        "room_id": rid,
+                        "registered": is_reg,
+                        "lead_id": self.hub.resolve_lead_id(rid),
+                        "jobs": jobs,
+                    },
                 )
                 return
 
@@ -1668,6 +2179,8 @@ class RoomHTTPServer:
                     room_id,
                     action=str(body_obj.get("action") or ""),
                     member_id=str(body_obj.get("member_id") or ""),
+                    force=bool(body_obj.get("force", False)),
+                    target=str(body_obj.get("target") or ""),
                 )
                 await self._send_json(writer, 200, "OK", res)
                 return

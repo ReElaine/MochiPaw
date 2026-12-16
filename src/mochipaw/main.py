@@ -126,6 +126,9 @@ async def run_room(
         max_delegation_rounds=rcfg.max_delegation_rounds,
         max_delegation_hard_cap=rcfg.max_delegation_hard_cap,
         passive_reply_window_seconds=config.qq_official.group_passive_reply_window_seconds,
+        election_enabled=rcfg.election_enabled,
+        election_interval_hours=rcfg.election_interval_hours,
+        election_allow_self_vote=rcfg.election_allow_self_vote,
     )
     server = RoomHTTPServer(hub, host=listen_host, port=listen_port, auth_token=effective_token)
     await server.start()

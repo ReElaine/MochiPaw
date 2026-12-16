@@ -17,6 +17,8 @@ class RoomStore:
         self._events: dict[str, list[RoomEvent]] = {}
         self._next_seq: dict[str, int] = {}
         self._latest_lead_event: dict[str, RoomEvent | None] = {}
+        self._latest_election_ts: dict[str, float] = {}
+        self._completed_inaugurations: dict[str, set[str]] = {}
 
     def room_path(self, room_id: str) -> Path:
         rid = validate_room_id(room_id)
@@ -31,6 +33,8 @@ class RoomStore:
         events: list[RoomEvent] = []
         max_seq = 0
         latest_lead: RoomEvent | None = None
+        latest_election_ts = 0.0
+        completed_inaug: set[str] = set()
         path = self.room_path(rid)
         if path.is_file():
             try:
@@ -55,6 +59,12 @@ class RoomStore:
                             max_seq = ev.seq
                         if ev.kind == "lead_changed":
                             latest_lead = ev
+                            if ev.meta.get("reason") in ("manual", "scheduled") and ev.ts > latest_election_ts:
+                                latest_election_ts = ev.ts
+                        if ev.meta.get("inauguration_done"):
+                            eid = str(ev.meta.get("election_id") or "").strip()
+                            if eid:
+                                completed_inaug.add(eid)
                         events.append(ev)
             except OSError as exc:
                 logger.warning("Failed reading room log %s: %s", path, exc)
@@ -62,6 +72,8 @@ class RoomStore:
         self._events[rid] = events
         self._next_seq[rid] = max_seq + 1
         self._latest_lead_event[rid] = latest_lead
+        self._latest_election_ts[rid] = latest_election_ts
+        self._completed_inaugurations[rid] = completed_inaug
         return events
 
     def next_seq(self, room_id: str) -> int:
@@ -93,6 +105,12 @@ class RoomStore:
         self._next_seq[rid] = seq + 1
         if event.kind == "lead_changed":
             self._latest_lead_event[rid] = event
+            if event.meta.get("reason") in ("manual", "scheduled") and event.ts > self._latest_election_ts.get(rid, 0.0):
+                self._latest_election_ts[rid] = event.ts
+        if event.meta.get("inauguration_done"):
+            eid = str(event.meta.get("election_id") or "").strip()
+            if eid:
+                self._completed_inaugurations.setdefault(rid, set()).add(eid)
         return event
 
     def tail(self, room_id: str, limit: int = 20) -> list[RoomEvent]:
@@ -119,6 +137,22 @@ class RoomStore:
             return None
         val = str(ev.meta.get("new_lead_id") or ev.meta.get("lead_id") or "").strip()
         return val or None
+
+    def pending_inauguration(self, room_id: str) -> RoomEvent | None:
+        """Return the latest `lead_changed` event awaiting an inaugural speech, or None."""
+        rid = validate_room_id(room_id)
+        ev = self.latest_lead_change(rid)
+        if ev is None or not ev.meta.get("inauguration_pending"):
+            return None
+        eid = str(ev.meta.get("election_id") or ev.event_id or "").strip()
+        if eid and eid in self._completed_inaugurations.get(rid, set()):
+            return None
+        return ev
+
+    def last_election_ts(self, room_id: str) -> float:
+        rid = validate_room_id(room_id)
+        self._ensure_loaded(rid)
+        return float(self._latest_election_ts.get(rid, 0.0))
 
     def list_rooms(self) -> list[str]:
         if not self.data_dir.is_dir():

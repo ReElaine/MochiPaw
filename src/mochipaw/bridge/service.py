@@ -26,6 +26,7 @@ from mochipaw.bridge.commands import (
     _format_auto_compact_notice,
     _format_model_slug_hint,
     _format_tokens_compact,
+    is_quick_command_text,
 )
 from mochipaw.bridge.lifecycle import (
     RestartNotice,
@@ -588,6 +589,10 @@ class AcpQQBridgeService(BridgeCommandsMixin):
                     room_ids.append(self.config.room.default_room_id.strip())
                 my_mid = self._room_member_id()
                 for rid in room_ids:
+                    def _on_lead(new_lead: str | None, r: str = rid) -> None:
+                        if new_lead:
+                            self._cached_room_lead_ids[r] = new_lead
+
                     task = asyncio.create_task(
                         client.run_poll_loop(
                             rid,
@@ -595,6 +600,7 @@ class AcpQQBridgeService(BridgeCommandsMixin):
                             register_payload_factory=lambda r=rid: self._register_payload_for_room(r),
                             on_job=self._handle_room_job,
                             stop_event=self._shutdown_event,
+                            on_lead_update=_on_lead,
                         ),
                         name=f"room:poll:{rid}",
                     )
@@ -898,7 +904,10 @@ class AcpQQBridgeService(BridgeCommandsMixin):
                     return
                 if not msg.is_mention_me:
                     return
-                # Explicitly @-mentioned non-quick slash command (e.g. /compact) runs directly on this instance.
+                # Only `/compact` (explicitly @-mentioned) forwards into the CLI session;
+                # all other unhandled slash commands stay outside CLI history.
+                if head != "/compact":
+                    return
             elif msg.is_mention_me:
                 quick = await self._handle_quick_command(msg, session_key=session_key)
                 if quick is not None:
@@ -911,6 +920,11 @@ class AcpQQBridgeService(BridgeCommandsMixin):
                         asyncio.create_task(self._finalize_restart(), name="agy-qq:trigger_restart")
                     return
             else:
+                # If the user @-mentioned a *different* bot with a Chinese quick-command alias (e.g. `@Gemini 状态`),
+                # do not ingest the command text into RoomHub / CLI sessions.
+                has_other_mention = bool(msg.mentions) or ("<@!" in (msg.raw_text or "")) or ("<@" in (msg.raw_text or ""))
+                if has_other_mention and is_quick_command_text(stripped, include_aliases=True):
+                    return
                 await self._ingest_room_message(room_id, msg)
                 return
 
@@ -1056,6 +1070,10 @@ class AcpQQBridgeService(BridgeCommandsMixin):
         if not full_prompt:
             return
 
+        is_silent_election = job.kind in ("election_speech", "election_vote")
+        if is_silent_election:
+            target_group = None
+
         self._auto_callback_counts[session_key] = 0
         self.cancel_pending_auto_compact(session_key)
 
@@ -1064,7 +1082,7 @@ class AcpQQBridgeService(BridgeCommandsMixin):
             self._active_turn_token += 1
             my_token = self._active_turn_token
             self._session_turn_tokens[session_key] = my_token
-            self._active_turn_openid = job.sender_openid or ""
+            self._active_turn_openid = None if is_silent_election else (job.sender_openid or "")
             self._active_turn_group_openid = target_group
             self._turn_user_images = []
             self._turn_explicit_image_sent = False

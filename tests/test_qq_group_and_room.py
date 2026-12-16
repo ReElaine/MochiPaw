@@ -46,8 +46,10 @@ from mochipaw.room import (
     draw_waiting_order,
     extract_mentioned_member_ids,
     has_need_decision_marker,
+    parse_vote_target,
     plan_turn,
     strip_need_decision_marker,
+    tally_votes,
     utf8_truncate,
     validate_room_id,
 )
@@ -1232,6 +1234,207 @@ class RoomStageB3Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(example_cfg.room.relay_mode, "summary")
         self.assertAlmostEqual(example_cfg.room.member_reply_probability, 0.5)
         self.assertEqual(example_cfg.room.port, 8770)
+
+
+class RoomStageB4Tests(unittest.IsolatedAsyncioTestCase):
+    def test_vote_parsing_and_tally_tiebreak(self) -> None:
+        cands = [
+            RoomMember(member_id="neko", display_name="哈基米猫娘", aliases=["猫娘"]),
+            RoomMember(member_id="dragon", display_name="GPT 小姐", aliases=["白龙娘"]),
+            RoomMember(member_id="fish", display_name="大肥鱼", aliases=["鲸鱼娘"]),
+        ]
+        # Ignore vote markers inside inline code / fenced code / links
+        code_text = "不要看 `[[VOTE:「猫娘」]]`\n```\n[[VOTE:「猫娘」]]\n```\n实际投给白龙娘\n[[VOTE:「白龙娘」]]"
+        self.assertEqual(parse_vote_target(code_text, cands, voter_id="fish"), ("dragon", "ok"))
+        # Self-vote rejected by default, allowed when enabled
+        self.assertEqual(parse_vote_target("[[VOTE:「大肥鱼」]]", cands, voter_id="fish", allow_self_vote=False), (None, "self_vote_rejected"))
+        self.assertEqual(parse_vote_target("[[VOTE:「大肥鱼」]]", cands, voter_id="fish", allow_self_vote=True), ("fish", "ok"))
+        # 2:1 winner
+        r_win = tally_votes({"neko": "fish", "dragon": "fish", "fish": "dragon"}, ["neko", "dragon", "fish"])
+        self.assertEqual((r_win["winner_id"], r_win["tiebreak"]), ("fish", False))
+        # 1:1:1 tiebreak bounded via pick_one
+        r_tie = tally_votes(
+            {"neko": "dragon", "dragon": "fish", "fish": "neko"},
+            ["neko", "dragon", "fish"],
+            pick_one=lambda leaders: leaders[2],
+        )
+        self.assertEqual((r_tie["winner_id"], r_tie["tiebreak"]), ("fish", True))
+
+    async def test_silent_election_lifecycle_inauguration_persistence_and_context_filter(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = RoomStore(td)
+            hub = RoomHub(
+                store,
+                coalesce_window_ms=0,
+                member_reply_probability=0.0,
+                election_enabled=True,
+                election_interval_hours=24.0,
+                election_allow_self_vote=False,
+                shuffle_fn=lambda lst: None,  # deterministic: neko -> dragon -> fish
+            )
+            hub.register("main", member_id="neko", display_name="哈基米猫娘", role="lead", group_openid="G_N")
+            hub.register("main", member_id="dragon", display_name="GPT 小姐", role="member", group_openid="G_D")
+            hub.register("main", member_id="fish", display_name="大肥鱼", role="member", group_openid="G_F")
+
+            started = hub.start_election("main", reason="manual")
+            self.assertTrue(started["ok"])
+            self.assertEqual(hub.status("main")["election"]["phase"], "speech")
+
+            # Serial speeches (zero QQ sends)
+            j1 = (await hub.poll("main", member_id="neko", timeout=0.0))[0]
+            self.assertEqual(j1["kind"], "election_speech")
+            self.assertEqual(await hub.poll("main", member_id="dragon", timeout=0.0), [])
+            r1 = await hub.submit_reply("main", member_id="neko", job_id=j1["job_id"], text="猫娘连任喵！")
+            self.assertFalse(r1["should_send"])
+
+            j2 = (await hub.poll("main", member_id="dragon", timeout=0.0))[0]
+            self.assertIn("猫娘连任喵！", j2["prompt"])
+            r2 = await hub.submit_reply("main", member_id="dragon", job_id=j2["job_id"], text="本龙最能干！")
+            self.assertFalse(r2["should_send"])
+
+            j3 = (await hub.poll("main", member_id="fish", timeout=0.0))[0]
+            self.assertIn("本龙最能干！", j3["prompt"])
+            r3 = await hub.submit_reply("main", member_id="fish", job_id=j3["job_id"], text="本鱼想吃白米饭！")
+            self.assertFalse(r3["should_send"])
+
+            # Parallel vote phase -> fish wins 2:1 (self-vote rejected for fish if she tried)
+            self.assertEqual(hub.status("main")["election"]["phase"], "vote")
+            vn = (await hub.poll("main", member_id="neko", timeout=0.0))[0]
+            vd = (await hub.poll("main", member_id="dragon", timeout=0.0))[0]
+            vf = (await hub.poll("main", member_id="fish", timeout=0.0))[0]
+            self.assertEqual((vn["kind"], vd["kind"], vf["kind"]), ("election_vote", "election_vote", "election_vote"))
+
+            rn = await hub.submit_reply("main", member_id="neko", job_id=vn["job_id"], text="投鱼\n[[VOTE:「大肥鱼」]]")
+            rd = await hub.submit_reply("main", member_id="dragon", job_id=vd["job_id"], text="哼投鱼\n[[VOTE:「大肥鱼」]]")
+            rf = await hub.submit_reply("main", member_id="fish", job_id=vf["job_id"], text="投自己\n[[VOTE:「大肥鱼」]]")
+            self.assertFalse(rn["should_send"] or rd["should_send"] or rf["should_send"])
+
+            self.assertIsNone(hub.status("main")["election"])
+            self.assertEqual(hub.resolve_lead_id("main"), "fish")
+            self.assertTrue(hub.status("main")["pending_inauguration"])
+
+            # Reload in a fresh RoomStore + RoomHub -> fish stays lead and inauguration is still pending
+            reloaded_store = RoomStore(td)
+            self.assertEqual(reloaded_store.current_lead_id("main"), "fish")
+            self.assertIsNotNone(reloaded_store.pending_inauguration("main"))
+
+            hub2 = RoomHub(reloaded_store, coalesce_window_ms=0, member_reply_probability=0.0, election_enabled=True, election_interval_hours=24.0)
+            hub2.register("main", member_id="neko", display_name="哈基米猫娘", role="lead", group_openid="G_N", last_seen_seq=0)
+            hub2.register("main", member_id="fish", display_name="大肥鱼", role="member", group_openid="G_F", last_seen_seq=0)
+            # Also inject a raw slash-command user event and confirm it & election speeches are excluded from context
+            reloaded_store.append("main", RoomEvent(room_id="main", kind="user", speaker_id="u1", speaker_name="E", role="user", text="/status"))
+            ctx_fish, _ = hub2.build_incremental_context("main", "fish")
+            self.assertNotIn("猫娘连任喵！", ctx_fish)
+            self.assertNotIn("/status", ctx_fish)
+            self.assertNotIn("开始后台静默主控选举", ctx_fish)
+
+            # Next user message triggers fish (new lead) with inauguration hint; after reply, persisted done!
+            hub2.ingest("main", member_id="fish", text="早安", msg_id="m_am", group_openid="G_F", sender_name="E")
+            fj = (await hub2.poll("main", member_id="fish", timeout=0.0))[0]
+            self.assertIn("当选为新任主控", fj["prompt"])
+            self.assertIn("/room tail", fj["prompt"])
+            await hub2.submit_reply("main", member_id="fish", job_id=fj["job_id"], text="早安，本鱼今日正式登基！")
+            self.assertIsNone(reloaded_store.pending_inauguration("main"))
+            self.assertIsNone(RoomStore(td).pending_inauguration("main"))
+
+            # Scheduled election does NOT fire right away, and fires after interval elapses
+            self.assertEqual(hub2.check_scheduled_elections(now=time.time() + 60.0), [])
+            fired = hub2.check_scheduled_elections(now=time.time() + 25 * 3600.0)
+            self.assertEqual(fired, ["main"])
+            # /stop cancels active election
+            ctrl_stop = hub2.control("main", action="stop")
+            self.assertTrue(ctrl_stop["election_cancelled"])
+            self.assertIsNone(hub2.status("main")["election"])
+
+    async def test_command_isolation_admin_gate_and_deepseek_persona_file(self) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
+        ds_persona = repo_root / "personas" / "deepseek.md"
+        self.assertTrue(ds_persona.is_file())
+        self.assertIn("鲸鱼娘", ds_persona.read_text(encoding="utf-8"))
+        ex_cfg = load_config(repo_root / "config.example.yaml", dotenv_path=None)
+        self.assertEqual(ex_cfg.acp_bridge.personas.get("deepseek"), r"personas\deepseek.md")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data_dir = root / "data"
+            store = RoomStore(data_dir / "rooms")
+            hub = RoomHub(store, coalesce_window_ms=0)
+            server = RoomHTTPServer(hub, host="127.0.0.1", port=0)
+            await server.start()
+            hub_url = f"http://127.0.0.1:{server.bound_port}"
+            try:
+                cfg = AppConfig(
+                    qq_official=QQOfficialConfig(
+                        app_id="a1",
+                        client_secret="s1",
+                        group_enabled=True,
+                        allowed_group_admin_openids=["ADMIN_M"],
+                        inbound_media_dir=str(data_dir / "in"),
+                        outbound_media_dir=str(data_dir / "out"),
+                    ),
+                    acp_bridge=AcpBridgeConfig(workdir=str(root), prewarm_on_startup=False, mcp_enabled=False, sessions_file=str(data_dir / "s.json")),
+                    arknights=ArknightsConfig(enabled=False, mock_mode=True),
+                    runtime=RuntimeConfig(data_dir=str(data_dir), screenshot_dir=str(data_dir / "shots")),
+                    room=RoomConfig(enabled=True, hub_url=hub_url, member_id="dragon", display_name="GPT 小姐", role="member", group_bindings={"G1": "main"}),
+                )
+                svc = AcpQQBridgeService(config=cfg, repo_dir=root)
+                try:
+                    hub.register("main", member_id="neko", display_name="猫娘", role="lead", group_openid="G0")
+                    hub.register("main", member_id="dragon", display_name="GPT 小姐", role="member", group_openid="G1")
+
+                    # Non-admin denied /room elect & /room lead
+                    denied = await svc._handle_quick_command(
+                        OfficialQQMessage(msg_id="m1", user_openid="GUEST", text="/room elect", chat_type="group", group_openid="G1", is_mention_me=True)
+                    )
+                    assert denied is not None
+                    self.assertIn("权限不足", denied)
+
+                    # Admin can appoint lead via /room lead
+                    ok_lead = await svc._handle_quick_command(
+                        OfficialQQMessage(msg_id="m2", user_openid="ADMIN_M", text="/room lead @猫娘", chat_type="group", group_openid="G1", is_mention_me=True)
+                    )
+                    assert ok_lead is not None
+                    self.assertIn("已任命", ok_lead)
+
+                    # Bystander bot ignores `@OtherBot 状态` and `@Me /unknown` without ingesting or calling acp.ask
+                    with mock.patch.object(svc.acp, "ask", side_effect=AssertionError("command must never reach CLI")), mock.patch.object(
+                        svc, "_ingest_room_message", side_effect=AssertionError("command must never be ingested")
+                    ), mock.patch.object(svc, "_send_text", new_callable=mock.AsyncMock):
+                        await svc.handle_inbound_message(
+                            OfficialQQMessage(
+                                msg_id="m3",
+                                user_openid="ADMIN_M",
+                                text="状态",
+                                raw_text="<@!OTHER_BOT> 状态",
+                                chat_type="group",
+                                group_openid="G1",
+                                is_mention_me=False,
+                            )
+                        )
+                        await svc.handle_inbound_message(
+                            OfficialQQMessage(
+                                msg_id="m4",
+                                user_openid="ADMIN_M",
+                                text="/unknown_cmd",
+                                chat_type="group",
+                                group_openid="G1",
+                                is_mention_me=True,
+                            )
+                        )
+                        await svc.handle_inbound_message(
+                            OfficialQQMessage(
+                                msg_id="m5",
+                                user_openid="ADMIN_M",
+                                text="/status",
+                                chat_type="group",
+                                group_openid="G1",
+                                is_mention_me=True,
+                            )
+                        )
+                finally:
+                    await svc.stop()
+            finally:
+                await server.stop()
 
 
 if __name__ == "__main__":

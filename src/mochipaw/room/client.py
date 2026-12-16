@@ -21,6 +21,7 @@ class RoomClient:
         self.timeout = max(5.0, float(timeout))
         self._http: httpx.AsyncClient | None = None
         self._last_poll_registered: bool = True
+        self._last_poll_lead_id: str | None = None
 
     def _client(self) -> httpx.AsyncClient:
         if self._http is None or self._http.is_closed:
@@ -82,6 +83,9 @@ class RoomClient:
             self._last_poll_registered = bool(data.get("registered"))
         else:
             self._last_poll_registered = True
+        if isinstance(data, dict) and "lead_id" in data:
+            raw_lead = data.get("lead_id")
+            self._last_poll_lead_id = str(raw_lead).strip() or None if raw_lead else None
         raw_jobs = data.get("jobs") if isinstance(data, dict) else []
         return [DispatchJob.from_dict(item) for item in (raw_jobs or []) if isinstance(item, dict)]
 
@@ -104,10 +108,20 @@ class RoomClient:
         resp.raise_for_status()
         return resp.json()
 
-    async def control(self, room_id: str, action: str, *, member_id: str = "") -> dict[str, Any]:
+    async def control(
+        self,
+        room_id: str,
+        action: str,
+        *,
+        member_id: str = "",
+        extra: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"action": action, "member_id": member_id}
+        if extra:
+            payload.update(extra)
         resp = await self._client().post(
             f"{self._room_base(room_id)}/control",
-            json={"action": action, "member_id": member_id},
+            json=payload,
             timeout=15.0,
         )
         resp.raise_for_status()
@@ -121,6 +135,7 @@ class RoomClient:
         register_payload_factory: Callable[[], dict[str, Any]],
         on_job: Callable[[DispatchJob], Awaitable[None]],
         stop_event: asyncio.Event,
+        on_lead_update: Callable[[str | None], None] | None = None,
         poll_timeout: float = 25.0,
         initial_backoff: float = 0.5,
         max_backoff: float = 15.0,
@@ -148,11 +163,15 @@ class RoomClient:
             while not stop_event.is_set():
                 try:
                     if not registered:
-                        await self.register(room_id, register_payload_factory())
+                        reg_res = await self.register(room_id, register_payload_factory())
                         registered = True
+                        if on_lead_update is not None and isinstance(reg_res, dict) and "lead_id" in reg_res:
+                            on_lead_update(str(reg_res["lead_id"]).strip() or None if reg_res.get("lead_id") else None)
                         backoff = max(0.05, float(initial_backoff))
                         logger.info("Registered with RoomHub room=%s as member=%s", room_id, member_id)
                     jobs = await self.poll(room_id, member_id=member_id, timeout=poll_timeout)
+                    if on_lead_update is not None:
+                        on_lead_update(self._last_poll_lead_id)
                     if not self._last_poll_registered:
                         registered = False
                         logger.info("RoomHub reported member=%s unregistered for room=%s; re-registering.", member_id, room_id)

@@ -236,6 +236,9 @@ class RoomConfig:
     member_reply_probability: float = 0.5
     max_delegation_rounds: int = 3
     max_delegation_hard_cap: int = 12
+    election_enabled: bool = False
+    election_interval_hours: float = 168.0
+    election_allow_self_vote: bool = False
     data_dir: str = r"data\rooms"
     host: str = "127.0.0.1"
     port: int = 8770
@@ -484,8 +487,9 @@ def load_config(
             plugins_raw[list_key] = [str(x).strip() for x in (plugins_raw[list_key] or []) if str(x).strip()]
 
     room_raw = dict(expanded.get("room") or {})
-    if "enabled" in room_raw and room_raw["enabled"] is not None:
-        room_raw["enabled"] = _parse_bool(room_raw["enabled"])
+    for bool_key in ("enabled", "election_enabled", "election_allow_self_vote"):
+        if bool_key in room_raw and room_raw[bool_key] is not None:
+            room_raw[bool_key] = _parse_bool(room_raw[bool_key])
     for str_key in ("hub_url", "token", "member_id", "display_name", "role", "default_room_id", "relay_mode", "data_dir", "host"):
         if str_key in room_raw and room_raw[str_key] is not None:
             room_raw[str_key] = str(room_raw[str_key]).strip()
@@ -524,6 +528,11 @@ def load_config(
         if not (0.0 <= prob <= 1.0):
             raise ValueError(f"room.member_reply_probability must be between 0.0 and 1.0, got {prob!r}.")
         room_raw["member_reply_probability"] = prob
+    if "election_interval_hours" in room_raw and room_raw["election_interval_hours"] is not None:
+        hrs = float(room_raw["election_interval_hours"])
+        if hrs < 0.0:
+            raise ValueError(f"room.election_interval_hours must be >= 0, got {hrs!r}.")
+        room_raw["election_interval_hours"] = hrs
 
     cfg = AppConfig(
         qq_official=_construct(QQOfficialConfig, qq_raw),

@@ -193,7 +193,7 @@ acp_bridge:
     gemini: "personas\\gemini.md"
     claude: "personas\\claude.md"
     codex: "personas\\codex.md"
-    # deepseek: "personas\\gemini.md"
+    deepseek: "personas\\deepseek.md"
 
 # 可选：宿主机共享群聊 Room（唯一真相源；每个机器人仍保持 1 config = 1 进程，先另起一个 `mochipaw room` 进程）
 room:
@@ -225,6 +225,12 @@ room:
   # 仅 lead 可触发的 @ 自动分派轮次上限（默认 3 轮暂停，发 /continue 每次 +2 轮，硬上限 12 轮）
   max_delegation_rounds: 3
   max_delegation_hard_cap: 12
+  # 可选：后台定时静默 lead 选举（零 QQ 主动消息；随时也可用 /room elect 手动发起、/room lead 名字 钦定）
+  election_enabled: false
+  # 定期自动选举间隔（小时，默认 168 = 7 天）
+  election_interval_hours: 168
+  # 是否允许选举时投给自己（默认 false 禁止投自己）
+  election_allow_self_vote: false
   # 以下三项仅在运行 `mochipaw room` 服务端进程时生效
   data_dir: "data\\rooms"
   host: "127.0.0.1"

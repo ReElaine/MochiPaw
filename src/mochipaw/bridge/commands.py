@@ -41,6 +41,36 @@ if TYPE_CHECKING:
     from mochipaw.room.client import RoomClient
 
 
+_QUICK_COMMAND_ALIASES = frozenset(
+    {
+        "help",
+        "帮助",
+        "切换后端",
+        "检查更新",
+        "重启",
+        "更新服务",
+        "自动压缩",
+        "状态",
+        "停止",
+        "新对话",
+        "继续分派",
+    }
+)
+
+
+def is_quick_command_text(text: str, *, include_aliases: bool = True) -> bool:
+    """Return True if `text` starts with a slash command or (optionally) a known quick-command alias."""
+    raw = (text or "").strip()
+    if not raw:
+        return False
+    if raw.startswith("/"):
+        return True
+    if not include_aliases:
+        return False
+    head = raw.split(None, 1)[0].lower()
+    return head in _QUICK_COMMAND_ALIASES
+
+
 def _format_model_slug_hint(slug: str) -> str:
     s = (slug or "").strip()
     if s.startswith("[") and s.endswith("]"):
@@ -771,6 +801,14 @@ class BridgeCommandsMixin:
                 )
             if st.get("decision_paused"):
                 lines.append("• 决策状态：⏸️ 正在等待你的决定")
+            el = st.get("election")
+            if isinstance(el, dict):
+                phase_lbl = "拉票发言" if el.get("phase") == "speech" else "投票表决"
+                lines.append(
+                    f"• 选举状态：🗳️ 进行中（{phase_lbl} | 发言 {el.get('speeches_done', 0)}/{el.get('speeches_total', 0)}）"
+                )
+            elif st.get("pending_inauguration"):
+                lines.append("• 选举状态：👑 新任主控待发表就职感言（下次群聊消息时触发）")
             for m in members:
                 if not isinstance(m, dict):
                     continue
@@ -805,12 +843,53 @@ class BridgeCommandsMixin:
                 text = str(ev.get("text") or "").replace("\r", " ").replace("\n", " ").strip()
                 if meta.get("silent"):
                     text = "（[[SKIP]] 已略过）"
-                elif len(text) > 120:
-                    text = text[:117] + "..."
-                lines.append(f"#{seq} [{speaker}] {text}")
+                elif len(text) > 220:
+                    text = text[:217] + "..."
+                prefix_icon = ""
+                if kind == "election_speech":
+                    prefix_icon = "🎤 "
+                elif kind == "election_vote":
+                    prefix_icon = "🗳️ "
+                elif kind == "lead_changed":
+                    prefix_icon = "👑 "
+                lines.append(f"#{seq} {prefix_icon}[{speaker}] {text}")
             return "\n".join(lines)
 
-        return "⚠️ 用法：/room status | /room tail [条数]"
+        if sub in ("elect", "election", "vote", "选举"):
+            if not self._is_admin_for_message(msg):
+                return self._admin_denied_for_message(msg, "/room elect")
+            force = any(p.lower() in ("force", "-f", "--force", "强制") for p in parts[1:])
+            try:
+                res = await client.control(
+                    room_id,
+                    "elect",
+                    member_id=self._room_member_id(),  # type: ignore[attr-defined]
+                    extra={"force": force},
+                )
+            except Exception as exc:
+                return f"⚠️ 发起房间 {room_id} 选举失败：{exc}"
+            return str(res.get("message") or ("🗳️ 已发起选举。" if res.get("ok") else "⚠️ 无法发起选举。"))
+
+        if sub in ("lead", "setlead", "主控", "任命"):
+            if not self._is_admin_for_message(msg):
+                return self._admin_denied_for_message(msg, "/room lead")
+            target_raw = " ".join(parts[1:]).strip()
+            if not target_raw:
+                return "⚠️ 用法：/room lead <成员名字或ID>（例如 /room lead 大肥鱼）"
+            try:
+                res = await client.control(
+                    room_id,
+                    "set_lead",
+                    member_id=self._room_member_id(),  # type: ignore[attr-defined]
+                    extra={"target": target_raw},
+                )
+            except Exception as exc:
+                return f"⚠️ 任命主控失败：{exc}"
+            if res.get("ok") and isinstance(res.get("lead_id"), str) and res["lead_id"]:
+                self._cached_room_lead_ids[room_id] = res["lead_id"]
+            return str(res.get("message") or ("👑 已更新主控。" if res.get("ok") else "⚠️ 任命失败。"))
+
+        return "⚠️ 用法：/room status | /room tail [条数] | /room elect [force] | /room lead <名字>"
 
     async def _handle_continue_command(self, msg: OfficialQQMessage) -> str:
         rcfg = self.config.room
@@ -872,7 +951,7 @@ class BridgeCommandsMixin:
                 "• /autocompact [on|off|now] — 设置趁热缓存自动压缩（高占用空闲自动瘦身）\n"
                 f"• /new — 开启全新 {backend_lbl} 对话（清除上下文）\n"
                 + (
-                    "• /room [status|tail N] — 查看宿主机共享房间状态与最近记录\n"
+                    "• /room [status|tail N|elect|lead 名字] — 共享房间状态、记录、强制选举与任命主控\n"
                     "• /continue — 为暂停的主控自动分派续杯 +2 轮\n"
                     if self.config.room.enabled
                     else ""
@@ -982,6 +1061,7 @@ class BridgeCommandsMixin:
             stopped_task, task_msg = await self.task_manager.cancel_task()
             self._auto_callback_counts[sk] = 0
             room_dropped = 0
+            room_election_cancelled = False
             if is_group:
                 rid = self._room_id_for_group(msg.group_openid)  # type: ignore[attr-defined]
                 if rid:
@@ -990,6 +1070,8 @@ class BridgeCommandsMixin:
                         try:
                             ctrl = await client.control(rid, "stop", member_id=self._room_member_id())  # type: ignore[attr-defined]
                             room_dropped = int(ctrl.get("dropped_jobs") or 0)
+                            if ctrl.get("election_cancelled"):
+                                room_election_cancelled = True
                         except Exception:
                             pass
             parts_msg = []
@@ -999,6 +1081,8 @@ class BridgeCommandsMixin:
                 parts_msg.append("已中止当前运行中的对话轮次。")
             if room_dropped > 0:
                 parts_msg.append(f"已清空共享房间 {room_dropped} 条待派发任务。")
+            if room_election_cancelled:
+                parts_msg.append("已取消正在进行的后台主控选举。")
             if not parts_msg:
                 parts_msg.append("当前没有正在运行的后台任务或推理轮次。")
             return "⏹️ " + " ".join(parts_msg)
