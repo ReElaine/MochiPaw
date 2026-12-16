@@ -891,6 +891,26 @@ class AcpQQBridgeService(BridgeCommandsMixin):
                         if head == "/stop":
                             self.cancel_pending_auto_compact(session_key)
                             await self.acp.abort(session_key)
+                        elif head == "/room" and self._is_admin_for_message(msg):
+                            toks = stripped.split()
+                            if len(toks) >= 2 and toks[1].lower() in ("elect", "election", "vote", "选举") and msg.msg_id:
+                                client = self._ensure_room_client()
+                                if client is not None:
+                                    try:
+                                        await client.control(
+                                            room_id,
+                                            "deposit_ticket",
+                                            member_id=self._room_member_id(),
+                                            extra={
+                                                "msg_id": msg.msg_id,
+                                                "group_openid": group_openid or "",
+                                                "sender_openid": msg.user_openid,
+                                                "event_id": msg.event_id,
+                                                "uses_left": 5,
+                                            },
+                                        )
+                                    except Exception:
+                                        pass
                         return
                 quick = await self._handle_quick_command(msg, session_key=session_key)
                 if quick is not None:
@@ -1070,7 +1090,7 @@ class AcpQQBridgeService(BridgeCommandsMixin):
         if not full_prompt:
             return
 
-        is_silent_election = job.kind in ("election_speech", "election_vote")
+        is_silent_election = job.kind in ("election_speech", "election_vote") and bool(job.meta.get("silent_turn", True))
         if is_silent_election:
             target_group = None
 

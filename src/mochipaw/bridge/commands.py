@@ -858,13 +858,47 @@ class BridgeCommandsMixin:
         if sub in ("elect", "election", "vote", "选举"):
             if not self._is_admin_for_message(msg):
                 return self._admin_denied_for_message(msg, "/room elect")
-            force = any(p.lower() in ("force", "-f", "--force", "强制") for p in parts[1:])
+            flags = {p.lower() for p in parts[1:]}
+            force = bool(flags & {"force", "-f", "--force", "强制"})
+            silent = bool(flags & {"silent", "quiet", "静默", "后台"})
+            is_group = bool(msg.chat_type == "group" and msg.group_openid)
+            live = is_group and not silent
+            if live:
+                # Deposit our own ticket (reserving 1 slot for this ack reply) and pause briefly
+                # so sibling bots seeing `/room elect` can also deposit their passive msg_id tickets.
+                if msg.msg_id:
+                    try:
+                        await client.control(
+                            room_id,
+                            "deposit_ticket",
+                            member_id=self._room_member_id(),  # type: ignore[attr-defined]
+                            extra={
+                                "msg_id": msg.msg_id,
+                                "group_openid": msg.group_openid or "",
+                                "sender_openid": msg.user_openid,
+                                "event_id": msg.event_id,
+                                "uses_left": 4,
+                            },
+                        )
+                    except Exception:
+                        pass
+                delay_ms = max(0, int(rcfg.coalesce_window_ms or 0))
+                if delay_ms > 0:
+                    await asyncio.sleep(min(1.0, delay_ms / 1000.0))
             try:
                 res = await client.control(
                     room_id,
                     "elect",
                     member_id=self._room_member_id(),  # type: ignore[attr-defined]
-                    extra={"force": force},
+                    extra={
+                        "force": force,
+                        "live": live,
+                        "msg_id": msg.msg_id if live else "",
+                        "group_openid": (msg.group_openid or "") if live else "",
+                        "sender_openid": msg.user_openid if live else "",
+                        "event_id": msg.event_id if live else "",
+                        "uses_left": 4 if live else 5,
+                    },
                 )
             except Exception as exc:
                 return f"⚠️ 发起房间 {room_id} 选举失败：{exc}"
@@ -889,7 +923,7 @@ class BridgeCommandsMixin:
                 self._cached_room_lead_ids[room_id] = res["lead_id"]
             return str(res.get("message") or ("👑 已更新主控。" if res.get("ok") else "⚠️ 任命失败。"))
 
-        return "⚠️ 用法：/room status | /room tail [条数] | /room elect [force] | /room lead <名字>"
+        return "⚠️ 用法：/room status | /room tail [条数] | /room elect [force|silent] | /room lead <名字>"
 
     async def _handle_continue_command(self, msg: OfficialQQMessage) -> str:
         rcfg = self.config.room

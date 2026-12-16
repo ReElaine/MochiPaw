@@ -100,13 +100,18 @@ def build_speech_prompt(
     prev_lead_name: str,
     prior_speeches: Sequence[tuple[str, str, str]],
     reason: str,
+    live: bool = False,
 ) -> str:
     names = "、".join(f"「{m.display_name}」" for m in all_candidates)
     trigger = "群主发起的临时选举" if reason == "manual" else "定期任期选举"
+    if live:
+        mode_line = "这是一场在 QQ 群里现场直播的群聊主控（lead）选举，你的发言会直接用你的头像发到群里给大家看。"
+    else:
+        mode_line = "这是一场在宿主机后台闭门举行的群聊主控（lead）选举，不会直接发送到 QQ 群，完整记录将留在房间历史供群主用 /room tail 围观。"
     lines = [
-        f"[宿主机后台静默选举 · 第 1/2 阶段：竞选拉票（{trigger}）]",
+        f"[主控选举 · 第 1/2 阶段：竞选拉票（{trigger}）]",
         f"参选成员：{names} | 现任主控：{prev_lead_name or '无'}",
-        "这是一场在宿主机后台闭门举行的群聊主控（lead）选举，不会直接发送到 QQ 群，完整记录将留在房间历史供群主用 /room tail 围观。",
+        mode_line,
         "请用符合你人设的轻松口吻发表 2~4 句简短竞选宣言（可以拉票、自我推销、顺便吐槽或夸奖上一任/前面发言的伙伴，也可以佛系摆烂，但不要输出 [[VOTE:...]] 或 [[SKIP]]）。",
     ]
     if prior_speeches:
@@ -125,12 +130,14 @@ def build_vote_prompt(
     all_candidates: Sequence[RoomMember],
     speeches: Sequence[tuple[str, str, str]],
     allow_self_vote: bool,
+    live: bool = False,
 ) -> str:
     eligible = [m for m in all_candidates if allow_self_vote or m.member_id != voter.member_id]
     eligible_names = "、".join(f"「{m.display_name}」" for m in eligible)
     rule = "允许投给自己或他人。" if allow_self_vote else "本次选举**禁止投给自己**，请从其他候选人中选择一位。"
+    header = "[主控选举 · 第 2/2 阶段：公开投票]" if live else "[宿主机后台静默选举 · 第 2/2 阶段：投票表决]"
     lines = [
-        "[宿主机后台静默选举 · 第 2/2 阶段：投票表决]",
+        header,
         f"拉票发言已全部结束。{rule}",
         f"可投票候选人：{eligible_names}",
         "\n全部竞选宣言回顾：",
@@ -177,6 +184,8 @@ class ElectionState:
     prev_lead_id: str | None
     candidate_ids: list[str]
     speech_order: list[str]
+    live: bool = False
+    tickets: dict[str, Any] = field(default_factory=dict)
     speech_index: int = 0
     speeches: list[tuple[str, str, str]] = field(default_factory=list)
     pending_voters: set[str] = field(default_factory=set)
@@ -188,6 +197,7 @@ class ElectionState:
         return {
             "election_id": self.election_id,
             "reason": self.reason,
+            "live": self.live,
             "phase": self.phase,
             "candidates": list(self.candidate_ids),
             "speeches_done": len(self.speeches),

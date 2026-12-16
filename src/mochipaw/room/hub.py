@@ -132,6 +132,7 @@ class _RoomState:
     active_turn_id: str | None = None
     active_jobs: dict[str, DispatchJob] = field(default_factory=dict)  # job_id -> DispatchJob
     active_election: ElectionState | None = None
+    deposited_tickets: dict[str, TurnTicket] = field(default_factory=dict)  # member_id -> recent command ticket
 
 
 class RoomHub:
@@ -1417,8 +1418,45 @@ class RoomHub:
         )
         return True
 
-    def start_election(self, room_id: str, *, reason: str = "manual", force: bool = False) -> dict[str, Any]:
-        """Start a silent, zero-QQ-message lead election (1 round serial speech -> 1 round vote -> tally)."""
+    def deposit_ticket(
+        self,
+        room_id: str,
+        *,
+        member_id: str,
+        msg_id: str,
+        group_openid: str = "",
+        sender_openid: str = "",
+        event_id: str = "",
+        uses_left: int = 5,
+    ) -> dict[str, Any]:
+        """Store a fresh passive QQ msg_id ticket for `member_id` (used to stream live manual elections)."""
+        rid = validate_room_id(room_id)
+        mid = validate_member_id(member_id)
+        state = self._state(rid)
+        ticket = self._make_ticket(mid, msg_id, group_openid, sender_openid, event_id, time.monotonic())
+        if ticket is None:
+            return {"ok": False, "room_id": rid, "message": "missing msg_id"}
+        ticket.uses_left = max(1, int(uses_left))
+        state.deposited_tickets[mid] = ticket
+        el = state.active_election
+        if el is not None and el.live and el.phase in ("speech", "vote"):
+            el.tickets[mid] = ticket
+        return {"ok": True, "room_id": rid, "member_id": mid}
+
+    def start_election(
+        self,
+        room_id: str,
+        *,
+        reason: str = "manual",
+        force: bool = False,
+        live: bool | None = None,
+    ) -> dict[str, Any]:
+        """Start a lead election (1 round serial speech -> 1 round vote -> tally).
+
+        When `live=True` (default for manual `/room elect`), speeches, votes, and the result
+        are projected to QQ using each member's deposited passive `msg_id` ticket (zero active quota).
+        Scheduled elections always run silently (`live=False`).
+        """
         rid = validate_room_id(room_id)
         state = self._state(rid)
         if state.active_election is not None and state.active_election.phase in ("speech", "vote"):
@@ -1426,7 +1464,7 @@ class RoomHub:
             return {
                 "ok": False,
                 "room_id": rid,
-                "message": f"⏳ 本轮主控选举正在后台进行中（当前阶段：{phase_lbl}），请稍候片刻。",
+                "message": f"⏳ 本轮主控选举正在进行中（当前阶段：{phase_lbl}），请稍候片刻。",
             }
         active_turn = state.turns.get(state.active_turn_id) if state.active_turn_id else None
         if active_turn is not None and not active_turn.cancelled and self._has_pending_non_report_work(active_turn):
@@ -1442,10 +1480,22 @@ class RoomHub:
         if len(online) < 2:
             return {"ok": False, "room_id": rid, "message": "⚠️ 当前在线成员不足 2 人，无法举行主控选举。"}
 
+        is_live = False if reason == "scheduled" else (True if live is None else bool(live))
         cids = [m.member_id for m in online]
         order = list(cids)
         self._shuffle_fn(order)
         prev_lead_id = self.resolve_lead_id(rid)
+        tickets: dict[str, TurnTicket] = {}
+        if is_live:
+            now_m = time.monotonic()
+            for cid in cids:
+                t = state.deposited_tickets.get(cid)
+                if t is not None and t.is_valid(now_m):
+                    tickets[cid] = t
+                elif active_turn is not None:
+                    at = active_turn.tickets.get(cid)
+                    if at is not None and at.is_valid(now_m):
+                        tickets[cid] = at
         el = ElectionState(
             election_id=f"el_{uuid.uuid4().hex[:10]}",
             room_id=rid,
@@ -1455,10 +1505,13 @@ class RoomHub:
             prev_lead_id=prev_lead_id,
             candidate_ids=cids,
             speech_order=order,
+            live=is_live,
+            tickets=tickets,
         )
         state.active_election = el
         names = "、".join(f"「{m.display_name}」" for m in online)
         trigger_lbl = "群主强制发起" if reason == "manual" else "定期自动触发"
+        mode_lbl = "群内现场直播" if is_live else "后台静默"
         self.store.append(
             rid,
             RoomEvent(
@@ -1467,21 +1520,29 @@ class RoomHub:
                 speaker_id="system",
                 speaker_name="选举委员会",
                 role="system",
-                text=f"开始后台静默主控选举（{trigger_lbl}，参选：{names}，顺序：{' → '.join(state.members[c].display_name for c in order)}）。",
-                meta={"election_id": el.election_id, "reason": reason, "context_exclude": True},
+                text=f"开始{mode_lbl}主控选举（{trigger_lbl}，参选：{names}，顺序：{' → '.join(state.members[c].display_name for c in order)}）。",
+                meta={"election_id": el.election_id, "reason": reason, "live": is_live, "context_exclude": True},
             ),
         )
         self._dispatch_next_election_speech(state, el)
+        if is_live:
+            msg = (
+                f"🗳️ 群内现场直播主控选举开始啦（参选：{names}）！\n"
+                f"发言顺序：{' → '.join(state.members[c].display_name for c in order)}，请围观各位拉票与投票～"
+            )
+        else:
+            msg = (
+                f"🗳️ 已在宿主机后台发起静默主控选举（参选：{names}，不消耗 QQ 主动消息）。\n"
+                "大家正在闭门拉票与投票；选完后你下次在群里发消息时，新任主控会自动发表就职感言，随时可发 /room tail 20 围观完整辩论！"
+            )
         return {
             "ok": True,
             "room_id": rid,
             "election_id": el.election_id,
+            "live": is_live,
             "candidates": cids,
             "speech_order": order,
-            "message": (
-                f"🗳️ 已在宿主机后台发起主控选举（参选：{names}，不消耗 QQ 主动消息）。\n"
-                "大家正在闭门拉票与投票；选完后你下次在群里发消息时，新任主控会自动发表就职感言，随时可发 /room tail 20 围观完整辩论！"
-            ),
+            "message": msg,
         }
 
     def _dispatch_next_election_speech(self, state: _RoomState, el: ElectionState) -> None:
@@ -1503,7 +1564,9 @@ class RoomHub:
                 prev_lead_name=prev_name,
                 prior_speeches=el.speeches,
                 reason=el.reason,
+                live=el.live,
             )
+            ticket = el.tickets.get(cid) if el.live else None
             job = DispatchJob(
                 job_id=f"je_{uuid.uuid4().hex[:10]}",
                 room_id=state.room_id,
@@ -1513,9 +1576,12 @@ class RoomHub:
                 prompt=prompt,
                 context_text="",
                 context_upto_seq=self.store.last_seq(state.room_id),
+                sender_openid=ticket.sender_openid if ticket else "",
+                group_openid=(ticket.group_openid if (ticket and ticket.group_openid) else (member.group_openid if el.live else "")),
+                reply_msg_id=ticket.msg_id if (ticket and ticket.is_valid()) else "",
                 may_skip=False,
                 is_lead=(cid == el.prev_lead_id),
-                meta={"election_id": el.election_id, "silent_turn": True},
+                meta={"election_id": el.election_id, "silent_turn": not el.live},
             )
             el.active_job_ids.add(job.job_id)
             self._enqueue_job(state, job)
@@ -1537,7 +1603,9 @@ class RoomHub:
                 all_candidates=all_cands,
                 speeches=el.speeches,
                 allow_self_vote=self.election_allow_self_vote,
+                live=el.live,
             )
+            ticket = el.tickets.get(cid) if el.live else None
             job = DispatchJob(
                 job_id=f"jv_{uuid.uuid4().hex[:10]}",
                 room_id=state.room_id,
@@ -1547,9 +1615,12 @@ class RoomHub:
                 prompt=prompt,
                 context_text="",
                 context_upto_seq=self.store.last_seq(state.room_id),
+                sender_openid=ticket.sender_openid if ticket else "",
+                group_openid=(ticket.group_openid if (ticket and ticket.group_openid) else (voter.group_openid if el.live else "")),
+                reply_msg_id=ticket.msg_id if (ticket and ticket.is_valid()) else "",
                 may_skip=False,
                 is_lead=(cid == el.prev_lead_id),
-                meta={"election_id": el.election_id, "silent_turn": True},
+                meta={"election_id": el.election_id, "silent_turn": not el.live},
             )
             el.active_job_ids.add(job.job_id)
             self._enqueue_job(state, job)
@@ -1576,6 +1647,41 @@ class RoomHub:
         verb = "成功连任" if reelected else "当选新任"
         summary = f"「{winner_name}」{verb}主控！票型：{tally_text}{tie_note}"
 
+        announced_live = False
+        if el.live:
+            # Prefer winner (or member with most remaining passive ticket uses) to announce the result live
+            announcer_order = sorted(
+                eligible_pool,
+                key=lambda cid: (
+                    0 if cid == winner_id else 1,
+                    -(el.tickets[cid].uses_left if cid in el.tickets else 0),
+                ),
+            )
+            for aid in announcer_order:
+                amem = state.members.get(aid)
+                aticket = el.tickets.get(aid) or state.deposited_tickets.get(aid)
+                agroup = (aticket.group_openid if (aticket and aticket.group_openid) else (amem.group_openid if amem else ""))
+                if amem is not None and amem.online and aticket is not None and aticket.is_valid() and agroup:
+                    aticket.consume()
+                    self._enqueue_job(
+                        state,
+                        DispatchJob(
+                            job_id=f"jr_{uuid.uuid4().hex[:10]}",
+                            room_id=state.room_id,
+                            turn_id=el.election_id,
+                            member_id=aid,
+                            kind="relay",
+                            sender_openid=aticket.sender_openid,
+                            group_openid=agroup,
+                            reply_msg_id=aticket.msg_id,
+                            is_lead=(aid == winner_id),
+                            relay_text=f"👑【选举结果】{summary}",
+                            meta={"election_id": el.election_id, "election_result": True},
+                        ),
+                    )
+                    announced_live = True
+                    break
+
         self.store.append(
             state.room_id,
             RoomEvent(
@@ -1589,6 +1695,7 @@ class RoomHub:
                 meta={
                     "election_id": el.election_id,
                     "reason": el.reason,
+                    "live": el.live,
                     "prev_lead_id": prev_id or "",
                     "prev_lead_name": prev_name,
                     "new_lead_id": winner_id,
@@ -1599,7 +1706,7 @@ class RoomHub:
                     "tally": dict(res["tally"]),
                     "tally_text": tally_text,
                     "tiebreak": bool(res["tiebreak"]),
-                    "inauguration_pending": True,
+                    "inauguration_pending": not announced_live,
                 },
             ),
         )
@@ -1622,6 +1729,32 @@ class RoomHub:
             el.pending_voters.discard(member_id)
             if not el.pending_voters:
                 self._finalize_election(state, el)
+
+    def _election_live_delivery(
+        self,
+        state: _RoomState,
+        el: ElectionState,
+        member_id: str,
+        member: RoomMember | None,
+        display_text: str,
+    ) -> dict[str, Any]:
+        if not el.live:
+            return {"should_send": False, "delivery_mode": "election_silent"}
+        ticket = el.tickets.get(member_id) or state.deposited_tickets.get(member_id)
+        group_openid = (
+            (ticket.group_openid if (ticket and ticket.group_openid) else "")
+            or (member.group_openid if member else "")
+        )
+        if ticket is not None and ticket.is_valid() and group_openid:
+            ticket.consume()
+            return {
+                "should_send": True,
+                "delivery_mode": "election_live",
+                "send_text": display_text,
+                "reply_msg_id": ticket.msg_id,
+                "group_openid": group_openid,
+            }
+        return {"should_send": False, "delivery_mode": "election_archived"}
 
     def _handle_election_reply(
         self,
@@ -1668,13 +1801,13 @@ class RoomHub:
             el.speeches.append((member_id, disp, speech_text))
             el.speech_index += 1
             self._dispatch_next_election_speech(state, el)
+            delivery = self._election_live_delivery(state, el, member_id, member, f"🎤【竞选发言】\n{speech_text}")
             return {
                 "ok": True,
                 "accepted": True,
                 "seq": ev.seq,
-                "should_send": False,
-                "delivery_mode": "election_silent",
                 "lead_id": self.resolve_lead_id(rid),
+                **delivery,
             }
 
         if job is not None and job.kind == "election_vote" and el.phase == "vote":
@@ -1722,15 +1855,16 @@ class RoomHub:
             )
             if member is not None and ev.seq > member.last_seen_seq:
                 member.last_seen_seq = ev.seq
+            vote_display = (clean or f"投给「{target_name}」") + note_suffix
+            delivery = self._election_live_delivery(state, el, member_id, member, f"🗳️【投票】\n{vote_display}")
             if not el.pending_voters:
                 self._finalize_election(state, el)
             return {
                 "ok": True,
                 "accepted": True,
                 "seq": ev.seq,
-                "should_send": False,
-                "delivery_mode": "election_silent",
                 "lead_id": self.resolve_lead_id(rid),
+                **delivery,
             }
 
         return {"ok": True, "accepted": False, "reason": "phase_mismatch", "should_send": False, "lead_id": self.resolve_lead_id(rid)}
@@ -1767,6 +1901,12 @@ class RoomHub:
         member_id: str = "",
         force: bool = False,
         target: str = "",
+        live: bool | None = None,
+        msg_id: str = "",
+        group_openid: str = "",
+        sender_openid: str = "",
+        event_id: str = "",
+        uses_left: int = 5,
     ) -> dict[str, Any]:
         rid = validate_room_id(room_id)
         state = self._state(rid)
@@ -1781,8 +1921,28 @@ class RoomHub:
                 "dropped_jobs": dropped,
                 "election_cancelled": cancelled_el,
             }
+        if act == "deposit_ticket":
+            return self.deposit_ticket(
+                rid,
+                member_id=member_id,
+                msg_id=msg_id,
+                group_openid=group_openid,
+                sender_openid=sender_openid,
+                event_id=event_id,
+                uses_left=uses_left,
+            )
         if act == "elect":
-            return self.start_election(rid, reason="manual", force=force)
+            if msg_id and member_id:
+                self.deposit_ticket(
+                    rid,
+                    member_id=member_id,
+                    msg_id=msg_id,
+                    group_openid=group_openid,
+                    sender_openid=sender_openid,
+                    event_id=event_id,
+                    uses_left=uses_left,
+                )
+            return self.start_election(rid, reason="manual", force=force, live=live)
         if act == "set_lead":
             clean_target = (target or "").strip()
             if not clean_target:
@@ -2175,12 +2335,20 @@ class RoomHTTPServer:
                 if method != "POST":
                     await self._send_json(writer, 405, "Method Not Allowed", {"error": "use POST"})
                     return
+                raw_live = body_obj.get("live")
+                live_val = None if raw_live is None else bool(raw_live)
                 res = self.hub.control(
                     room_id,
                     action=str(body_obj.get("action") or ""),
                     member_id=str(body_obj.get("member_id") or ""),
                     force=bool(body_obj.get("force", False)),
                     target=str(body_obj.get("target") or ""),
+                    live=live_val,
+                    msg_id=str(body_obj.get("msg_id") or ""),
+                    group_openid=str(body_obj.get("group_openid") or ""),
+                    sender_openid=str(body_obj.get("sender_openid") or ""),
+                    event_id=str(body_obj.get("event_id") or ""),
+                    uses_left=int(body_obj.get("uses_left") or 5),
                 )
                 await self._send_json(writer, 200, "OK", res)
                 return

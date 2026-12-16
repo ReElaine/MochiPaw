@@ -1276,7 +1276,7 @@ class RoomStageB4Tests(unittest.IsolatedAsyncioTestCase):
             hub.register("main", member_id="dragon", display_name="GPT 小姐", role="member", group_openid="G_D")
             hub.register("main", member_id="fish", display_name="大肥鱼", role="member", group_openid="G_F")
 
-            started = hub.start_election("main", reason="manual")
+            started = hub.start_election("main", reason="manual", live=False)
             self.assertTrue(started["ok"])
             self.assertEqual(hub.status("main")["election"]["phase"], "speech")
 
@@ -1435,6 +1435,54 @@ class RoomStageB4Tests(unittest.IsolatedAsyncioTestCase):
                     await svc.stop()
             finally:
                 await server.stop()
+
+
+    async def test_live_manual_election_uses_deposited_tickets(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = RoomStore(td)
+            hub = RoomHub(store, coalesce_window_ms=0, shuffle_fn=lambda lst: None)
+            hub.register("main", member_id="neko", display_name="哈基米猫娘", role="lead", group_openid="G_N")
+            hub.register("main", member_id="dragon", display_name="GPT 小姐", role="member", group_openid="G_D")
+
+            # Scheduled elections always run silent even when tickets exist and live=True is requested
+            hub.deposit_ticket("main", member_id="neko", msg_id="mn", group_openid="G_N", sender_openid="U_N", uses_left=4)
+            hub.deposit_ticket("main", member_id="dragon", msg_id="md", group_openid="G_D", sender_openid="U_D", uses_left=5)
+            sched = hub.start_election("main", reason="scheduled", live=True)
+            self.assertFalse(sched["live"])
+            hub.control("main", action="stop")
+
+            # Manual live election broadcasts speeches, votes, and final winner relay using each bot's own ticket
+            started = hub.start_election("main", reason="manual", live=True)
+            self.assertTrue(started["ok"])
+            self.assertTrue(started["live"])
+            self.assertIn("现场直播", started["message"])
+
+            sn = (await hub.poll("main", member_id="neko", timeout=0.0))[0]
+            self.assertFalse(sn["meta"]["silent_turn"])
+            rn = await hub.submit_reply("main", member_id="neko", job_id=sn["job_id"], text="猫娘竞选喵！")
+            self.assertEqual((rn["should_send"], rn["reply_msg_id"], rn["group_openid"]), (True, "mn", "G_N"))
+            self.assertIn("🎤【竞选发言】", rn["send_text"])
+
+            sd = (await hub.poll("main", member_id="dragon", timeout=0.0))[0]
+            rd = await hub.submit_reply("main", member_id="dragon", job_id=sd["job_id"], text="本龙竞选！")
+            self.assertEqual((rd["should_send"], rd["reply_msg_id"], rd["group_openid"]), (True, "md", "G_D"))
+
+            vn = (await hub.poll("main", member_id="neko", timeout=0.0))[0]
+            vd = (await hub.poll("main", member_id="dragon", timeout=0.0))[0]
+            rvn = await hub.submit_reply("main", member_id="neko", job_id=vn["job_id"], text="投龙\n[[VOTE:「GPT 小姐」]]")
+            self.assertEqual((rvn["should_send"], rvn["reply_msg_id"]), (True, "mn"))
+            self.assertIn("🗳️【投票】", rvn["send_text"])
+            # dragon self-vote rejected -> dragon wins 1:0
+            rvd = await hub.submit_reply("main", member_id="dragon", job_id=vd["job_id"], text="投自己\n[[VOTE:「GPT 小姐」]]")
+            self.assertEqual((rvd["should_send"], rvd["reply_msg_id"]), (True, "md"))
+
+            self.assertEqual(hub.resolve_lead_id("main"), "dragon")
+            # Winner gets live result announcement relay job, and inauguration_pending is False since announced live
+            rel = (await hub.poll("main", member_id="dragon", timeout=0.0))[0]
+            self.assertEqual(rel["kind"], "relay")
+            self.assertEqual(rel["reply_msg_id"], "md")
+            self.assertIn("👑【选举结果】", rel["relay_text"])
+            self.assertIsNone(store.pending_inauguration("main"))
 
 
 if __name__ == "__main__":
