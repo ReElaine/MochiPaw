@@ -156,6 +156,12 @@ class RuntimeConfig:
     vision_jpeg_quality: int = 75
 
 
+@dataclass
+class PluginsConfig:
+    modules: list[str] = field(default_factory=list)
+    disabled: list[str] = field(default_factory=list)
+
+
 @dataclass(init=False)
 class AppConfig:
     qq_official: QQOfficialConfig = field(default_factory=QQOfficialConfig)
@@ -163,6 +169,7 @@ class AppConfig:
     emulator: EmulatorConfig = field(default_factory=EmulatorConfig)
     arknights: ArknightsConfig = field(default_factory=ArknightsConfig)
     runtime: RuntimeConfig = field(default_factory=RuntimeConfig)
+    plugins: PluginsConfig = field(default_factory=PluginsConfig)
 
     def __init__(
         self,
@@ -171,6 +178,7 @@ class AppConfig:
         emulator: EmulatorConfig | None = None,
         arknights: ArknightsConfig | None = None,
         runtime: RuntimeConfig | None = None,
+        plugins: PluginsConfig | None = None,
         *,
         agy_bridge: AcpBridgeConfig | None = None,
     ) -> None:
@@ -184,6 +192,7 @@ class AppConfig:
         self.emulator = emulator if emulator is not None else EmulatorConfig()
         self.arknights = arknights if arknights is not None else ArknightsConfig()
         self.runtime = runtime if runtime is not None else RuntimeConfig()
+        self.plugins = plugins if plugins is not None else PluginsConfig()
 
     @property
     def agy_bridge(self) -> AcpBridgeConfig:
@@ -196,8 +205,10 @@ class AppConfig:
     def ensure_directories(self) -> None:
         Path(self.runtime.data_dir).mkdir(parents=True, exist_ok=True)
         Path(self.runtime.screenshot_dir).mkdir(parents=True, exist_ok=True)
-        Path(self.arknights.copilot_cache_dir).mkdir(parents=True, exist_ok=True)
-        Path(self.arknights.gamedata_dir).mkdir(parents=True, exist_ok=True)
+        disabled = {n.strip().lower() for n in (self.plugins.disabled or []) if str(n).strip()}
+        if self.arknights.enabled and "arknights" not in disabled:
+            Path(self.arknights.copilot_cache_dir).mkdir(parents=True, exist_ok=True)
+            Path(self.arknights.gamedata_dir).mkdir(parents=True, exist_ok=True)
         Path(self.qq_official.inbound_media_dir).mkdir(parents=True, exist_ok=True)
         Path(self.qq_official.outbound_media_dir).mkdir(parents=True, exist_ok=True)
 
@@ -330,11 +341,17 @@ def load_config(
         if "vision_jpeg_quality" not in runtime_raw and legacy_llm_raw.get("vision_jpeg_quality") is not None:
             runtime_raw["vision_jpeg_quality"] = int(legacy_llm_raw["vision_jpeg_quality"])
 
+    plugins_raw = dict(expanded.get("plugins") or {})
+    for list_key in ("modules", "disabled"):
+        if list_key in plugins_raw:
+            plugins_raw[list_key] = [str(x).strip() for x in (plugins_raw[list_key] or []) if str(x).strip()]
+
     cfg = AppConfig(
         qq_official=_construct(QQOfficialConfig, qq_raw),
         acp_bridge=_construct(AcpBridgeConfig, bridge_raw),
         emulator=_construct(EmulatorConfig, expanded.get("emulator")),
         arknights=_construct(ArknightsConfig, ark_raw),
         runtime=_construct(RuntimeConfig, runtime_raw),
+        plugins=_construct(PluginsConfig, plugins_raw),
     )
     return cfg

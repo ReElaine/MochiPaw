@@ -21,9 +21,9 @@ from mochipaw.bridge.lifecycle import (
 from mochipaw.bridge.plugin_installer import install_agy_plugin
 from mochipaw.bridge.service import AcpQQBridgeService
 from mochipaw.config import AppConfig, load_config
+from mochipaw.core.plugin_loader import load_configured_plugins
 from mochipaw.core.registry import ToolRegistry
 from mochipaw.core.task_manager import TaskManager
-from mochipaw.games.arknights.plugin import ArknightsPlugin
 from mochipaw.mcp.server import MCPProtocolHandler, StreamableHTTPMCPServer, run_stdio_server
 
 logger = logging.getLogger(__name__)
@@ -34,9 +34,8 @@ def build_registry(config: AppConfig) -> tuple[ToolRegistry, TaskManager]:
     registry = ToolRegistry()
     task_manager = TaskManager()
 
-    if config.arknights.enabled:
-        ark_plugin = ArknightsPlugin(config=config, task_manager=task_manager)
-        registry.register_plugin(ark_plugin)
+    for plugin in load_configured_plugins(config, task_manager):
+        registry.register_plugin(plugin)
 
     return registry, task_manager
 
@@ -57,27 +56,11 @@ def run_check(config: AppConfig) -> int:
     codex_target = codex_cmd[2] if (len(codex_cmd) >= 3 and Path(codex_head).name.lower() == "cmd.exe") else codex_head
     codex_found = Path(codex_target).is_file() or (codex_target != config.acp_bridge.codex_bin and codex_target != "cmd.exe")
     print(f"Codex CLI    : {' '.join(codex_cmd)} ({'OK' if codex_found else '未找到'})")
-    skland_status = (
-        "已配置 (cred,token)"
-        if config.arknights.skland_cred
-        else ("已配置 (通行证 token)" if config.arknights.skland_hg_token else "未配置（启用干员培养规划时在 config.yaml 或 .env 配置）")
-    )
-    print(f"森空岛凭证   : {skland_status} | 渠道={config.arknights.skland_channel}")
-    print(f"Mock 模式    : {config.arknights.mock_mode}")
-
-    checks = [
-        ("MuMuManager.exe", Path(config.emulator.mumu_manager_path)),
-        ("ADB 可执行文件", Path(config.emulator.adb_path)),
-        ("MAA 目录", Path(config.arknights.maa_dir)),
-        ("MaaCore.dll", Path(config.arknights.maa_dir) / "MaaCore.dll"),
-        ("MAA gui.new.json", Path(config.arknights.maa_dir) / "config" / "gui.new.json"),
-    ]
-    for label, path in checks:
-        exists = path.exists()
-        status = "OK" if exists else "缺失（无模拟器环境测试可加 --mock）"
-        print(f"  - {label:18s}: {status} ({path})")
 
     registry, _ = build_registry(config)
+    for plugin in registry.plugins:
+        for line in plugin.check_environment():
+            print(line)
     print(f"已加载插件   : {[p.name for p in registry.plugins]}")
     print(f"已注册工具   : {len(registry.list_tool_names())} 个 -> {', '.join(registry.list_tool_names())}")
     return 0

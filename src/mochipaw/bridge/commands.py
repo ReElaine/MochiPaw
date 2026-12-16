@@ -31,12 +31,12 @@ from mochipaw.bridge.lifecycle import (
     sync_dependencies_if_needed,
 )
 from mochipaw.bridge.plugin_installer import install_agy_plugin
-from mochipaw.games.emulator.mumu import is_windows_process_running
 
 if TYPE_CHECKING:
     from mochipaw.bot.channel import MessageChannel
     from mochipaw.bridge.acp_runner import AcpRunner
     from mochipaw.config import AppConfig
+    from mochipaw.core.registry import ToolRegistry
     from mochipaw.core.task_manager import TaskManager
 
 
@@ -91,6 +91,7 @@ class BridgeCommandsMixin:
     acp: AcpRunner
     channel: MessageChannel
     qq: MessageChannel
+    registry: ToolRegistry
     task_manager: TaskManager
     _restart_lock: asyncio.Lock
     _cli_update_lock: asyncio.Lock
@@ -126,9 +127,7 @@ class BridgeCommandsMixin:
         active = self.task_manager.active_task()
         if active is not None:
             return f"后台任务正在运行：[{active.task_id}] {active.name} ({active.status.value})"
-        if not self.config.arknights.mock_mode and is_windows_process_running("MAA.exe"):
-            return "桌面版 MAA.exe 正在运行中"
-        return None
+        return self.registry.find_restart_blocker()
 
     async def _handle_restart_command(self, msg: OfficialQQMessage, arg: str) -> str:
         if not self._is_admin_openid(msg.user_openid):
@@ -716,9 +715,10 @@ class BridgeCommandsMixin:
             else:
                 usage_line = "• /usage — 查看当前会话上下文占用（DSH）\n"
             steer_note = "（对话中途随时可发消息插话引导）" if self.acp.supports_steering_for(msg.user_openid) else ""
+            cap_summary = self.registry.combined_help_summaries() or "对话并按需调用已启用的本地与外部工具"
             return (
-                f"🎮 MochiPaw × {backend_lbl} 通用 Agent 助手\n"
-                f"直接发自然语言即可控制模拟器、搜 PRTS 作业并自动抄作业{steer_note}！\n\n"
+                f"🐾 MochiPaw × {backend_lbl} 通用 Agent 助手\n"
+                f"直接发自然语言即可{cap_summary}{steer_note}！\n\n"
                 "快捷指令（秒回不耗模型）：\n"
                 "• /backend [agy|dsh|codex|default] — 查看或热切换 Agent 后端（AGY / DSH / Codex）\n"
                 f"• /model [序号|模型名|default] — 查看或热切换 {backend_lbl} 模型\n"
@@ -726,8 +726,8 @@ class BridgeCommandsMixin:
                 "• /stream [on|off] — 开关 QQ 原生打字机流式回复\n"
                 "• /md [auto|native|image|text] — 切换 QQ Markdown 渲染模式\n"
                 f"{usage_line}"
-                f"• /status — 查看后台挂机任务与 {backend_lbl} 会话状态\n"
-                f"• /stop — 立即中止当前后台 MAA 任务及正在运行的 {backend_lbl} 轮次\n"
+                f"• /status — 查看后台任务与 {backend_lbl} 会话状态\n"
+                f"• /stop — 立即中止当前后台任务及正在运行的 {backend_lbl} 轮次\n"
                 "• /restart [force] — 优雅重启本服务（仅白名单管理员）\n"
                 "• /version [agy|dsh|codex] — 检查 MochiPaw、AGY、DSH 与 Codex 版本及可用更新\n"
                 "• /update [check|agy|dsh|codex|cli|force] — 一键更新本服务或外部 Agent CLI（仅白名单管理员）\n"

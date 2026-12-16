@@ -35,10 +35,11 @@ from mochipaw.bridge.lifecycle import (
 )
 from mochipaw.bridge.plugin_installer import install_agy_plugin
 from mochipaw.config import AppConfig
+from mochipaw.core.plugin import MochiPlugin
+from mochipaw.core.plugin_loader import load_configured_plugins
 from mochipaw.core.registry import ToolRegistry, ToolSpec
 from mochipaw.core.task_manager import TaskManager, TaskRecord, TaskStatus
 from mochipaw.core.types import ImageAttachment, SessionContext, ToolResult
-from mochipaw.games.arknights.plugin import ArknightsPlugin
 
 if TYPE_CHECKING:
     from mochipaw.bridge.cli_updater import CliCheckResult, CliUpdateResult
@@ -134,10 +135,8 @@ class AcpQQBridgeService(BridgeCommandsMixin):
 
         self.registry = ToolRegistry()
         self.task_manager = TaskManager()
-        self.ark_plugin: ArknightsPlugin | None = None
-        if config.arknights.enabled:
-            self.ark_plugin = ArknightsPlugin(config=config, task_manager=self.task_manager)
-            self.registry.register_plugin(self.ark_plugin)
+        for plugin in load_configured_plugins(config, self.task_manager):
+            self.registry.register_plugin(plugin)
 
         cmd_override = acp_command_override if acp_command_override is not None else agy_command_override
         self.acp = AcpRunner(
@@ -146,6 +145,7 @@ class AcpQQBridgeService(BridgeCommandsMixin):
             command_overrides_by_backend=acp_command_overrides,
             agy_brain_roots=agy_brain_roots,
         )
+        self.acp.set_rules_text(self.registry.combined_rules_text())
         self.channel: MessageChannel = (
             channel
             if channel is not None
@@ -187,6 +187,11 @@ class AcpQQBridgeService(BridgeCommandsMixin):
             auth_token=config.acp_bridge.mcp_token,
         )
         self.task_manager.add_completion_listener(self._on_background_task_finished)
+
+    @property
+    def ark_plugin(self) -> MochiPlugin | None:
+        """Backward-compatible accessor for the optional built-in Arknights plugin."""
+        return self.registry.get_plugin("arknights")
 
     @property
     def qq(self) -> MessageChannel:
@@ -366,7 +371,7 @@ class AcpQQBridgeService(BridgeCommandsMixin):
                 try:
                     if self._plugin_sync_override is not None:
                         self._plugin_sync_override()
-                    elif self.acp.requires_plugin_sync and not self.config.arknights.mock_mode:
+                    elif self.acp.requires_plugin_sync and not self.registry.has_mock_plugin():
                         install_agy_plugin(config=self.config, config_path=self._config_path, mode="http")
                 except Exception as exc:
                     logger.warning("Post-update plugin sync skipped: %s", exc)
@@ -707,25 +712,23 @@ class AcpQQBridgeService(BridgeCommandsMixin):
                 f"- 最终状态: {record.status.value}（耗时 {elapsed:.1f}s）",
                 f"- 执行摘要: {record.result_summary or '无'}",
             ]
-            if "maa_ok" in record.metadata:
-                callback_lines.append(f"- MaaCore 判定成功: {bool(record.metadata['maa_ok'])}")
-            gui_log_summary = str(record.metadata.get("gui_log_summary") or "").strip()
-            if gui_log_summary:
-                callback_lines.append(f"- MAA gui.log 摘要: {gui_log_summary}")
-            if record.error:
-                callback_lines.append(f"- 异常信息: {record.error}")
-            ocr_texts = record.metadata.get("settlement_ocr_texts")
-            if isinstance(ocr_texts, list) and ocr_texts:
-                callback_lines.append(f"- 结算画面 OCR: {' | '.join(str(t) for t in ocr_texts[:20])}")
-            if settlement_path:
-                callback_lines.append(f"- 结算截图路径: {settlement_path}")
+            plugin_cb = self.registry.format_task_callback(record)
+            if plugin_cb is not None:
+                extra_lines, instructions = plugin_cb
+                callback_lines.extend(extra_lines)
+                if record.error:
+                    callback_lines.append(f"- 异常信息: {record.error}")
+            else:
+                if record.error:
+                    callback_lines.append(f"- 异常信息: {record.error}")
+                instructions = (
+                    "\n请你处理本次后台回调：\n"
+                    "1. 根据任务最终状态、执行摘要与异常信息，给出简洁清晰的中文汇报；\n"
+                    "2. 如果用户此前要求继续执行后续步骤或重试，可按需继续推进；\n"
+                    "3. 如需把生成的文件或图片发给用户，可调用对应的通道发送工具。"
+                )
             callback_lines.append(f"- 当前连续自动回调次数: {count + 1}/{limit}")
-            callback_lines.append(
-                "\n请你处理本次后台回调：\n"
-                "1. 优先根据 MaaCore 判定结果与「结算画面 OCR」判断是否成功通关；仅在 MAA 报错/异常、OCR 不明确或需要确认星级/异常弹窗时才用 read_file 查看结算截图（避免无谓塞图进上下文）；\n"
-                "2. 如果任务失败且用户此前要求自动重试或连推后续关卡，可查阅日志/换作业或继续下一关；\n"
-                "3. 如果已全部完成或需要用户确认，请给出简洁清晰的中文汇报（如需把特定截图发给用户可调用 qq_send_image，否则若未发起新后台任务，系统也会自动附带本次结算截图）。"
-            )
+            callback_lines.append(instructions)
             callback_prompt = "\n".join(callback_lines)
 
             logger.info(

@@ -28,24 +28,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def _load_mochipaw_rules_text(workdir: str) -> str:
-    candidates: list[Path] = []
-    if workdir:
-        candidates.append(
-            Path(workdir).resolve() / "integrations" / "agy-plugin" / "mochipaw" / "rules" / "AGENTS.md"
-        )
-    candidates.append(
-        Path(__file__).resolve().parents[4] / "integrations" / "agy-plugin" / "mochipaw" / "rules" / "AGENTS.md"
-    )
-    for cand in candidates:
-        if cand.is_file():
-            try:
-                return cand.read_text(encoding="utf-8-sig").strip()
-            except Exception as exc:
-                logger.debug("Failed to read MochiPaw rules %s: %s", cand, exc)
-    return ""
-
-
 class CodexProvider(AgentProvider):
     """OpenAI Codex App Server (`codex app-server --listen stdio://`) backend provider."""
 
@@ -198,7 +180,7 @@ class CodexProvider(AgentProvider):
                 if runner.config.dangerously_skip_permissions
                 else (runner.config.codex_sandbox or "workspace-write")
             )
-            rules_text = _load_mochipaw_rules_text(runner.config.workdir)
+            rules_text = runner.rules_text
             dev_inst = "\n\n".join(p.strip() for p in (rules_text, persona_prompt) if p and p.strip())
             tid = await live.start_or_resume_thread(
                 cwd=cwd,

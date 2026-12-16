@@ -8,6 +8,20 @@ from typing import Any
 
 from mochipaw.config import AppConfig
 
+_GENERIC_AGY_RULES_MD = (
+    "# MochiPaw 通用操作守则\n\n"
+    "你是运行在宿主机上的通用 Agent 助手，通过 MochiPaw 桥接服务与用户交互，并按需调用已挂载的本地或外部 MCP 工具。\n\n"
+    "1. 在调用工具前可先用自然简短的话（10~25 字）告知用户正在处理，避免长时间无输出。\n"
+    "2. 如需把图片发给用户，可调用 `qq_send_image(image_path=...)`；如需发送非图片文件（PDF/Markdown/TXT/ZIP 等），"
+    "请先将文件写入 `data\\qq_outbox\\` 等允许目录，再调用 `qq_send_file(file_path=..., filename=..., caption=...)`。\n"
+    "3. 严禁泄露 `.env`、`config.yaml`、私钥或任何敏感凭证；未经用户明确授权不得修改无关系统文件。\n"
+)
+
+
+def _is_arknights_plugin_enabled(config: AppConfig) -> bool:
+    disabled = {n.strip().lower() for n in (config.plugins.disabled or []) if str(n).strip()}
+    return bool(config.arknights.enabled and "arknights" not in disabled)
+
 
 def _find_plugin_source_dir() -> Path:
     """Locate integrations/agy-plugin/mochipaw relative to repo root or CWD."""
@@ -56,6 +70,11 @@ def install_agy_plugin(
         dirs_exist_ok=True,
         ignore=shutil.ignore_patterns("mcp_config.json"),
     )
+    if not _is_arknights_plugin_enabled(config):
+        rules_path = dst_dir / "rules" / "AGENTS.md"
+        rules_path.parent.mkdir(parents=True, exist_ok=True)
+        if not rules_path.is_file() or rules_path.read_text(encoding="utf-8", errors="replace") != _GENERIC_AGY_RULES_MD:
+            rules_path.write_text(_GENERIC_AGY_RULES_MD, encoding="utf-8")
 
     # Generate mcp_config.json matching the chosen transport mode
     if mode == "http":

@@ -103,6 +103,7 @@ class AcpRunner:
         )
         self._mcp_url = str(mcp_url or "").strip()
         self._mcp_token = str(mcp_token or "").strip()
+        self._rules_text: str = ""
         self._agy_brain_roots: list[Path] | None = list(agy_brain_roots) if agy_brain_roots is not None else None
 
         self._sessions_path = Path(config.sessions_file)
@@ -125,6 +126,13 @@ class AcpRunner:
     def set_mcp_endpoint(self, url: str, token: str = "") -> None:
         self._mcp_url = str(url or "").strip()
         self._mcp_token = str(token or "").strip()
+
+    @property
+    def rules_text(self) -> str:
+        return self._rules_text
+
+    def set_rules_text(self, text: str) -> None:
+        self._rules_text = str(text or "").strip()
 
     @staticmethod
     def normalize_backend_name(raw: str) -> str:

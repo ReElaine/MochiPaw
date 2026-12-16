@@ -5,7 +5,7 @@ from pathlib import Path
 
 from mochipaw.config import AppConfig
 from mochipaw.core.registry import ToolRegistry
-from mochipaw.core.task_manager import TaskManager
+from mochipaw.core.task_manager import TaskManager, TaskRecord
 from mochipaw.games.arknights.depot import DepotCacheStore
 from mochipaw.games.arknights.gamedata import ArknightsGameData
 from mochipaw.games.arknights.maa_config import MaaConfigManager
@@ -25,7 +25,7 @@ from mochipaw.games.arknights.tools_planner import _ArknightsPlannerToolsMixin
 from mochipaw.games.arknights.tools_screen import _ArknightsScreenToolsMixin
 from mochipaw.games.base import GamePlugin
 from mochipaw.games.emulator.adb import ADBController
-from mochipaw.games.emulator.mumu import MuMuController
+from mochipaw.games.emulator.mumu import MuMuController, is_windows_process_running
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +62,7 @@ class ArknightsPlugin(
         self.config = config
         self.tasks = task_manager
         self._maa_exe_command_override = list(maa_exe_command_override) if maa_exe_command_override else None
+        self.ensure_directories()
         mock = config.arknights.mock_mode
 
         self.adb = adb or ADBController(
@@ -142,6 +143,90 @@ class ArknightsPlugin(
     @property
     def system_prompt_addon(self) -> str:
         return ARKNIGHTS_SYSTEM_PROMPT
+
+    def ensure_directories(self) -> None:
+        Path(self.config.arknights.copilot_cache_dir).mkdir(parents=True, exist_ok=True)
+        Path(self.config.arknights.gamedata_dir).mkdir(parents=True, exist_ok=True)
+
+    def is_mock_mode(self) -> bool:
+        return bool(self.config.arknights.mock_mode)
+
+    def help_summary(self) -> str:
+        return "控制模拟器、搜 PRTS 作业并自动抄作业"
+
+    def rules_text(self) -> str:
+        candidates: list[Path] = []
+        if self.config.acp_bridge.workdir:
+            candidates.append(
+                Path(self.config.acp_bridge.workdir).resolve()
+                / "integrations"
+                / "agy-plugin"
+                / "mochipaw"
+                / "rules"
+                / "AGENTS.md"
+            )
+        candidates.append(
+            Path(__file__).resolve().parents[4] / "integrations" / "agy-plugin" / "mochipaw" / "rules" / "AGENTS.md"
+        )
+        for cand in candidates:
+            if cand.is_file():
+                try:
+                    return cand.read_text(encoding="utf-8-sig").strip()
+                except Exception as exc:
+                    logger.debug("Failed to read Arknights rules %s: %s", cand, exc)
+        return ""
+
+    def get_restart_blocker(self) -> str | None:
+        if not self.config.arknights.mock_mode and is_windows_process_running("MAA.exe"):
+            return "桌面版 MAA.exe 正在运行中"
+        return None
+
+    def format_task_callback(self, record: TaskRecord) -> tuple[list[str], str] | None:
+        meta = record.metadata or {}
+        if not any(k in meta for k in ("maa_ok", "gui_log_summary", "settlement_ocr_texts", "settlement_screenshot_path")):
+            return None
+        extra_lines: list[str] = []
+        if "maa_ok" in meta:
+            extra_lines.append(f"- MaaCore 判定成功: {bool(meta['maa_ok'])}")
+        gui_log_summary = str(meta.get("gui_log_summary") or "").strip()
+        if gui_log_summary:
+            extra_lines.append(f"- MAA gui.log 摘要: {gui_log_summary}")
+        ocr_texts = meta.get("settlement_ocr_texts")
+        if isinstance(ocr_texts, list) and ocr_texts:
+            extra_lines.append(f"- 结算画面 OCR: {' | '.join(str(t) for t in ocr_texts[:20])}")
+        settlement_path = str(meta.get("settlement_screenshot_path") or "").strip()
+        if settlement_path:
+            extra_lines.append(f"- 结算截图路径: {settlement_path}")
+        instructions = (
+            "\n请你处理本次后台回调：\n"
+            "1. 优先根据 MaaCore 判定结果与「结算画面 OCR」判断是否成功通关；仅在 MAA 报错/异常、OCR 不明确或需要确认星级/异常弹窗时才用 read_file 查看结算截图（避免无谓塞图进上下文）；\n"
+            "2. 如果任务失败且用户此前要求自动重试或连推后续关卡，可查阅日志/换作业或继续下一关；\n"
+            "3. 如果已全部完成或需要用户确认，请给出简洁清晰的中文汇报（如需把特定截图发给用户可调用 qq_send_image，否则若未发起新后台任务，系统也会自动附带本次结算截图）。"
+        )
+        return extra_lines, instructions
+
+    def check_environment(self) -> list[str]:
+        skland_status = (
+            "已配置 (cred,token)"
+            if self.config.arknights.skland_cred
+            else ("已配置 (通行证 token)" if self.config.arknights.skland_hg_token else "未配置（启用干员培养规划时在 config.yaml 或 .env 配置）")
+        )
+        lines = [
+            f"森空岛凭证   : {skland_status} | 渠道={self.config.arknights.skland_channel}",
+            f"Mock 模式    : {self.config.arknights.mock_mode}",
+        ]
+        checks = [
+            ("MuMuManager.exe", Path(self.config.emulator.mumu_manager_path)),
+            ("ADB 可执行文件", Path(self.config.emulator.adb_path)),
+            ("MAA 目录", Path(self.config.arknights.maa_dir)),
+            ("MaaCore.dll", Path(self.config.arknights.maa_dir) / "MaaCore.dll"),
+            ("MAA gui.new.json", Path(self.config.arknights.maa_dir) / "config" / "gui.new.json"),
+        ]
+        for label, path in checks:
+            exists = path.exists()
+            status = "OK" if exists else "缺失（无模拟器环境测试可加 --mock）"
+            lines.append(f"  - {label:18s}: {status} ({path})")
+        return lines
 
     async def startup(self) -> None:
         # Apply any staged MAA binary update BEFORE MaaCore.dll is ever loaded into this process
