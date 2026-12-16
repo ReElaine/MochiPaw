@@ -52,6 +52,14 @@ arknights:
   # PRTS 作业站默认分析作者 ID（7661 = 萨拉托加）
   default_uploader_id: "7661"
 
+# 可选：通用插件加载配置（默认随下方 arknights.enabled 延迟加载内置明日方舟插件）
+plugins:
+  disabled: []
+  # 若只需纯通用 Agent 底座，可设为 disabled: ["arknights"] 或 arknights.enabled: false
+  modules: []
+  # 支持按 "package.module:ClassOrFactory" 加载自定义 MochiPlugin：
+  # modules: ["my_plugin.entry:MyPlugin"]
+
 runtime:
   data_dir: "data"
   screenshot_dir: "data\\screenshots"
@@ -145,11 +153,21 @@ acp_bridge:
   auto_compact_idle_delay_seconds: 75     # 回复后等待多少秒无新消息再趁热缓存压缩
   auto_compact_cooldown_seconds: 600      # 同一会话自动压缩最小冷却间隔（秒）
   auto_compact_notify: true               # 自动压缩完成后向 QQ 发一行轻提示
-  # 常驻本地 Streamable HTTP MCP 监听配置（供 ACP Agent 零冷启动连接并持久化后台 MAA 任务）
+  # 常驻本地 Streamable HTTP MCP 监听配置（设为 false 可完全关闭内置 MCP，仅使用外部/原生 MCP）
+  mcp_enabled: true
   mcp_host: "127.0.0.1"
   mcp_port: 8765
   mcp_path: "/mcp"
   mcp_token: ""
+  # 可选：挂载任意外部 HTTP / stdio MCP Server（同时保留 DSH / Codex / AGY 原生配置中的其他 MCP；别名 mcp_servers）
+  # 名称仅允许字母/数字/下划线/短横线，且不能与内置 "mochipaw" 重名
+  external_mcp_servers: {}
+  #   docs:
+  #     url: "http://127.0.0.1:9000/mcp"
+  #     bearer_token: "${DOCS_MCP_TOKEN:-}"
+  #   filesystem:
+  #     command: "npx"
+  #     args: ["-y", "@modelcontextprotocol/server-filesystem", "D:\\Projects"]
   # 后台任务（抄作业/日常）结束时，若 Agent 未在 task_manage(wait) 中等待，则自动反向唤起汇报/续推
   reverse_wakeup_enabled: true
   # 熔断上限：无用户新指令时最多连续自动反向唤起次数（每次用户发新消息重置）

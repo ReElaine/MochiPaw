@@ -130,13 +130,22 @@ class CodexProvider(AgentProvider):
             mcp_url=runner._mcp_url,
             mcp_token=runner._mcp_token,
             approval_policy=runner.config.codex_approval_policy,
+            external_mcp_servers=runner.config.external_mcp_servers,
         )
         cwd = str(Path(runner.config.workdir).resolve()) if runner.config.workdir else str(Path.cwd().resolve())
-        env = build_codex_subprocess_env(proxy_url=runner.config.proxy_url, mcp_token=runner._mcp_token)
+        env = build_codex_subprocess_env(
+            proxy_url=runner.config.proxy_url,
+            mcp_token=runner._mcp_token,
+            external_mcp_servers=runner.config.external_mcp_servers,
+        )
 
+        safe_cmd = [
+            f"{part.split('=', 1)[0]}=***" if (".env." in part or ".http_headers." in part) and "=" in part else part
+            for part in cmd
+        ]
         logger.info(
             "Spawning Codex App Server subprocess: %s (cwd=%s, HTTPS_PROXY=%s)",
-            " ".join(cmd),
+            " ".join(safe_cmd),
             cwd,
             env.get("HTTPS_PROXY") or "direct",
         )

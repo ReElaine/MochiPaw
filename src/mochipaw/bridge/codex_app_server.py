@@ -7,6 +7,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import time
@@ -14,6 +15,7 @@ from typing import Any, Awaitable, Callable
 
 from mochipaw.bridge.jsonrpc_stdio import JsonRpcStdioProcess
 from mochipaw.bridge.process_utils import build_subprocess_env, wait_with_activity
+from mochipaw.config import ExternalMCPServerConfig, validate_mcp_server_name
 
 logger = logging.getLogger(__name__)
 
@@ -144,13 +146,19 @@ def detect_codex_install_kind(exe_path: str) -> str:
     return "binary"
 
 
+def _ext_mcp_token_env_var(name: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9]+", "_", name).strip("_").upper() or "EXT"
+    return f"MOCHIPAW_EXT_MCP_TOKEN_{cleaned}"
+
+
 def build_codex_subprocess_env(
     proxy_url: str = "auto",
     *,
     mcp_token: str = "",
+    external_mcp_servers: dict[str, ExternalMCPServerConfig] | None = None,
     base_env: dict[str, str] | None = None,
 ) -> dict[str, str]:
-    """Build subprocess environment for `codex app-server`, stripping desktop IPC vars and attaching MCP token."""
+    """Build subprocess environment for `codex app-server`, stripping desktop IPC vars and attaching MCP tokens."""
     env = build_subprocess_env(proxy_url=proxy_url, base_env=base_env)
     for k in list(env.keys()):
         if k.upper() in CODEX_DESKTOP_IPC_ENV_KEYS:
@@ -158,6 +166,13 @@ def build_codex_subprocess_env(
     token = (mcp_token or "").strip()
     if token:
         env["MOCHIPAW_MCP_TOKEN"] = token
+    for raw_name, srv in (external_mcp_servers or {}).items():
+        if not srv.enabled:
+            continue
+        name = validate_mcp_server_name(raw_name)
+        ext_token = (srv.bearer_token or "").strip()
+        if ext_token:
+            env[_ext_mcp_token_env_var(name)] = ext_token
     return env
 
 
@@ -167,6 +182,7 @@ def build_codex_app_server_command(
     mcp_url: str = "",
     mcp_token: str = "",
     approval_policy: str = "never",
+    external_mcp_servers: dict[str, ExternalMCPServerConfig] | None = None,
 ) -> list[str]:
     """Build `codex app-server --listen stdio://` command preserving existing `~/.codex/config.toml` MCP servers."""
     cmd = [*base_cmd, "app-server", "--listen", "stdio://"]
@@ -191,6 +207,52 @@ def build_codex_app_server_command(
         )
         if (mcp_token or "").strip():
             cmd.extend(["-c", 'mcp_servers.mochipaw.bearer_token_env_var="MOCHIPAW_MCP_TOKEN"'])
+
+    for raw_name, srv in (external_mcp_servers or {}).items():
+        if not srv.enabled:
+            continue
+        name = validate_mcp_server_name(raw_name)
+        prefix = f"mcp_servers.{name}"
+        transport = srv.effective_transport()
+        startup_sec = max(1, int(srv.startup_timeout_sec))
+        tool_sec = max(1, int(srv.tool_timeout_sec))
+        if transport == "http" and (srv.url or "").strip():
+            cmd.extend(
+                [
+                    "-c",
+                    f"{prefix}.url={json.dumps(srv.url.strip())}",
+                    "-c",
+                    f"{prefix}.enabled=true",
+                    "-c",
+                    f"{prefix}.startup_timeout_sec={startup_sec}",
+                    "-c",
+                    f"{prefix}.tool_timeout_sec={tool_sec}",
+                ]
+            )
+            if (srv.bearer_token or "").strip():
+                env_var = _ext_mcp_token_env_var(name)
+                cmd.extend(["-c", f"{prefix}.bearer_token_env_var={json.dumps(env_var)}"])
+            for hk, hv in (srv.headers or {}).items():
+                cmd.extend(["-c", f"{prefix}.http_headers.{json.dumps(hk)}={json.dumps(hv)}"])
+        elif transport == "stdio" and (srv.command or "").strip():
+            cmd.extend(
+                [
+                    "-c",
+                    f"{prefix}.command={json.dumps(srv.command.strip())}",
+                    "-c",
+                    f"{prefix}.enabled=true",
+                    "-c",
+                    f"{prefix}.startup_timeout_sec={startup_sec}",
+                    "-c",
+                    f"{prefix}.tool_timeout_sec={tool_sec}",
+                ]
+            )
+            if srv.args:
+                cmd.extend(["-c", f"{prefix}.args={json.dumps(list(srv.args))}"])
+            if (srv.cwd or "").strip():
+                cmd.extend(["-c", f"{prefix}.cwd={json.dumps(srv.cwd.strip())}"])
+            for ek, ev in (srv.env or {}).items():
+                cmd.extend(["-c", f"{prefix}.env.{json.dumps(ek)}={json.dumps(ev)}"])
     return cmd
 
 

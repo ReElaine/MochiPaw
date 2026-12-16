@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from mochipaw.config import AppConfig
+from mochipaw.config import AppConfig, validate_mcp_server_name
 
 _GENERIC_AGY_RULES_MD = (
     "# MochiPaw 通用操作守则\n\n"
@@ -77,29 +77,50 @@ def install_agy_plugin(
             rules_path.write_text(_GENERIC_AGY_RULES_MD, encoding="utf-8")
 
     # Generate mcp_config.json matching the chosen transport mode
-    if mode == "http":
-        host = config.acp_bridge.mcp_host or "127.0.0.1"
-        port = int(config.acp_bridge.mcp_port or 8765)
-        path = config.acp_bridge.mcp_path or "/mcp"
-        mcp_cfg: dict[str, Any] = {
-            "mcpServers": {
-                "mochipaw": {
-                    "url": f"http://{host}:{port}{path}",
-                }
-            }
-        }
-    elif mode == "stdio":
-        abs_cfg = str(Path(config_path).resolve())
-        mcp_cfg = {
-            "mcpServers": {
-                "mochipaw": {
-                    "command": sys.executable,
-                    "args": ["-m", "mochipaw", "mcp", "-c", abs_cfg],
-                }
-            }
-        }
-    else:
+    if mode not in ("http", "stdio"):
         raise ValueError(f"Unsupported plugin MCP mode: {mode} (expected 'http' or 'stdio')")
+
+    servers: dict[str, Any] = {}
+    if config.acp_bridge.mcp_enabled:
+        if mode == "http":
+            host = config.acp_bridge.mcp_host or "127.0.0.1"
+            port = int(config.acp_bridge.mcp_port or 8765)
+            path = config.acp_bridge.mcp_path or "/mcp"
+            builtin_entry: dict[str, Any] = {"url": f"http://{host}:{port}{path}"}
+            tok = (config.acp_bridge.mcp_token or "").strip()
+            if tok:
+                builtin_entry["headers"] = {"Authorization": f"Bearer {tok}"}
+            servers["mochipaw"] = builtin_entry
+        else:
+            abs_cfg = str(Path(config_path).resolve())
+            servers["mochipaw"] = {
+                "command": sys.executable,
+                "args": ["-m", "mochipaw", "mcp", "-c", abs_cfg],
+            }
+
+    for raw_name, srv in (config.acp_bridge.external_mcp_servers or {}).items():
+        if not srv.enabled:
+            continue
+        name = validate_mcp_server_name(raw_name)
+        transport = srv.effective_transport()
+        if transport == "http" and srv.url.strip():
+            entry: dict[str, Any] = {"url": srv.url.strip()}
+            hdrs = dict(srv.headers or {})
+            ext_tok = (srv.bearer_token or "").strip()
+            if ext_tok and not any(k.lower() == "authorization" for k in hdrs):
+                hdrs["Authorization"] = f"Bearer {ext_tok}"
+            if hdrs:
+                entry["headers"] = hdrs
+            servers[name] = entry
+        elif transport == "stdio" and srv.command.strip():
+            entry = {"command": srv.command.strip(), "args": list(srv.args or [])}
+            if srv.env:
+                entry["env"] = dict(srv.env)
+            if srv.cwd.strip():
+                entry["cwd"] = srv.cwd.strip()
+            servers[name] = entry
+
+    mcp_cfg: dict[str, Any] = {"mcpServers": servers}
 
     mcp_path = dst_dir / "mcp_config.json"
     mcp_text = json.dumps(mcp_cfg, ensure_ascii=False, indent=2) + "\n"
@@ -151,11 +172,11 @@ def install_agy_plugin(
         }
         allow[:] = [r for r in allow if r not in legacy_rules]
 
-        desired = [
-            "mcp(mochipaw_mochipaw/*)",
-            "mcp(mochipaw/*)",
-            f"read_file({_norm_perm_path(data_dir_abs)})",
-        ]
+        desired: list[str] = []
+        for server_name in servers:
+            desired.append(f"mcp(mochipaw_{server_name}/*)")
+            desired.append(f"mcp({server_name}/*)")
+        desired.append(f"read_file({_norm_perm_path(data_dir_abs)})")
         if not inbound_dir_abs.is_relative_to(data_dir_abs):
             desired.append(f"read_file({_norm_perm_path(inbound_dir_abs)})")
         added: list[str] = []

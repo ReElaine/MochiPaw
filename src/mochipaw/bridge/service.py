@@ -377,11 +377,13 @@ class AcpQQBridgeService(BridgeCommandsMixin):
                     logger.warning("Post-update plugin sync skipped: %s", exc)
 
         await self.registry.startup_all()
-        await self.mcp_server.start()
-        self.acp.set_mcp_endpoint(
-            f"http://{self.config.acp_bridge.mcp_host}:{self.mcp_server.bound_port}{self.config.acp_bridge.mcp_path}",
-            self.config.acp_bridge.mcp_token,
-        )
+        if self.config.acp_bridge.mcp_enabled:
+            await self.mcp_server.start()
+            mcp_desc = f"http://{self.config.acp_bridge.mcp_host}:{self.mcp_server.bound_port}{self.config.acp_bridge.mcp_path}"
+            self.acp.set_mcp_endpoint(mcp_desc, self.config.acp_bridge.mcp_token)
+        else:
+            self.acp.set_mcp_endpoint("", "")
+            mcp_desc = "disabled"
         self.channel.start_background()
         prewarm_tasks: list[asyncio.Task[None]] = []
         if self.config.acp_bridge.prewarm_on_startup:
@@ -402,11 +404,9 @@ class AcpQQBridgeService(BridgeCommandsMixin):
                 name="acp-qq:restart_notice",
             )
         logger.info(
-            "AcpQQBridgeService started (backend=%s, MCP=http://%s:%d%s, reverse_wakeup=%s, prewarm=%s, idle_timeout=%ds).",
+            "AcpQQBridgeService started (backend=%s, MCP=%s, reverse_wakeup=%s, prewarm=%s, idle_timeout=%ds).",
             self.acp.backend,
-            self.config.acp_bridge.mcp_host,
-            self.mcp_server.bound_port,
-            self.config.acp_bridge.mcp_path,
+            mcp_desc,
             self.config.acp_bridge.reverse_wakeup_enabled,
             self.config.acp_bridge.prewarm_on_startup,
             self.config.acp_bridge.idle_timeout_seconds,

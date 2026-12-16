@@ -22,6 +22,7 @@ from mochipaw.bridge.process_utils import (
     wait_with_activity,
     windows_no_window_kwargs,
 )
+from mochipaw.config import validate_mcp_server_name
 
 if TYPE_CHECKING:
     from mochipaw.bridge.acp_runner import AcpRunner
@@ -233,19 +234,51 @@ class BaseAcpProvider(AgentProvider, ABC):
         ...
 
     def build_acp_mcp_servers(self, runner: AcpRunner) -> list[dict[str, Any]]:
-        if not self.capabilities.supports_dynamic_mcp or not runner._mcp_url:
+        if not self.capabilities.supports_dynamic_mcp:
             return []
-        headers: list[dict[str, str]] = []
-        if runner._mcp_token:
-            headers.append({"name": "Authorization", "value": f"Bearer {runner._mcp_token}"})
-        return [
-            {
-                "name": "mochipaw",
-                "type": "http",
-                "url": runner._mcp_url,
-                "headers": headers,
-            }
-        ]
+        servers: list[dict[str, Any]] = []
+        if runner._mcp_url:
+            headers: list[dict[str, str]] = []
+            if runner._mcp_token:
+                headers.append({"name": "Authorization", "value": f"Bearer {runner._mcp_token}"})
+            servers.append(
+                {
+                    "name": "mochipaw",
+                    "type": "http",
+                    "url": runner._mcp_url,
+                    "headers": headers,
+                }
+            )
+        for raw_name, srv in (runner.config.external_mcp_servers or {}).items():
+            if not srv.enabled:
+                continue
+            name = validate_mcp_server_name(raw_name)
+            transport = srv.effective_transport()
+            if transport == "http" and srv.url.strip():
+                ext_headers = [{"name": k, "value": v} for k, v in (srv.headers or {}).items()]
+                token = (srv.bearer_token or "").strip()
+                if token and not any(h["name"].lower() == "authorization" for h in ext_headers):
+                    ext_headers.append({"name": "Authorization", "value": f"Bearer {token}"})
+                servers.append(
+                    {
+                        "name": name,
+                        "type": "http",
+                        "url": srv.url.strip(),
+                        "headers": ext_headers,
+                    }
+                )
+            elif transport == "stdio" and srv.command.strip():
+                env_list = [{"name": k, "value": v} for k, v in (srv.env or {}).items()]
+                servers.append(
+                    {
+                        "name": name,
+                        "type": "stdio",
+                        "command": srv.command.strip(),
+                        "args": list(srv.args or []),
+                        "env": env_list,
+                    }
+                )
+        return servers
 
     def build_session_meta(self, persona_prompt: str) -> dict[str, Any] | None:
         return None

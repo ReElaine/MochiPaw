@@ -9,6 +9,25 @@ from typing import Any
 import yaml
 
 _ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-(.*?))?\}")
+_MCP_SERVER_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def validate_mcp_server_name(raw_name: str) -> str:
+    """Validate an external MCP server identifier (safe for TOML dotted overrides and reserved-name free)."""
+    name = str(raw_name or "").strip()
+    if not _MCP_SERVER_NAME_PATTERN.fullmatch(name):
+        raise ValueError(f"Invalid external MCP server name {raw_name!r} (allowed: letters, digits, '_', '-').")
+    if name.lower() == "mochipaw":
+        raise ValueError("External MCP server name 'mochipaw' is reserved for the built-in server.")
+    return name
+
+
+def _parse_bool(value: Any, default: bool = False) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    return bool(value)
 
 
 def load_dotenv(dotenv_path: Path | str = ".env") -> None:
@@ -106,6 +125,35 @@ class QQOfficialConfig:
 
 
 @dataclass
+class ExternalMCPServerConfig:
+    enabled: bool = True
+    transport: str = ""  # "http" | "stdio" (auto-inferred from url / command when empty)
+    url: str = ""
+    headers: dict[str, str] = field(default_factory=dict)
+    bearer_token: str = ""
+    command: str = ""
+    args: list[str] = field(default_factory=list)
+    env: dict[str, str] = field(default_factory=dict)
+    cwd: str = ""
+    startup_timeout_sec: int = 30
+    tool_timeout_sec: int = 120
+
+    def effective_transport(self) -> str:
+        t = (self.transport or "").strip().lower()
+        if t in ("http", "streamable-http", "streamable_http", "sse"):
+            return "http"
+        if t == "stdio":
+            return "stdio"
+        if t:
+            raise ValueError(f"Unsupported MCP transport {self.transport!r} (expected 'http' or 'stdio').")
+        if (self.url or "").strip():
+            return "http"
+        if (self.command or "").strip():
+            return "stdio"
+        return ""
+
+
+@dataclass
 class AcpBridgeConfig:
     backend: str = "agy"  # "agy" (Antigravity CLI), "dsh" (DeepSeek Harness ACP), or "codex" (Codex App Server)
     agy_bin: str = "agy"
@@ -134,10 +182,12 @@ class AcpBridgeConfig:
     auto_compact_idle_delay_seconds: int = 75
     auto_compact_cooldown_seconds: int = 600
     auto_compact_notify: bool = True
+    mcp_enabled: bool = True
     mcp_host: str = "127.0.0.1"
     mcp_port: int = 8765
     mcp_path: str = "/mcp"
     mcp_token: str = ""
+    external_mcp_servers: dict[str, ExternalMCPServerConfig] = field(default_factory=dict)
     reverse_wakeup_enabled: bool = True
     max_auto_callbacks: int = 8
     sessions_file: str = r"data\acp_sessions.json"
@@ -301,13 +351,61 @@ def load_config(
     if "auto_compact_threshold_ratio" in bridge_raw and bridge_raw["auto_compact_threshold_ratio"] is not None:
         bridge_raw["auto_compact_threshold_ratio"] = float(bridge_raw["auto_compact_threshold_ratio"])
 
-    for bool_key in ("agy_plugin_sync", "auto_compact_enabled", "auto_compact_notify"):
+    for bool_key in ("agy_plugin_sync", "mcp_enabled", "auto_compact_enabled", "auto_compact_notify"):
         if bool_key in bridge_raw and bridge_raw[bool_key] is not None:
-            raw_b = bridge_raw[bool_key]
-            if isinstance(raw_b, str):
-                bridge_raw[bool_key] = raw_b.strip().lower() in ("1", "true", "yes", "on")
-            else:
-                bridge_raw[bool_key] = bool(raw_b)
+            bridge_raw[bool_key] = _parse_bool(bridge_raw[bool_key])
+
+    raw_mcp_alias = bridge_raw.pop("mcp_servers", None)
+    raw_mcp_explicit = bridge_raw.get("external_mcp_servers")
+    merged_ext_mcp: dict[str, Any] = {}
+    if isinstance(raw_mcp_alias, dict):
+        merged_ext_mcp.update(raw_mcp_alias)
+    if isinstance(raw_mcp_explicit, dict):
+        merged_ext_mcp.update(raw_mcp_explicit)
+    if merged_ext_mcp:
+        parsed_ext: dict[str, ExternalMCPServerConfig] = {}
+        for raw_name, raw_spec in merged_ext_mcp.items():
+            name = validate_mcp_server_name(str(raw_name))
+            if not isinstance(raw_spec, dict):
+                raise ValueError(f"External MCP server {name!r} configuration must be a mapping.")
+            spec = dict(raw_spec)
+            srv = ExternalMCPServerConfig(
+                enabled=_parse_bool(spec.get("enabled"), default=True),
+                transport=str(spec.get("transport") or "").strip(),
+                url=str(spec.get("url") or "").strip(),
+                headers={
+                    str(k).strip(): str(v)
+                    for k, v in (spec.get("headers") or {}).items()
+                    if str(k).strip()
+                }
+                if isinstance(spec.get("headers"), dict)
+                else {},
+                bearer_token=str(spec.get("bearer_token") or "").strip(),
+                command=str(spec.get("command") or "").strip(),
+                args=[str(x) for x in (spec.get("args") or [])] if isinstance(spec.get("args"), list) else [],
+                env={
+                    str(k).strip(): str(v)
+                    for k, v in (spec.get("env") or {}).items()
+                    if str(k).strip()
+                }
+                if isinstance(spec.get("env"), dict)
+                else {},
+                cwd=str(spec.get("cwd") or "").strip(),
+                startup_timeout_sec=max(1, int(spec.get("startup_timeout_sec") or 30)),
+                tool_timeout_sec=max(1, int(spec.get("tool_timeout_sec") or 120)),
+            )
+            eff_transport = srv.effective_transport()
+            if srv.enabled:
+                if eff_transport == "http" and not srv.url:
+                    raise ValueError(f"External HTTP MCP server {name!r} requires a non-empty 'url'.")
+                if eff_transport == "stdio" and not srv.command:
+                    raise ValueError(f"External stdio MCP server {name!r} requires a non-empty 'command'.")
+                if not eff_transport:
+                    raise ValueError(f"External MCP server {name!r} requires 'url' (http) or 'command' (stdio).")
+            parsed_ext[name] = srv
+        bridge_raw["external_mcp_servers"] = parsed_ext
+    elif "external_mcp_servers" in bridge_raw and not isinstance(raw_mcp_explicit, dict):
+        bridge_raw["external_mcp_servers"] = {}
 
     if "codex_sandbox" in bridge_raw:
         sandbox_val = (bridge_raw["codex_sandbox"] or "workspace-write").strip().lower() or "workspace-write"
