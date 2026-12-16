@@ -109,6 +109,13 @@ class QQOfficialConfig:
     client_secret: str = ""
     sandbox: bool = False
     allowed_openids: list[str] = field(default_factory=list)
+    group_enabled: bool = False
+    allowed_group_openids: list[str] = field(default_factory=list)
+    allowed_group_member_openids: list[str] = field(default_factory=list)
+    allowed_group_admin_openids: list[str] = field(default_factory=list)
+    group_require_mention: bool = False
+    group_allow_active_fallback: bool = False
+    group_passive_reply_window_seconds: int = 280
     passive_reply_window_seconds: int = 280
     inbound_media_dir: str = r"data\qq_inbound"
     inbound_max_file_bytes: int = 10 * 1024 * 1024
@@ -289,20 +296,27 @@ def load_config(
     expanded = _expand_env(raw)
 
     qq_raw = dict(expanded.get("qq_official") or {})
-    if "allowed_openids" in qq_raw and qq_raw["allowed_openids"] is not None:
-        qq_raw["allowed_openids"] = [str(x).strip() for x in qq_raw["allowed_openids"] if str(x).strip()]
-    if "inbound_max_file_bytes" in qq_raw and qq_raw["inbound_max_file_bytes"] is not None:
-        qq_raw["inbound_max_file_bytes"] = int(qq_raw["inbound_max_file_bytes"])
-    if "inbound_allowed_extensions" in qq_raw and qq_raw["inbound_allowed_extensions"] is not None:
-        qq_raw["inbound_allowed_extensions"] = [
-            str(x).strip() for x in qq_raw["inbound_allowed_extensions"] if str(x).strip()
-        ]
-    if "outbound_max_file_bytes" in qq_raw and qq_raw["outbound_max_file_bytes"] is not None:
-        qq_raw["outbound_max_file_bytes"] = int(qq_raw["outbound_max_file_bytes"])
-    if "outbound_allowed_roots" in qq_raw:
-        qq_raw["outbound_allowed_roots"] = [
-            str(x).strip() for x in (qq_raw["outbound_allowed_roots"] or []) if str(x).strip()
-        ]
+    for list_key in (
+        "allowed_openids",
+        "allowed_group_openids",
+        "allowed_group_member_openids",
+        "allowed_group_admin_openids",
+        "inbound_allowed_extensions",
+        "outbound_allowed_roots",
+    ):
+        if list_key in qq_raw:
+            qq_raw[list_key] = [str(x).strip() for x in (qq_raw[list_key] or []) if str(x).strip()]
+    for bool_key in ("group_enabled", "group_require_mention", "group_allow_active_fallback"):
+        if bool_key in qq_raw and qq_raw[bool_key] is not None:
+            qq_raw[bool_key] = _parse_bool(qq_raw[bool_key])
+    for int_key in (
+        "passive_reply_window_seconds",
+        "group_passive_reply_window_seconds",
+        "inbound_max_file_bytes",
+        "outbound_max_file_bytes",
+    ):
+        if int_key in qq_raw and qq_raw[int_key] is not None:
+            qq_raw[int_key] = int(qq_raw[int_key])
     if "app_id" in qq_raw and qq_raw["app_id"] is not None:
         qq_raw["app_id"] = str(qq_raw["app_id"]).strip()
     if "client_secret" in qq_raw and qq_raw["client_secret"] is not None:

@@ -1,0 +1,504 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+import httpx
+
+from mochipaw.bot.channel import MessageChannel
+from mochipaw.bot.qq_official import (
+    GroupPassiveReplyExpiredError,
+    OfficialQQMessage,
+    QQOfficialBotClient,
+    _strip_qq_mention_tags,
+)
+from mochipaw.bridge.lifecycle import RestartNotice
+from mochipaw.bridge.service import AcpQQBridgeService
+from mochipaw.config import (
+    AcpBridgeConfig,
+    AppConfig,
+    ArknightsConfig,
+    QQOfficialConfig,
+    RuntimeConfig,
+    load_config,
+)
+from mochipaw.core.task_manager import TaskRecord, TaskStatus
+from mochipaw.core.types import SessionContext
+from tests.qq_bridge_fixtures import MOCK_ACP_BASIC_SCRIPT, _MockQQPlatform
+
+_TINY_PNG = (
+    b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+    b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0"
+    b"\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0\x00\x00\x00\x00IEND\xaeB`\x82"
+)
+
+
+class QQGroupStageB1Tests(unittest.IsolatedAsyncioTestCase):
+    async def test_group_config_defaults_and_yaml_parsing(self) -> None:
+        default_cfg = QQOfficialConfig()
+        self.assertFalse(default_cfg.group_enabled)
+        self.assertEqual(default_cfg.allowed_group_openids, [])
+        self.assertEqual(default_cfg.allowed_group_member_openids, [])
+        self.assertEqual(default_cfg.allowed_group_admin_openids, [])
+        self.assertFalse(default_cfg.group_require_mention)
+        self.assertFalse(default_cfg.group_allow_active_fallback)
+        self.assertEqual(default_cfg.group_passive_reply_window_seconds, 280)
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "config.yaml"
+            cfg_path.write_text(
+                "\n".join(
+                    [
+                        "qq_official:",
+                        "  app_id: '10001'",
+                        "  client_secret: 'sec'",
+                        "  group_enabled: 'true'",
+                        "  allowed_group_openids: [' G1 ', '', 'G2']",
+                        "  allowed_group_member_openids: null",
+                        "  allowed_group_admin_openids: ['M_ADMIN']",
+                        "  group_require_mention: 'yes'",
+                        "  group_allow_active_fallback: 'false'",
+                        "  group_passive_reply_window_seconds: '240'",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            loaded = load_config(cfg_path, dotenv_path=None)
+            q = loaded.qq_official
+            self.assertTrue(q.group_enabled)
+            self.assertEqual(q.allowed_group_openids, ["G1", "G2"])
+            self.assertEqual(q.allowed_group_member_openids, [])
+            self.assertEqual(q.allowed_group_admin_openids, ["M_ADMIN"])
+            self.assertTrue(q.group_require_mention)
+            self.assertFalse(q.group_allow_active_fallback)
+            self.assertEqual(q.group_passive_reply_window_seconds, 240)
+
+    def test_strip_qq_mention_tags(self) -> None:
+        self.assertEqual(_strip_qq_mention_tags("  <@!BOT_1>  /status "), "/status")
+        self.assertEqual(_strip_qq_mention_tags("<@BOT_1> <@!OTHER> 晚上好"), "晚上好")
+        self.assertEqual(_strip_qq_mention_tags("普通消息 <@!OTHER> 保留"), "普通消息 <@!OTHER> 保留")
+
+    async def test_group_dispatch_filtering_dedup_mentions_and_whitelists(self) -> None:
+        received: list[OfficialQQMessage] = []
+
+        async def _on_msg(msg: OfficialQQMessage) -> None:
+            received.append(msg)
+
+        # Disabled by default -> group events dropped
+        client_off = QQOfficialBotClient(QQOfficialConfig(group_enabled=False), on_message=_on_msg)
+        self.assertIsInstance(client_off, MessageChannel)
+        await client_off._handle_dispatch(
+            "GROUP_MESSAGE_CREATE",
+            {"id": "gm0", "group_openid": "G1", "content": "hi", "author": {"member_openid": "M1"}},
+        )
+        await asyncio.sleep(0.02)
+        self.assertEqual(received, [])
+
+        # Enabled with group & member whitelists
+        cfg = QQOfficialConfig(
+            group_enabled=True,
+            allowed_group_openids=["G1"],
+            allowed_group_member_openids=["M1"],
+            group_require_mention=False,
+        )
+        client = QQOfficialBotClient(cfg, on_message=_on_msg)
+        await client._handle_dispatch("READY", {"session_id": "s1", "user": {"id": "BOT_ID_1", "username": "MochiBot"}})
+        self.assertEqual(client._bot_user_id, "BOT_ID_1")
+        self.assertEqual(client._bot_username, "MochiBot")
+
+        # Bot-authored message dropped
+        await client._handle_dispatch(
+            "GROUP_MESSAGE_CREATE",
+            {"id": "g_bot", "group_openid": "G1", "content": "echo", "author": {"member_openid": "M1", "bot": True}},
+        )
+        # Unauthorized group & member dropped
+        await client._handle_dispatch(
+            "GROUP_MESSAGE_CREATE",
+            {"id": "g_bad_grp", "group_openid": "G_OTHER", "content": "hi", "author": {"member_openid": "M1"}},
+        )
+        await client._handle_dispatch(
+            "GROUP_MESSAGE_CREATE",
+            {"id": "g_bad_mem", "group_openid": "G1", "content": "hi", "author": {"member_openid": "M_OTHER"}},
+        )
+        # Valid full group message without @
+        await client._handle_dispatch(
+            "GROUP_MESSAGE_CREATE",
+            {
+                "id": "g_m1",
+                "group_openid": "G1",
+                "content": "  大家晚上好  ",
+                "timestamp": "2026-12-16T18:30:00+08:00",
+                "author": {
+                    "member_openid": "M1",
+                    "member_nickname": "Elaine",
+                    "member_role": "owner",
+                    "bot": False,
+                },
+            },
+            event_id="evt_1",
+        )
+        # Duplicate push via GROUP_AT_MESSAGE_CREATE with same msg_id -> ignored
+        await client._handle_dispatch(
+            "GROUP_AT_MESSAGE_CREATE",
+            {
+                "id": "g_m1",
+                "group_openid": "G1",
+                "content": "<@!BOT_ID_1> 大家晚上好",
+                "author": {"member_openid": "M1"},
+            },
+        )
+        # Full group message mentioning this bot via tag + mentions array
+        await client._handle_dispatch(
+            "GROUP_MESSAGE_CREATE",
+            {
+                "id": "g_m2",
+                "group_openid": "G1",
+                "content": "<@!BOT_ID_1> /status",
+                "mentions": [{"id": "BOT_ID_1", "username": "MochiBot", "bot": True}],
+                "author": {"member_openid": "M1", "username": "Elaine"},
+            },
+        )
+        await asyncio.sleep(0.05)
+
+        self.assertEqual(len(received), 2)
+        m1, m2 = received
+        self.assertEqual((m1.chat_type, m1.group_openid, m1.user_openid), ("group", "G1", "M1"))
+        self.assertEqual(m1.text, "大家晚上好")
+        self.assertEqual(m1.raw_text, "  大家晚上好  ")
+        self.assertEqual(m1.sender_name, "Elaine")
+        self.assertEqual(m1.sender_role, "owner")
+        self.assertEqual(m1.timestamp, "2026-12-16T18:30:00+08:00")
+        self.assertFalse(m1.is_mention_me)
+
+        self.assertTrue(m2.is_mention_me)
+        self.assertEqual(m2.text, "/status")
+        self.assertEqual(len(m2.mentions), 1)
+        self.assertEqual(client._last_inbound_msg["group:G1"][0], "g_m2")
+
+    async def test_group_require_mention_does_not_poison_duplicate_at_event(self) -> None:
+        received: list[OfficialQQMessage] = []
+
+        async def _on_msg(msg: OfficialQQMessage) -> None:
+            received.append(msg)
+
+        client = QQOfficialBotClient(
+            QQOfficialConfig(group_enabled=True, group_require_mention=True),
+            on_message=_on_msg,
+        )
+        # Suppose GROUP_MESSAGE_CREATE arrives first without mention metadata
+        await client._handle_dispatch(
+            "GROUP_MESSAGE_CREATE",
+            {"id": "g_dup_at", "group_openid": "G1", "content": "帮我看下", "author": {"member_openid": "M1"}},
+        )
+        # Then GROUP_AT_MESSAGE_CREATE arrives with the exact same msg_id -> must still be accepted
+        await client._handle_dispatch(
+            "GROUP_AT_MESSAGE_CREATE",
+            {"id": "g_dup_at", "group_openid": "G1", "content": "<@!X> 帮我看下", "author": {"member_openid": "M1"}},
+        )
+        await asyncio.sleep(0.05)
+        self.assertEqual(len(received), 1)
+        self.assertTrue(received[0].is_mention_me)
+        self.assertEqual(received[0].text, "帮我看下")
+
+    async def test_group_outbound_paths_no_stream_and_passive_expiry_guard(self) -> None:
+        platform = _MockQQPlatform(allow_stream_messages=True)
+        await platform.start()
+        base_url = f"http://127.0.0.1:{platform.http_port}"
+        try:
+            async def _noop(_msg: OfficialQQMessage) -> None:
+                pass
+
+            cfg = QQOfficialConfig(
+                app_id="app_g",
+                client_secret="sec_g",
+                api_base_url=base_url,
+                token_url=f"{base_url}/app/getAppAccessToken",
+                streaming_enabled=True,
+                markdown_mode="auto",
+                group_enabled=True,
+                group_allow_active_fallback=False,
+                group_passive_reply_window_seconds=280,
+            )
+            client = QQOfficialBotClient(cfg, on_message=_noop)
+            try:
+                client._last_inbound_msg["U1"] = ("c2c_m1", time.monotonic())
+                client._last_inbound_msg["group:G1"] = ("grp_m1", time.monotonic())
+
+                # C2C can stream, group cannot
+                self.assertTrue(client.can_stream_c2c("U1"))
+                self.assertFalse(client.can_stream_c2c("U1", group_openid="G1"))
+                self.assertIsNone(client.open_c2c_stream("U1", reply_msg_id="grp_m1", group_openid="G1"))
+
+                # Group text, image, and file hit /v2/groups/G1/... with passive msg_id
+                await client.send_c2c_text("M1", "hello group", group_openid="G1")
+                self.assertEqual(platform.sent_messages[-1]["path"], "/v2/groups/G1/messages")
+                self.assertEqual(platform.sent_messages[-1]["payload"]["msg_id"], "grp_m1")
+
+                await client.send_c2c_image("M1", _TINY_PNG, filename="dot.png", group_openid="G1")
+                self.assertEqual(platform.uploaded_files[-1]["path"], "/v2/groups/G1/files")
+                self.assertEqual(platform.sent_messages[-1]["path"], "/v2/groups/G1/messages")
+
+                # Local file falls back to direct /v2/groups/G1/files when upload_prepare returns 404
+                await client.send_c2c_file("M1", b"hello file", filename="note.txt", group_openid="G1")
+                self.assertEqual(platform.uploaded_files[-1]["path"], "/v2/groups/G1/files")
+                self.assertEqual(platform.sent_messages[-1]["path"], "/v2/groups/G1/messages")
+
+                # Expire group ticket -> raises without sending active message or uploading image/file
+                sent_before = len(platform.sent_messages)
+                uploads_before = len(platform.uploaded_files)
+                client._last_inbound_msg["group:G1"] = ("grp_m1", time.monotonic() - 400)
+
+                with self.assertRaises(GroupPassiveReplyExpiredError):
+                    await client.send_c2c_text("M1", "late", group_openid="G1")
+                with self.assertRaises(GroupPassiveReplyExpiredError):
+                    await client.send_c2c_image("M1", _TINY_PNG, filename="late.png", group_openid="G1")
+                with self.assertRaises(GroupPassiveReplyExpiredError):
+                    await client.send_c2c_file("M1", b"late", filename="late.txt", group_openid="G1")
+                self.assertEqual(len(platform.sent_messages), sent_before)
+                self.assertEqual(len(platform.uploaded_files), uploads_before)
+
+                # Explicit allow_active_fallback=True sends active group message (no msg_id)
+                await client.send_c2c_text("M1", "explicit active", group_openid="G1", allow_active_fallback=True)
+                self.assertEqual(platform.sent_messages[-1]["path"], "/v2/groups/G1/messages")
+                self.assertNotIn("msg_id", platform.sent_messages[-1]["payload"])
+
+                # Server-rejected expired passive msg_id (40054005) does NOT retry as active for group
+                platform.fail_passive_once = True
+                platform._failed_passive_already = False
+                client._last_inbound_msg["group:G1"] = ("grp_m2", time.monotonic())
+                sent_before_reject = len(platform.sent_messages)
+                with self.assertRaises(GroupPassiveReplyExpiredError):
+                    await client.send_c2c_text("M1", "rejected passive", group_openid="G1")
+                self.assertEqual(len(platform.sent_messages), sent_before_reject)
+
+                # Native markdown 11253 permission error in group still falls back to passive plain text (no active)
+                orig_post_api = client._post_api
+
+                async def _post_api_md_denied(path: str, payload: dict[str, Any]) -> dict[str, Any]:
+                    if payload.get("msg_type") == 2:
+                        req = httpx.Request("POST", f"{base_url}{path}")
+                        resp = httpx.Response(403, text='{"code": 11253, "message": "privilege denied"}', request=req)
+                        raise httpx.HTTPStatusError("11253 privilege", request=req, response=resp)
+                    return await orig_post_api(path, payload)
+
+                client.set_markdown_mode("auto")
+                with mock.patch.object(client, "_post_api", side_effect=_post_api_md_denied):
+                    fmt = await client.send_c2c_markdown("M1", "你好 **世界**", reply_msg_id="grp_m2", group_openid="G1")
+                self.assertEqual(fmt, "text")
+                self.assertEqual(platform.sent_messages[-1]["path"], "/v2/groups/G1/messages")
+                self.assertEqual(platform.sent_messages[-1]["payload"]["msg_id"], "grp_m2")
+                self.assertEqual(client.native_markdown_supported, False)
+            finally:
+                await client.close()
+        finally:
+            await platform.stop()
+
+    async def test_bridge_group_isolation_admin_guard_tools_and_callbacks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data_dir = root / "data"
+            mock_script = root / "mock_acp.py"
+            mock_script.write_text(MOCK_ACP_BASIC_SCRIPT, encoding="utf-8")
+
+            platform = _MockQQPlatform(allow_stream_messages=True)
+            await platform.start()
+            base_url = f"http://127.0.0.1:{platform.http_port}"
+            try:
+                cfg = AppConfig(
+                    qq_official=QQOfficialConfig(
+                        app_id="app_b",
+                        client_secret="sec_b",
+                        api_base_url=base_url,
+                        token_url=f"{base_url}/app/getAppAccessToken",
+                        allowed_openids=["C2C_ADMIN"],
+                        group_enabled=True,
+                        allowed_group_openids=["G1"],
+                        allowed_group_admin_openids=["GRP_ADMIN"],
+                        group_require_mention=False,
+                        group_allow_active_fallback=False,
+                        markdown_mode="text",
+                        streaming_enabled=True,
+                        inbound_media_dir=str(data_dir / "inbound"),
+                        outbound_media_dir=str(data_dir / "outbox"),
+                    ),
+                    acp_bridge=AcpBridgeConfig(
+                        workdir=str(root),
+                        prewarm_on_startup=False,
+                        mcp_enabled=False,
+                        mcp_port=0,
+                        reverse_wakeup_enabled=False,
+                        sessions_file=str(data_dir / "acp_sessions.json"),
+                    ),
+                    arknights=ArknightsConfig(enabled=False, mock_mode=True),
+                    runtime=RuntimeConfig(
+                        data_dir=str(data_dir),
+                        screenshot_dir=str(data_dir / "shots"),
+                    ),
+                )
+                svc = AcpQQBridgeService(
+                    config=cfg,
+                    acp_command_override=[sys.executable, str(mock_script)],
+                    repo_dir=root,
+                )
+                try:
+                    # Legacy _is_admin_openid stays strictly on allowed_openids
+                    self.assertTrue(svc._is_admin_openid("C2C_ADMIN"))
+                    self.assertFalse(svc._is_admin_openid("GRP_ADMIN"))
+
+                    # Group admin guard blocks C2C_ADMIN (different namespace!) and allows GRP_ADMIN
+                    denied_restart = await svc._handle_quick_command(
+                        OfficialQQMessage(
+                            msg_id="m_r1",
+                            user_openid="C2C_ADMIN",
+                            text="/restart",
+                            chat_type="group",
+                            group_openid="G1",
+                            is_mention_me=True,
+                        )
+                    )
+                    self.assertIsNotNone(denied_restart)
+                    assert denied_restart is not None
+                    self.assertIn("allowed_group_admin_openids", denied_restart)
+
+                    denied_update = await svc._handle_quick_command(
+                        OfficialQQMessage(
+                            msg_id="m_u1",
+                            user_openid="C2C_ADMIN",
+                            text="/update",
+                            chat_type="group",
+                            group_openid="G1",
+                            is_mention_me=True,
+                        )
+                    )
+                    self.assertIsNotNone(denied_update)
+                    assert denied_update is not None
+                    self.assertIn("allowed_group_admin_openids", denied_update)
+
+                    # Unmentioned non-slash Chinese alias is ignored in group chat, while @ or /status works
+                    casual = await svc._handle_quick_command(
+                        OfficialQQMessage(
+                            msg_id="m_c1",
+                            user_openid="M1",
+                            text="状态 不太好",
+                            chat_type="group",
+                            group_openid="G1",
+                            is_mention_me=False,
+                        )
+                    )
+                    self.assertIsNone(casual)
+
+                    slash_status = await svc._handle_quick_command(
+                        OfficialQQMessage(
+                            msg_id="m_s1",
+                            user_openid="M1",
+                            text="/status",
+                            chat_type="group",
+                            group_openid="G1",
+                            is_mention_me=False,
+                        )
+                    )
+                    self.assertIsNotNone(slash_status)
+                    assert slash_status is not None
+                    self.assertIn("group:G1", slash_status)
+                    self.assertIn("群聊不支持", slash_status)
+
+                    # Session isolation: C2C turn vs group turn use distinct session keys & no stream for group
+                    assert isinstance(svc.channel, QQOfficialBotClient)
+                    svc.channel._last_inbound_msg["C2C_ADMIN"] = ("c_m1", time.monotonic())
+                    svc.channel._last_inbound_msg["group:G1"] = ("g_m1", time.monotonic())
+
+                    seen_session_keys: list[str] = []
+                    orig_ask = svc.acp.ask
+
+                    async def _spy_ask(session_key: str, prompt: str, **kwargs: Any) -> Any:
+                        seen_session_keys.append(session_key)
+                        return await orig_ask(session_key, prompt, **kwargs)
+
+                    with mock.patch.object(svc.acp, "ask", side_effect=_spy_ask):
+                        await svc.handle_inbound_message(
+                            OfficialQQMessage(msg_id="c_m1", user_openid="C2C_ADMIN", text="私聊你好", chat_type="c2c")
+                        )
+                        await svc.handle_inbound_message(
+                            OfficialQQMessage(
+                                msg_id="g_m1",
+                                user_openid="C2C_ADMIN",
+                                text="群聊你好",
+                                chat_type="group",
+                                group_openid="G1",
+                            )
+                        )
+                    self.assertEqual(seen_session_keys, ["C2C_ADMIN", "group:G1"])
+                    self.assertEqual(platform.sent_messages[-1]["path"], "/v2/groups/G1/messages")
+                    self.assertEqual(platform.sent_messages[-1]["payload"]["msg_id"], "g_m1")
+                    self.assertEqual(platform.stream_frames, [])
+
+                    # Tools (qq_send_image & qq_send_file) route to the active group
+                    shot = data_dir / "shots" / "s.png"
+                    shot.write_bytes(_TINY_PNG)
+                    doc = data_dir / "outbox" / "report.txt"
+                    doc.write_text("hello", encoding="utf-8")
+                    ctx = SessionContext(session_id="mcp:acp-qq")
+
+                    img_res = await svc._tool_qq_send_image({"image_path": str(shot)}, ctx)
+                    self.assertFalse(img_res.is_error, img_res.output)
+                    self.assertEqual(img_res.output.get("group_openid"), "G1")
+                    self.assertEqual(platform.uploaded_files[-1]["path"], "/v2/groups/G1/files")
+
+                    file_res = await svc._tool_qq_send_file({"file_path": str(doc)}, ctx)
+                    self.assertFalse(file_res.is_error, file_res.output)
+                    self.assertEqual(file_res.output.get("group_openid"), "G1")
+                    self.assertEqual(platform.uploaded_files[-1]["path"], "/v2/groups/G1/files")
+
+                    # Background task direct fallback routes back to group:G1
+                    rec = TaskRecord(
+                        task_id="t_grp",
+                        name="group-job",
+                        session_id="s1",
+                        status=TaskStatus.SUCCEEDED,
+                        result_summary="done in group",
+                        metadata={"qq_openid": "M1", "qq_group_openid": "G1", "qq_session_key": "group:G1"},
+                    )
+                    await svc._on_background_task_finished(rec, awaited_by_waiter=False)
+                    self.assertEqual(platform.sent_messages[-1]["path"], "/v2/groups/G1/messages")
+                    self.assertIn("done in group", platform.sent_messages[-1]["payload"]["content"])
+
+                    # A subsequent C2C message resets _last_active_group_openid to None
+                    await svc.handle_inbound_message(
+                        OfficialQQMessage(msg_id="c_m2", user_openid="C2C_ADMIN", text="/status", chat_type="c2c")
+                    )
+                    self.assertIsNone(svc._last_active_group_openid)
+                    self.assertEqual(platform.sent_messages[-1]["path"], "/v2/users/C2C_ADMIN/messages")
+
+                    # Group admin can trigger /restart and RestartNotice keeps group_openid
+                    allowed_restart = await svc._handle_quick_command(
+                        OfficialQQMessage(
+                            msg_id="m_r2",
+                            user_openid="GRP_ADMIN",
+                            text="/restart",
+                            chat_type="group",
+                            group_openid="G1",
+                            is_mention_me=True,
+                        )
+                    )
+                    self.assertIsNotNone(allowed_restart)
+                    assert allowed_restart is not None
+                    self.assertIn("正在重启", allowed_restart)
+                    notice_raw = json.loads((data_dir / "restart_notice.json").read_text(encoding="utf-8"))
+                    notice = RestartNotice.from_dict(notice_raw)
+                    self.assertEqual(notice.group_openid, "G1")
+                    self.assertEqual(notice.openid, "GRP_ADMIN")
+                finally:
+                    await svc.stop()
+            finally:
+                await platform.stop()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -11,6 +11,7 @@ from mochipaw import __version__
 from mochipaw.bot.channel import MessageChannel
 from mochipaw.bot.qq_official import (
     IMAGE_EXTENSIONS,
+    GroupPassiveReplyExpiredError,
     InboundAttachment,
     OfficialQQMessage,
     OutboundFileError,
@@ -152,12 +153,15 @@ class AcpQQBridgeService(BridgeCommandsMixin):
             else QQOfficialBotClient(config=config.qq_official, on_message=self._handle_qq_message)
         )
 
-        # Active turn routing state (maps MCP side effects back to the triggering QQ user)
+        # Active turn routing state (maps MCP side effects back to the triggering QQ user/group)
         self._active_turn_openid: str | None = None
+        self._active_turn_group_openid: str | None = None
         self._active_turn_token: int = 0
+        self._session_turn_tokens: dict[str, int] = {}
         self._last_active_openid: str | None = (
             config.qq_official.allowed_openids[0] if config.qq_official.allowed_openids else None
         )
+        self._last_active_group_openid: str | None = None
         self._turn_user_images: list[ImageAttachment] = []
         self._turn_explicit_image_sent: bool = False
         self._auto_callback_counts: dict[str, int] = {}
@@ -283,13 +287,125 @@ class AcpQQBridgeService(BridgeCommandsMixin):
         stem = stem or resolved.stem or "file"
         return f"{stem}{ext or resolved.suffix}"
 
+    @staticmethod
+    def _group_kwargs(
+        group_openid: str | None = None,
+        allow_active_fallback: bool | None = None,
+    ) -> dict[str, Any]:
+        kw: dict[str, Any] = {}
+        if group_openid:
+            kw["group_openid"] = group_openid
+        if allow_active_fallback is not None:
+            kw["allow_active_fallback"] = allow_active_fallback
+        return kw
+
+    def _resolve_session_key(self, msg: OfficialQQMessage) -> str:
+        if msg.chat_type == "group" and msg.group_openid:
+            return f"group:{msg.group_openid}"
+        return msg.user_openid
+
+    def _resolve_active_target(self) -> tuple[str | None, str | None]:
+        if self._active_turn_openid or self._active_turn_group_openid:
+            return self._active_turn_openid, self._active_turn_group_openid
+        return self._last_active_openid, self._last_active_group_openid
+
+    async def _send_text(
+        self,
+        user_openid: str,
+        text: str,
+        reply_msg_id: str | None = None,
+        *,
+        group_openid: str | None = None,
+        allow_active_fallback: bool | None = None,
+    ) -> Any:
+        return await self.channel.send_c2c_text(
+            user_openid,
+            text,
+            reply_msg_id=reply_msg_id,
+            **self._group_kwargs(group_openid, allow_active_fallback),
+        )
+
+    async def _send_markdown(
+        self,
+        user_openid: str,
+        text: str,
+        reply_msg_id: str | None = None,
+        *,
+        group_openid: str | None = None,
+        allow_active_fallback: bool | None = None,
+    ) -> str:
+        return await self.channel.send_c2c_markdown(
+            user_openid,
+            text,
+            reply_msg_id=reply_msg_id,
+            **self._group_kwargs(group_openid, allow_active_fallback),
+        )
+
+    async def _send_image(
+        self,
+        user_openid: str,
+        image_bytes: bytes,
+        filename: str = "screenshot.jpg",
+        caption: str = "",
+        reply_msg_id: str | None = None,
+        *,
+        group_openid: str | None = None,
+        allow_active_fallback: bool | None = None,
+    ) -> Any:
+        return await self.channel.send_c2c_image(
+            user_openid,
+            image_bytes,
+            filename=filename,
+            caption=caption,
+            reply_msg_id=reply_msg_id,
+            **self._group_kwargs(group_openid, allow_active_fallback),
+        )
+
+    async def _send_image_file(
+        self,
+        user_openid: str,
+        file_path: str | Path,
+        caption: str = "",
+        reply_msg_id: str | None = None,
+        *,
+        group_openid: str | None = None,
+        allow_active_fallback: bool | None = None,
+    ) -> Any:
+        return await self.channel.send_c2c_image_file(
+            user_openid,
+            file_path,
+            caption=caption,
+            reply_msg_id=reply_msg_id,
+            **self._group_kwargs(group_openid, allow_active_fallback),
+        )
+
+    async def _send_local_file(
+        self,
+        user_openid: str,
+        file_path: str | Path,
+        filename: str = "",
+        caption: str = "",
+        reply_msg_id: str | None = None,
+        *,
+        group_openid: str | None = None,
+        allow_active_fallback: bool | None = None,
+    ) -> Any:
+        return await self.channel.send_c2c_local_file(
+            user_openid,
+            file_path,
+            filename=filename,
+            caption=caption,
+            reply_msg_id=reply_msg_id,
+            **self._group_kwargs(group_openid, allow_active_fallback),
+        )
+
     async def _tool_qq_send_file(self, args: dict[str, Any], _ctx: SessionContext) -> ToolResult:
         file_path = str(args.get("file_path") or "").strip()
         filename = str(args.get("filename") or "").strip()
         caption = str(args.get("caption") or "").strip()
-        openid = self._active_turn_openid or self._last_active_openid
-        if not openid:
-            return ToolResult(output={"error": "当前没有关联的 QQ 用户会话，无法发送文件。"}, is_error=True)
+        openid, group_openid = self._resolve_active_target()
+        if not openid and not group_openid:
+            return ToolResult(output={"error": "当前没有关联的 QQ 会话，无法发送文件。"}, is_error=True)
         try:
             resolved = resolve_outbound_file(
                 file_path,
@@ -302,7 +418,13 @@ class AcpQQBridgeService(BridgeCommandsMixin):
         display_name = self._outbound_display_name(resolved, filename)
         size = resolved.stat().st_size
         try:
-            await self.channel.send_c2c_local_file(openid, resolved, filename=display_name, caption=caption)
+            await self._send_local_file(
+                openid or "",
+                resolved,
+                filename=display_name,
+                caption=caption,
+                group_openid=group_openid,
+            )
         except Exception as exc:
             logger.warning("qq_send_file failed for %s: %s", resolved, exc)
             return ToolResult(
@@ -310,28 +432,36 @@ class AcpQQBridgeService(BridgeCommandsMixin):
                 is_error=True,
             )
         self._turn_explicit_image_sent = True
-        return ToolResult(
-            output={
-                "sent": True,
-                "openid": openid,
-                "file_path": str(resolved),
-                "filename": display_name,
-                "size": format_file_size(size),
-            }
-        )
+        out: dict[str, Any] = {
+            "sent": True,
+            "openid": openid or "",
+            "file_path": str(resolved),
+            "filename": display_name,
+            "size": format_file_size(size),
+        }
+        if group_openid:
+            out["group_openid"] = group_openid
+        return ToolResult(output=out)
 
     async def _tool_qq_send_image(self, args: dict[str, Any], _ctx: SessionContext) -> ToolResult:
         image_path = str(args.get("image_path") or "").strip()
         caption = str(args.get("caption") or "").strip()
-        openid = self._active_turn_openid or self._last_active_openid
-        if not openid:
-            return ToolResult(output={"error": "当前没有关联的 QQ 用户会话，无法发送图片。"}, is_error=True)
+        openid, group_openid = self._resolve_active_target()
+        if not openid and not group_openid:
+            return ToolResult(output={"error": "当前没有关联的 QQ 会话，无法发送图片。"}, is_error=True)
         path = Path(image_path)
         if not path.is_file():
             return ToolResult(output={"error": f"图片文件不存在: {image_path}"}, is_error=True)
-        await self.channel.send_c2c_image_file(openid, path, caption=caption)
+        try:
+            await self._send_image_file(openid or "", path, caption=caption, group_openid=group_openid)
+        except GroupPassiveReplyExpiredError as exc:
+            logger.warning("qq_send_image skipped (group passive reply expired) for %s: %s", path, exc)
+            return ToolResult(output={"error": str(exc), "image_path": str(path.resolve())}, is_error=True)
         self._turn_explicit_image_sent = True
-        return ToolResult(output={"sent": True, "openid": openid, "image_path": str(path.resolve())})
+        out: dict[str, Any] = {"sent": True, "openid": openid or "", "image_path": str(path.resolve())}
+        if group_openid:
+            out["group_openid"] = group_openid
+        return ToolResult(output=out)
 
     def _lock_for(self, openid: str) -> asyncio.Lock:
         lock = self._turn_locks.get(openid)
@@ -345,10 +475,10 @@ class AcpQQBridgeService(BridgeCommandsMixin):
         # Major completion handling is performed cleanly by _on_background_task_finished;
         # forward intermediate progress milestones ("📌 日常进度...") directly to QQ if desired.
         if text.startswith("📌"):
-            openid = self._last_active_openid
-            if openid:
+            openid, group_openid = self._resolve_active_target()
+            if openid or group_openid:
                 try:
-                    await self.channel.send_c2c_text(openid, text)
+                    await self._send_text(openid or "", text, group_openid=group_openid)
                 except Exception as exc:
                     logger.warning("Failed to forward progress notify to QQ: %s", exc)
 
@@ -398,7 +528,7 @@ class AcpQQBridgeService(BridgeCommandsMixin):
                         name=f"{self.acp.effective_backend(oid)}:startup_prewarm:{oid[:8]}",
                     )
                 )
-        if notice is not None and notice.openid:
+        if notice is not None and (notice.openid or notice.group_openid):
             asyncio.create_task(
                 self._deliver_restart_notice(notice, prewarm_tasks),
                 name="acp-qq:restart_notice",
@@ -435,9 +565,10 @@ class AcpQQBridgeService(BridgeCommandsMixin):
                 lines.append("• AGY 插件与规则已同步生效")
             if notice.deps_note:
                 lines.append(f"• 依赖提示：{notice.deps_note}")
-            await self.channel.send_c2c_text(notice.openid, "\n".join(lines))
+            await self._send_text(notice.openid, "\n".join(lines), group_openid=notice.group_openid)
         except Exception as exc:
-            logger.warning("Failed to deliver post-restart notice to %s: %s", notice.openid, exc)
+            target = f"group:{notice.group_openid}" if notice.group_openid else notice.openid
+            logger.warning("Failed to deliver post-restart notice to %s: %s", target, exc)
 
     def request_restart(self) -> None:
         """Signal the service event loop to shut down cleanly with restart intent."""
@@ -512,7 +643,14 @@ class AcpQQBridgeService(BridgeCommandsMixin):
             return False, usage
         return True, usage
 
-    def _schedule_auto_compact(self, openid: str, expected_token: int) -> None:
+    def _schedule_auto_compact(
+        self,
+        openid: str,
+        expected_token: int,
+        *,
+        reply_openid: str | None = None,
+        group_openid: str | None = None,
+    ) -> None:
         if self._shutdown_event.is_set() or self._restart_in_progress:
             return
         if self.task_manager.active_task() is not None:
@@ -528,7 +666,14 @@ class AcpQQBridgeService(BridgeCommandsMixin):
             return
 
         task = asyncio.create_task(
-            self._delayed_auto_compact(openid, expected_token, expected_backend, expected_cid),
+            self._delayed_auto_compact(
+                openid,
+                expected_token,
+                expected_backend,
+                expected_cid,
+                reply_openid=reply_openid or openid,
+                group_openid=group_openid,
+            ),
             name=f"acp:autocompact:{openid[:8]}",
         )
         self._auto_compact_tasks[openid] = task
@@ -539,6 +684,9 @@ class AcpQQBridgeService(BridgeCommandsMixin):
         expected_token: int,
         expected_backend: str,
         expected_cid: str,
+        *,
+        reply_openid: str | None = None,
+        group_openid: str | None = None,
     ) -> None:
         me = asyncio.current_task()
         try:
@@ -550,7 +698,7 @@ class AcpQQBridgeService(BridgeCommandsMixin):
                 return
             if not self.is_auto_compact_enabled(openid):
                 return
-            if self._active_turn_token != expected_token:
+            if self._session_turn_tokens.get(openid, self._active_turn_token) != expected_token:
                 return
             if self.acp.effective_backend(openid) != expected_backend:
                 return
@@ -568,7 +716,7 @@ class AcpQQBridgeService(BridgeCommandsMixin):
                     return
                 if not self.is_auto_compact_enabled(openid):
                     return
-                if self._active_turn_token != expected_token:
+                if self._session_turn_tokens.get(openid, self._active_turn_token) != expected_token:
                     return
                 if self.acp.effective_backend(openid) != expected_backend:
                     return
@@ -595,7 +743,7 @@ class AcpQQBridgeService(BridgeCommandsMixin):
             logger.info("Warm-cache auto-compact succeeded for %s: %s", openid, notice)
             if self.config.acp_bridge.auto_compact_notify:
                 try:
-                    await self.channel.send_c2c_text(openid, notice)
+                    await self._send_text(reply_openid or openid, notice, group_openid=group_openid)
                 except Exception as exc:
                     logger.warning("Failed to send auto-compact notice to %s: %s", openid, exc)
         except asyncio.CancelledError:
@@ -611,20 +759,36 @@ class AcpQQBridgeService(BridgeCommandsMixin):
         await self._handle_qq_message(msg)
 
     async def _handle_qq_message(self, msg: OfficialQQMessage) -> None:
+        group_openid = msg.group_openid if (msg.chat_type == "group" and msg.group_openid) else None
+        session_key = self._resolve_session_key(msg)
         self._last_active_openid = msg.user_openid
-        logger.info("QQ C2C from %s: %s (attachments=%d)", msg.user_openid, msg.text[:100], len(msg.attachment_paths))
+        self._last_active_group_openid = group_openid
+        if group_openid:
+            logger.info(
+                "QQ GROUP group=%s member=%s (mention_me=%s): %s (attachments=%d)",
+                group_openid,
+                msg.user_openid,
+                msg.is_mention_me,
+                msg.text[:100],
+                len(msg.attachment_paths),
+            )
+        else:
+            logger.info("QQ C2C from %s: %s (attachments=%d)", msg.user_openid, msg.text[:100], len(msg.attachment_paths))
 
-        quick = await self._handle_quick_command(msg)
+        quick = await self._handle_quick_command(msg, session_key=session_key)
         if quick is not None:
-            await self.channel.send_c2c_text(msg.user_openid, quick, reply_msg_id=msg.msg_id)
+            try:
+                await self._send_text(msg.user_openid, quick, reply_msg_id=msg.msg_id, group_openid=group_openid)
+            except GroupPassiveReplyExpiredError as exc:
+                logger.warning("Quick command reply skipped (group passive reply expired) for %s: %s", session_key, exc)
             if self._pending_restart_trigger:
                 self._pending_restart_trigger = False
                 asyncio.create_task(self._finalize_restart(), name="agy-qq:trigger_restart")
             return
 
         # Every fresh user message resets the auto-callback circuit breaker & cancels pending auto-compact
-        self._auto_callback_counts[msg.user_openid] = 0
-        self.cancel_pending_auto_compact(msg.user_openid)
+        self._auto_callback_counts[session_key] = 0
+        self.cancel_pending_auto_compact(session_key)
 
         # If the user sent only rejected attachments (no text and no valid attachments),
         # reply directly with the reason instead of silently dropping or wasting an AI turn.
@@ -632,7 +796,10 @@ class AcpQQBridgeService(BridgeCommandsMixin):
             lines = ["⚠️ 收到你发送的附件，但未能接收："]
             for item in msg.skipped_attachments:
                 lines.append(f"• {item}")
-            await self.channel.send_c2c_text(msg.user_openid, "\n".join(lines), reply_msg_id=msg.msg_id)
+            try:
+                await self._send_text(msg.user_openid, "\n".join(lines), reply_msg_id=msg.msg_id, group_openid=group_openid)
+            except GroupPassiveReplyExpiredError as exc:
+                logger.warning("Rejected-attachment notice skipped (group passive reply expired): %s", exc)
             return
 
         prompt_parts: list[str] = []
@@ -649,13 +816,26 @@ class AcpQQBridgeService(BridgeCommandsMixin):
             reply_msg_id=msg.msg_id,
             reply_event_id=msg.event_id,
             is_callback=False,
+            group_openid=group_openid,
+            session_key=session_key,
         )
 
     async def _on_background_task_finished(self, record: TaskRecord, awaited_by_waiter: bool) -> None:
-        openid = str(record.metadata.get("qq_openid") or self._active_turn_openid or self._last_active_openid or "").strip()
-        if not openid:
-            logger.info("Background task %s finished but no QQ openid is bound; skipping callback.", record.task_id)
+        meta_openid = str(record.metadata.get("qq_openid") or "").strip()
+        meta_group = str(record.metadata.get("qq_group_openid") or "").strip() or None
+        if meta_openid or meta_group:
+            openid = meta_openid
+            group_openid = meta_group
+        else:
+            fallback_openid, fallback_group = self._resolve_active_target()
+            openid = (fallback_openid or "").strip()
+            group_openid = fallback_group
+        if not openid and not group_openid:
+            logger.info("Background task %s finished but no QQ target is bound; skipping callback.", record.task_id)
             return
+        session_key = str(record.metadata.get("qq_session_key") or "").strip() or (
+            f"group:{group_openid}" if group_openid else openid
+        )
 
         settlement_path = str(record.metadata.get("settlement_screenshot_path") or "").strip()
 
@@ -672,8 +852,8 @@ class AcpQQBridgeService(BridgeCommandsMixin):
             logger.info("Task %s was cancelled; skipping reverse-wakeup.", record.task_id)
             return
 
-        # 3. Wait for any in-flight AGY turn on this user to release its lock first, then re-check if task_wait observed it!
-        lock = self._lock_for(openid)
+        # 3. Wait for any in-flight AGY turn on this session to release its lock first, then re-check if task_wait observed it!
+        lock = self._lock_for(session_key)
         async with lock:
             if self.task_manager.was_finished_observed_by_waiter(record.task_id):
                 logger.info(
@@ -683,7 +863,7 @@ class AcpQQBridgeService(BridgeCommandsMixin):
                 return
 
             # 4. Direct-push fallback if reverse-wakeup is disabled or circuit breaker tripped
-            count = self._auto_callback_counts.get(openid, 0)
+            count = self._auto_callback_counts.get(session_key, 0)
             limit = max(0, int(self.config.acp_bridge.max_auto_callbacks))
             if not self.config.acp_bridge.reverse_wakeup_enabled or count >= limit:
                 reason = "已触发连续自动回调熔断保护" if count >= limit and self.config.acp_bridge.reverse_wakeup_enabled else "反向回调已关闭"
@@ -692,15 +872,15 @@ class AcpQQBridgeService(BridgeCommandsMixin):
                     f"{record.result_summary or record.error or record.status.value}"
                 )
                 try:
-                    await self.channel.send_c2c_text(openid, summary_msg)
+                    await self._send_text(openid, summary_msg, group_openid=group_openid)
                     if settlement_path and Path(settlement_path).is_file():
-                        await self.channel.send_c2c_image_file(openid, settlement_path)
+                        await self._send_image_file(openid, settlement_path, group_openid=group_openid)
                 except Exception as exc:
                     logger.warning("Direct fallback notification failed for %s: %s", record.task_id, exc)
                 return
 
             # 5. Reverse-wake AGY on the same conversation_id to inspect screenshot & decide next step!
-            self._auto_callback_counts[openid] = count + 1
+            self._auto_callback_counts[session_key] = count + 1
             elapsed = 0.0
             if record.started_at is not None and record.finished_at is not None:
                 elapsed = record.finished_at - record.started_at
@@ -732,8 +912,8 @@ class AcpQQBridgeService(BridgeCommandsMixin):
             callback_prompt = "\n".join(callback_lines)
 
             logger.info(
-                "Reverse-waking AGY for openid=%s on task=%s (%s), callback=%d/%d",
-                openid,
+                "Reverse-waking AGY for session=%s on task=%s (%s), callback=%d/%d",
+                session_key,
                 record.task_id,
                 record.status.value,
                 count + 1,
@@ -745,6 +925,8 @@ class AcpQQBridgeService(BridgeCommandsMixin):
                 reply_msg_id=None,
                 is_callback=True,
                 settlement_path=settlement_path,
+                group_openid=group_openid,
+                session_key=session_key,
             )
 
     async def _run_agy_turn_and_reply(
@@ -755,13 +937,17 @@ class AcpQQBridgeService(BridgeCommandsMixin):
         reply_event_id: str = "",
         is_callback: bool = False,
         settlement_path: str = "",
+        *,
+        group_openid: str | None = None,
+        session_key: str | None = None,
     ) -> None:
-        # In ACP mode, user messages steer the live conversation immediately without waiting on a per-user lock;
+        sk = session_key or (f"group:{group_openid}" if group_openid else user_openid)
+        # In ACP mode, user messages steer the live conversation immediately without waiting on a per-session lock;
         # wait politely only if a short auto-compact is currently in flight, or when steering isn't supported.
         if (
-            self.acp.supports_steering_for(user_openid)
+            self.acp.supports_steering_for(sk)
             and not is_callback
-            and user_openid not in self._auto_compact_running
+            and sk not in self._auto_compact_running
         ):
             await self._execute_locked_agy_turn(
                 user_openid=user_openid,
@@ -771,10 +957,12 @@ class AcpQQBridgeService(BridgeCommandsMixin):
                 is_callback=False,
                 settlement_path=settlement_path,
                 allow_steer=True,
+                group_openid=group_openid,
+                session_key=sk,
             )
             return
 
-        lock = self._lock_for(user_openid)
+        lock = self._lock_for(sk)
         async with lock:
             await self._execute_locked_agy_turn(
                 user_openid=user_openid,
@@ -784,6 +972,8 @@ class AcpQQBridgeService(BridgeCommandsMixin):
                 is_callback=is_callback,
                 settlement_path=settlement_path,
                 allow_steer=False,
+                group_openid=group_openid,
+                session_key=sk,
             )
 
     async def _execute_locked_agy_turn(
@@ -795,10 +985,16 @@ class AcpQQBridgeService(BridgeCommandsMixin):
         is_callback: bool = False,
         settlement_path: str = "",
         allow_steer: bool = True,
+        *,
+        group_openid: str | None = None,
+        session_key: str | None = None,
     ) -> None:
+        sk = session_key or (f"group:{group_openid}" if group_openid else user_openid)
         self._active_turn_token += 1
         my_token = self._active_turn_token
+        self._session_turn_tokens[sk] = my_token
         self._active_turn_openid = user_openid
+        self._active_turn_group_openid = group_openid
         self._turn_user_images = []
         self._turn_explicit_image_sent = False
         seen_tools: list[str] = []
@@ -806,7 +1002,7 @@ class AcpQQBridgeService(BridgeCommandsMixin):
 
         stream = (
             self.channel.open_c2c_stream(user_openid, reply_msg_id=reply_msg_id, event_id=reply_event_id)
-            if (not is_callback and self.channel.can_stream_c2c(user_openid, reply_msg_id))
+            if (not is_callback and not group_openid and self.channel.can_stream_c2c(user_openid, reply_msg_id))
             else None
         )
 
@@ -816,7 +1012,7 @@ class AcpQQBridgeService(BridgeCommandsMixin):
                 seen_tools.append(tname)
 
         async def _on_text(_delta: str, full_text: str) -> None:
-            if stream is not None and self._active_turn_token == my_token:
+            if stream is not None and self._session_turn_tokens.get(sk) == my_token:
                 await stream.update(full_text)
 
         hint_delay = int(self.config.acp_bridge.progress_hint_seconds)
@@ -824,7 +1020,7 @@ class AcpQQBridgeService(BridgeCommandsMixin):
             async def _send_progress_hint() -> None:
                 try:
                     await asyncio.sleep(hint_delay)
-                    if self._active_turn_token != my_token:
+                    if self._session_turn_tokens.get(sk) != my_token:
                         return
                     if stream is not None and stream.has_sent_chunks:
                         return
@@ -833,53 +1029,61 @@ class AcpQQBridgeService(BridgeCommandsMixin):
                         txt = f"（处理中：{tools_str}…）"
                     else:
                         txt = "（还在看，马上回来…）"
-                    await self.channel.send_c2c_text(user_openid, txt, reply_msg_id=reply_msg_id)
+                    await self._send_text(user_openid, txt, reply_msg_id=reply_msg_id, group_openid=group_openid)
                 except asyncio.CancelledError:
                     pass
                 except Exception as exc:
                     logger.debug("Progress hint send skipped: %s", exc)
 
-            hint_task = asyncio.create_task(_send_progress_hint(), name=f"qq:hint:{user_openid[:8]}")
+            hint_task = asyncio.create_task(_send_progress_hint(), name=f"qq:hint:{sk[:8]}")
 
         try:
             result = await self.acp.ask(
-                user_openid,
+                sk,
                 prompt,
                 allow_steer=allow_steer,
                 on_step=_on_step,
                 on_text=_on_text if stream is not None else None,
             )
         except asyncio.TimeoutError as exc:
-            backend_lbl = self.acp.backend_display_name_for(user_openid)
+            backend_lbl = self.acp.backend_display_name_for(sk)
             detail = str(exc).strip() or f"{backend_lbl} 响应超时"
-            logger.warning("%s turn timed out for openid=%s: %s", backend_lbl, user_openid, detail)
+            logger.warning("%s turn timed out for session=%s: %s", backend_lbl, sk, detail)
             if stream is not None:
                 if stream.has_sent_chunks:
                     await stream.complete()
                 else:
                     stream.cancel()
-            if self._active_turn_token == my_token:
-                await self.channel.send_c2c_text(
-                    user_openid,
-                    f"⏱️ {detail}（已自动中止后台轮次）。\n"
-                    "💡 如上下文偏大可发 /compact 或 /new，或用 /effort medium 降低思考档位。",
-                    reply_msg_id=reply_msg_id,
-                )
+            if self._session_turn_tokens.get(sk) == my_token:
+                try:
+                    await self._send_text(
+                        user_openid,
+                        f"⏱️ {detail}（已自动中止后台轮次）。\n"
+                        "💡 如上下文偏大可发 /compact 或 /new，或用 /effort medium 降低思考档位。",
+                        reply_msg_id=reply_msg_id,
+                        group_openid=group_openid,
+                    )
+                except GroupPassiveReplyExpiredError as send_exc:
+                    logger.warning("Timeout notice skipped (group passive reply expired) for %s: %s", sk, send_exc)
             return
         except Exception as exc:
-            backend_lbl = self.acp.backend_display_name_for(user_openid)
-            logger.exception("%s turn execution failed for openid=%s", backend_lbl, user_openid)
+            backend_lbl = self.acp.backend_display_name_for(sk)
+            logger.exception("%s turn execution failed for session=%s", backend_lbl, sk)
             if stream is not None:
                 if stream.has_sent_chunks:
                     await stream.complete()
                 else:
                     stream.cancel()
-            if self._active_turn_token == my_token:
-                await self.channel.send_c2c_text(
-                    user_openid,
-                    f"⚠️ 唤起 {backend_lbl} 执行失败：{type(exc).__name__}: {exc}",
-                    reply_msg_id=reply_msg_id,
-                )
+            if self._session_turn_tokens.get(sk) == my_token:
+                try:
+                    await self._send_text(
+                        user_openid,
+                        f"⚠️ 唤起 {backend_lbl} 执行失败：{type(exc).__name__}: {exc}",
+                        reply_msg_id=reply_msg_id,
+                        group_openid=group_openid,
+                    )
+                except GroupPassiveReplyExpiredError as send_exc:
+                    logger.warning("Error notice skipped (group passive reply expired) for %s: %s", sk, send_exc)
             return
         finally:
             if hint_task is not None and not hint_task.done():
@@ -888,12 +1092,13 @@ class AcpQQBridgeService(BridgeCommandsMixin):
                     await hint_task
                 except (asyncio.CancelledError, Exception):
                     pass
-            is_latest_turn = self._active_turn_token == my_token
-            if is_latest_turn:
+            is_latest_turn = self._session_turn_tokens.get(sk) == my_token
+            if self._active_turn_token == my_token:
                 queued_images = list(self._turn_user_images)
                 explicit_sent = self._turn_explicit_image_sent
                 self._turn_user_images = []
                 self._active_turn_openid = None
+                self._active_turn_group_openid = None
             else:
                 queued_images = []
                 explicit_sent = False
@@ -922,10 +1127,13 @@ class AcpQQBridgeService(BridgeCommandsMixin):
             logger.debug("Turn token=%d cancelled by user; suppressing reply.", my_token)
             return
 
-        # Bind newly started background task (if any) to this user_openid for future reverse-wakeup
+        # Bind newly started background task (if any) to this session for future reverse-wakeup
         active = self.task_manager.active_task()
         if active is not None:
             active.metadata["qq_openid"] = user_openid
+            active.metadata["qq_session_key"] = sk
+            if group_openid:
+                active.metadata["qq_group_openid"] = group_openid
 
         reply_text = result.response
         if not result.ok:
@@ -946,19 +1154,20 @@ class AcpQQBridgeService(BridgeCommandsMixin):
 
         if reply_text and not streamed_delivered:
             try:
-                await self.channel.send_c2c_markdown(user_openid, reply_text, reply_msg_id=reply_msg_id)
+                await self._send_markdown(user_openid, reply_text, reply_msg_id=reply_msg_id, group_openid=group_openid)
             except Exception as exc:
-                logger.warning("Failed to send AGY reply to QQ openid=%s: %s", user_openid, exc)
+                logger.warning("Failed to send AGY reply to QQ session=%s: %s", sk, exc)
 
         # Push any screenshots requested via screen_capture(send_to_qq=True)
         for idx, img in enumerate(queued_images):
             try:
                 ext = "png" if "png" in img.mime_type.lower() else "jpg"
-                await self.channel.send_c2c_image(
+                await self._send_image(
                     user_openid,
                     img.data,
                     filename=f"screen_{idx + 1}.{ext}",
                     reply_msg_id=reply_msg_id,
+                    group_openid=group_openid,
                 )
                 explicit_sent = True
             except Exception as exc:
@@ -970,16 +1179,16 @@ class AcpQQBridgeService(BridgeCommandsMixin):
             p = Path(settlement_path)
             if p.is_file():
                 try:
-                    await self.channel.send_c2c_image_file(user_openid, p, reply_msg_id=reply_msg_id)
+                    await self._send_image_file(user_openid, p, reply_msg_id=reply_msg_id, group_openid=group_openid)
                 except Exception as exc:
                     logger.warning("Failed to auto-send settlement screenshot %s: %s", p, exc)
 
         if result.ok:
             if prompt.strip().lower().startswith("/compact"):
-                ckey = self._auto_compact_cooldown_key(user_openid)
+                ckey = self._auto_compact_cooldown_key(sk)
                 self._auto_compact_last_at[ckey] = time.monotonic()
             else:
-                self._schedule_auto_compact(user_openid, my_token)
+                self._schedule_auto_compact(sk, my_token, reply_openid=user_openid, group_openid=group_openid)
 
 
 AgyQQBridgeService = AcpQQBridgeService

@@ -6,6 +6,7 @@ import hashlib
 import inspect
 import json
 import logging
+import re
 import time
 import uuid
 from collections import OrderedDict
@@ -77,6 +78,26 @@ OP_HEARTBEAT_ACK = 11
 # Official QQ Bot Intent: GROUP_AND_C2C_EVENT (1 << 25 = 33554432)
 INTENT_GROUP_AND_C2C_EVENT = 1 << 25
 
+_LEADING_QQ_MENTION_RE = re.compile(r"^(?:\s*<@!?[^>]+>)+\s*")
+
+
+class GroupPassiveReplyExpiredError(RuntimeError):
+    """Raised when a QQ group reply lacks a valid passive msg_id and active fallback is disabled."""
+
+
+def _strip_qq_mention_tags(raw_text: str) -> str:
+    return _LEADING_QQ_MENTION_RE.sub("", raw_text or "").strip()
+
+
+def _is_truthy_bot_flag(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    return False
+
 
 @dataclass
 class OfficialQQMessage:
@@ -86,6 +107,12 @@ class OfficialQQMessage:
     event_id: str = ""
     chat_type: str = "c2c"  # "c2c" or "group"
     group_openid: str | None = None
+    is_mention_me: bool = False
+    mentions: list[dict[str, Any]] = field(default_factory=list)
+    sender_name: str = ""
+    sender_role: str = ""
+    timestamp: str = ""
+    raw_text: str = ""
     attachment_paths: list[str] = field(default_factory=list)
     attachments: list[InboundAttachment] = field(default_factory=list)
     skipped_attachments: list[str] = field(default_factory=list)
@@ -124,6 +151,9 @@ class QQOfficialBotClient:
         self._msg_seq_counters: dict[str, int] = {}
         self._upload_retry_delay: float = 1.0
         self._logged_openids: set[str] = set()
+        self._logged_groups: set[str] = set()
+        self._bot_user_id: str = ""
+        self._bot_username: str = ""
         self._native_markdown_supported: bool | None = None
         self._markdown_mode_override: str | None = None
         self._stream_messages_supported: bool | None = None
@@ -158,7 +188,16 @@ class QQOfficialBotClient:
             self._stream_messages_supported = None
         return self._streaming_override
 
-    def can_stream_c2c(self, user_openid: str, reply_msg_id: str | None = None) -> bool:
+    def can_stream_c2c(
+        self,
+        user_openid: str,
+        reply_msg_id: str | None = None,
+        *,
+        group_openid: str | None = None,
+    ) -> bool:
+        if group_openid:
+            # QQ Official Bot group chats do not support /stream_messages.
+            return False
         if not self.effective_streaming_enabled:
             return False
         if self._stream_messages_supported is False:
@@ -173,7 +212,10 @@ class QQOfficialBotClient:
         *,
         reply_msg_id: str | None = None,
         event_id: str = "",
+        group_openid: str | None = None,
     ) -> C2CStreamSession | None:
+        if group_openid:
+            return None
         passive_id = self._resolve_passive_msg_id(user_openid, reply_msg_id)
         if not passive_id:
             return None
@@ -284,15 +326,86 @@ class QQOfficialBotClient:
             self._msg_seq_counters.pop(oldest, None)
         return seq
 
-    def _resolve_passive_msg_id(self, user_openid: str, explicit_msg_id: str | None = None) -> str | None:
+    @staticmethod
+    def _api_target_base(user_openid: str, group_openid: str | None = None) -> str:
+        if group_openid:
+            return f"/v2/groups/{group_openid}"
+        return f"/v2/users/{user_openid}"
+
+    def _allow_active_fallback(self, group_openid: str | None, override: bool | None) -> bool:
+        if override is not None:
+            return bool(override)
+        if group_openid:
+            return bool(self.config.group_allow_active_fallback)
+        return True
+
+    def _resolve_passive_msg_id(
+        self,
+        user_openid: str,
+        explicit_msg_id: str | None = None,
+        *,
+        group_openid: str | None = None,
+    ) -> str | None:
+        now = time.monotonic()
+        if group_openid:
+            window = max(10, int(self.config.group_passive_reply_window_seconds))
+            target_key = f"group:{group_openid}"
+            if explicit_msg_id:
+                rec = self._last_inbound_msg.get(target_key)
+                if rec is not None and rec[0] == explicit_msg_id and (now - rec[1]) > window:
+                    return None
+                seen_ts = self._seen_msg_ids.get(explicit_msg_id)
+                if seen_ts is not None and (now - seen_ts) > window:
+                    return None
+                return explicit_msg_id
+            rec = self._last_inbound_msg.get(target_key)
+            if rec is None:
+                return None
+            msg_id, ts = rec
+            return msg_id if (now - ts) <= window else None
+
         if explicit_msg_id:
             return explicit_msg_id
         rec = self._last_inbound_msg.get(user_openid)
         if rec is None:
             return None
         msg_id, ts = rec
-        if (time.monotonic() - ts) <= max(10, int(self.config.passive_reply_window_seconds)):
+        if (now - ts) <= max(10, int(self.config.passive_reply_window_seconds)):
             return msg_id
+        return None
+
+    @staticmethod
+    def _is_passive_reply_expired_error(exc: Exception) -> bool:
+        msg = str(exc).lower()
+        markers = (
+            "40054005",
+            "22009",
+            "304023",
+            "304045",
+            "msg_id",
+            "expired",
+            "过期",
+            "超时",
+            "被动",
+            "回复次数",
+            "reply limit",
+        )
+        return any(m in msg for m in markers)
+
+    def _ensure_group_passive_ticket(
+        self,
+        user_openid: str,
+        reply_msg_id: str | None,
+        group_openid: str | None,
+        allow_active_fallback: bool | None,
+    ) -> str | None:
+        passive_id = self._resolve_passive_msg_id(user_openid, reply_msg_id, group_openid=group_openid)
+        if passive_id:
+            return passive_id
+        if group_openid and not self._allow_active_fallback(group_openid, allow_active_fallback):
+            raise GroupPassiveReplyExpiredError(
+                f"QQ 群被动回复票据已过期或缺失（group={group_openid}），且 group_allow_active_fallback=false。"
+            )
         return None
 
     async def _post_api(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -316,9 +429,13 @@ class QQOfficialBotClient:
         user_openid: str,
         base_payload: dict[str, Any],
         reply_msg_id: str | None = None,
+        *,
+        group_openid: str | None = None,
+        allow_active_fallback: bool | None = None,
     ) -> dict[str, Any]:
-        path = f"/v2/users/{user_openid}/messages"
-        passive_id = self._resolve_passive_msg_id(user_openid, reply_msg_id)
+        path = f"{self._api_target_base(user_openid, group_openid)}/messages"
+        can_fallback = self._allow_active_fallback(group_openid, allow_active_fallback)
+        passive_id = self._ensure_group_passive_ticket(user_openid, reply_msg_id, group_openid, allow_active_fallback)
         if passive_id:
             payload = dict(base_payload)
             payload["msg_id"] = passive_id
@@ -326,13 +443,25 @@ class QQOfficialBotClient:
             try:
                 return await self._post_api(path, payload)
             except httpx.HTTPStatusError as exc:
+                if group_openid and not can_fallback:
+                    if self._is_passive_reply_expired_error(exc) and not self._is_markdown_permission_error(exc):
+                        raise GroupPassiveReplyExpiredError(
+                            f"QQ 群被动回复票据已失效（group={group_openid}, msg_id={passive_id}），"
+                            f"且未开启主动消息回退：{exc}"
+                        ) from exc
+                    raise
+                if not can_fallback:
+                    raise
+                target_desc = f"group={group_openid}" if group_openid else f"openid={user_openid}"
                 logger.warning(
-                    "Passive C2C reply failed for openid=%s (msg_id=%s): %s; retrying as active message.",
-                    user_openid,
+                    "Passive QQ reply failed for %s (msg_id=%s): %s; retrying as active message.",
+                    target_desc,
                     passive_id,
                     exc,
                 )
-        # Fallback to active C2C message (no msg_id)
+        elif not can_fallback:
+            raise RuntimeError(f"QQ passive reply msg_id unavailable for openid={user_openid} and active fallback disabled.")
+        # Fallback to active message (no msg_id)
         return await self._post_api(path, dict(base_payload))
 
     async def send_c2c_text(
@@ -340,6 +469,9 @@ class QQOfficialBotClient:
         user_openid: str,
         text: str,
         reply_msg_id: str | None = None,
+        *,
+        group_openid: str | None = None,
+        allow_active_fallback: bool | None = None,
     ) -> list[dict[str, Any]]:
         results: list[dict[str, Any]] = []
         for chunk in _split_text_chunks(text):
@@ -347,6 +479,8 @@ class QQOfficialBotClient:
                 user_openid,
                 {"content": chunk, "msg_type": 0},
                 reply_msg_id=reply_msg_id,
+                group_openid=group_openid,
+                allow_active_fallback=allow_active_fallback,
             )
             results.append(res)
         return results
@@ -372,8 +506,11 @@ class QQOfficialBotClient:
         text: str,
         reply_msg_id: str | None = None,
         mode_override: str | None = None,
+        *,
+        group_openid: str | None = None,
+        allow_active_fallback: bool | None = None,
     ) -> str:
-        """Send a Markdown-formatted C2C message using the configured rendering mode.
+        """Send a Markdown-formatted C2C or group message using the configured rendering mode.
 
         Returns the actual delivery format used: ``"native"``, ``"image"``, or ``"text"``.
         """
@@ -386,7 +523,13 @@ class QQOfficialBotClient:
             mode = "auto"
 
         if mode == "text":
-            await self.send_c2c_text(user_openid, markdown_to_clean_text(raw), reply_msg_id=reply_msg_id)
+            await self.send_c2c_text(
+                user_openid,
+                markdown_to_clean_text(raw),
+                reply_msg_id=reply_msg_id,
+                group_openid=group_openid,
+                allow_active_fallback=allow_active_fallback,
+            )
             return "text"
 
         if mode == "image":
@@ -398,11 +541,21 @@ class QQOfficialBotClient:
                         png_bytes,
                         filename="reply.png",
                         reply_msg_id=reply_msg_id,
+                        group_openid=group_openid,
+                        allow_active_fallback=allow_active_fallback,
                     )
                     return "image"
+                except GroupPassiveReplyExpiredError:
+                    raise
                 except Exception as exc:
                     logger.warning("Markdown card image render/send failed; falling back to clean text: %s", exc)
-            await self.send_c2c_text(user_openid, markdown_to_clean_text(raw), reply_msg_id=reply_msg_id)
+            await self.send_c2c_text(
+                user_openid,
+                markdown_to_clean_text(raw),
+                reply_msg_id=reply_msg_id,
+                group_openid=group_openid,
+                allow_active_fallback=allow_active_fallback,
+            )
             return "text"
 
         # mode in ("auto", "native"): try native QQ msg_type=2 Markdown first unless already known unsupported
@@ -415,9 +568,13 @@ class QQOfficialBotClient:
                         user_openid,
                         {"msg_type": 2, "markdown": {"content": chunk}},
                         reply_msg_id=reply_msg_id,
+                        group_openid=group_openid,
+                        allow_active_fallback=allow_active_fallback,
                     )
                 self._native_markdown_supported = True
                 return "native"
+            except GroupPassiveReplyExpiredError:
+                raise
             except httpx.HTTPStatusError as exc:
                 if self._is_markdown_permission_error(exc):
                     self._native_markdown_supported = False
@@ -441,12 +598,22 @@ class QQOfficialBotClient:
                     png_bytes,
                     filename="reply.png",
                     reply_msg_id=reply_msg_id,
+                    group_openid=group_openid,
+                    allow_active_fallback=allow_active_fallback,
                 )
                 return "image"
+            except GroupPassiveReplyExpiredError:
+                raise
             except Exception as exc:
                 logger.warning("Fallback Markdown card send failed; falling back to clean text: %s", exc)
 
-        await self.send_c2c_text(user_openid, markdown_to_clean_text(raw), reply_msg_id=reply_msg_id)
+        await self.send_c2c_text(
+            user_openid,
+            markdown_to_clean_text(raw),
+            reply_msg_id=reply_msg_id,
+            group_openid=group_openid,
+            allow_active_fallback=allow_active_fallback,
+        )
         return "text"
 
     async def send_c2c_image(
@@ -456,13 +623,18 @@ class QQOfficialBotClient:
         filename: str = "screenshot.jpg",
         caption: str = "",
         reply_msg_id: str | None = None,
+        *,
+        group_openid: str | None = None,
+        allow_active_fallback: bool | None = None,
     ) -> dict[str, Any]:
+        # Fail fast before uploading image bytes if a group passive ticket is already known expired.
+        self._ensure_group_passive_ticket(user_openid, reply_msg_id, group_openid, allow_active_fallback)
         safe_bytes, ext = _ensure_qq_image_size(image_bytes)
         safe_name = filename if "." in filename else f"{filename}.{ext}"
         b64 = base64.b64encode(safe_bytes).decode("ascii")
 
         upload_resp = await self._post_api(
-            f"/v2/users/{user_openid}/files",
+            f"{self._api_target_base(user_openid, group_openid)}/files",
             {
                 "file_type": 1,
                 "file_data": b64,
@@ -480,7 +652,13 @@ class QQOfficialBotClient:
         }
         if caption.strip():
             msg_payload["content"] = caption.strip()
-        return await self._post_c2c_message(user_openid, msg_payload, reply_msg_id=reply_msg_id)
+        return await self._post_c2c_message(
+            user_openid,
+            msg_payload,
+            reply_msg_id=reply_msg_id,
+            group_openid=group_openid,
+            allow_active_fallback=allow_active_fallback,
+        )
 
     async def send_c2c_image_file(
         self,
@@ -488,6 +666,9 @@ class QQOfficialBotClient:
         file_path: str | Path,
         caption: str = "",
         reply_msg_id: str | None = None,
+        *,
+        group_openid: str | None = None,
+        allow_active_fallback: bool | None = None,
     ) -> dict[str, Any]:
         p = Path(file_path)
         if not p.is_file():
@@ -498,6 +679,8 @@ class QQOfficialBotClient:
             filename=p.name,
             caption=caption,
             reply_msg_id=reply_msg_id,
+            group_openid=group_openid,
+            allow_active_fallback=allow_active_fallback,
         )
 
     @staticmethod
@@ -551,13 +734,15 @@ class QQOfficialBotClient:
         data: bytes,
         file_name: str,
         file_type: int = QQ_FILE_TYPE_FILE,
+        *,
+        group_openid: str | None = None,
     ) -> str:
-        """Upload bytes as C2C rich media and return the `file_info` handle (nothing is delivered yet).
+        """Upload bytes as C2C or group rich media and return the `file_info` handle (nothing is delivered yet).
 
         Primary path: upload_prepare -> PUT each presigned part -> upload_part_finish -> merge via /files.
         Fallback: when chunked prepare is rejected and the file is <= 5 MiB, use base64 `file_data` on /files.
         """
-        base = f"/v2/users/{user_openid}"
+        base = self._api_target_base(user_openid, group_openid)
         try:
             prepared = await self._post_api_with_retry(
                 f"{base}/upload_prepare",
@@ -637,22 +822,41 @@ class QQOfficialBotClient:
         filename: str,
         caption: str = "",
         reply_msg_id: str | None = None,
+        *,
+        group_openid: str | None = None,
+        allow_active_fallback: bool | None = None,
     ) -> dict[str, Any]:
-        """Send arbitrary file bytes (PDF / Markdown / zip ...) to a C2C chat as a downloadable QQ file card."""
+        """Send arbitrary file bytes (PDF / Markdown / zip ...) to a C2C or group chat as a downloadable QQ file card."""
         if not data:
             raise ValueError("文件内容为空，无法发送。")
+        self._ensure_group_passive_ticket(user_openid, reply_msg_id, group_openid, allow_active_fallback)
         safe_name = (filename or "").strip() or "file.bin"
-        file_info = await self._upload_c2c_rich_media(user_openid, data, safe_name, QQ_FILE_TYPE_FILE)
+        file_info = await self._upload_c2c_rich_media(
+            user_openid,
+            data,
+            safe_name,
+            QQ_FILE_TYPE_FILE,
+            group_openid=group_openid,
+        )
         result = await self._post_c2c_message(
             user_openid,
             {"msg_type": 7, "media": {"file_info": file_info}},
             reply_msg_id=reply_msg_id,
+            group_openid=group_openid,
+            allow_active_fallback=allow_active_fallback,
         )
         if caption.strip():
             try:
-                await self.send_c2c_text(user_openid, caption.strip(), reply_msg_id=reply_msg_id)
+                await self.send_c2c_text(
+                    user_openid,
+                    caption.strip(),
+                    reply_msg_id=reply_msg_id,
+                    group_openid=group_openid,
+                    allow_active_fallback=allow_active_fallback,
+                )
             except Exception as exc:
-                logger.warning("File sent but caption delivery failed for openid=%s: %s", user_openid, exc)
+                target_desc = f"group={group_openid}" if group_openid else f"openid={user_openid}"
+                logger.warning("File sent but caption delivery failed for %s: %s", target_desc, exc)
         return result
 
     async def send_c2c_local_file(
@@ -662,6 +866,9 @@ class QQOfficialBotClient:
         filename: str = "",
         caption: str = "",
         reply_msg_id: str | None = None,
+        *,
+        group_openid: str | None = None,
+        allow_active_fallback: bool | None = None,
     ) -> dict[str, Any]:
         p = Path(file_path)
         if not p.is_file():
@@ -672,6 +879,8 @@ class QQOfficialBotClient:
             filename=(filename or "").strip() or p.name,
             caption=caption,
             reply_msg_id=reply_msg_id,
+            group_openid=group_openid,
+            allow_active_fallback=allow_active_fallback,
         )
 
     def _effective_allowed_file_extensions(self) -> frozenset[str]:
@@ -841,17 +1050,41 @@ class QQOfficialBotClient:
             self._seen_msg_ids.popitem(last=False)
         return False
 
+    def _message_mentions_me(self, raw_text: str, mentions: list[dict[str, Any]]) -> bool:
+        bot_id = self._bot_user_id
+        if not bot_id:
+            return False
+        if f"<@!{bot_id}>" in raw_text or f"<@{bot_id}>" in raw_text:
+            return True
+        for item in mentions:
+            for key in ("id", "member_openid", "user_openid"):
+                val = str(item.get(key) or "").strip()
+                if val and val == bot_id:
+                    return True
+        return False
+
     async def _handle_dispatch(self, event_type: str, data: dict[str, Any], event_id: str = "") -> None:
         if event_type == "READY":
             self._session_id = str(data.get("session_id") or "") or None
-            bot_name = (data.get("user") or {}).get("username") or self.config.app_id
-            logger.info("QQ Official Bot READY as '%s' (session_id=%s).", bot_name, self._session_id)
+            user_obj = data.get("user") if isinstance(data.get("user"), dict) else {}
+            self._bot_user_id = str(user_obj.get("id") or "").strip()
+            self._bot_username = str(user_obj.get("username") or "").strip()
+            bot_name = self._bot_username or self.config.app_id
+            logger.info(
+                "QQ Official Bot READY as '%s' (id=%s, session_id=%s).",
+                bot_name,
+                self._bot_user_id or "-",
+                self._session_id,
+            )
             return
         if event_type == "RESUMED":
             logger.info("QQ Official Bot session RESUMED.")
             return
+        if event_type in ("GROUP_AT_MESSAGE_CREATE", "GROUP_MESSAGE_CREATE"):
+            await self._handle_group_dispatch(event_type, data, event_id=event_id)
+            return
         if event_type != "C2C_MESSAGE_CREATE":
-            logger.debug("Ignoring non-C2C QQ event: %s", event_type)
+            logger.debug("Ignoring non-C2C/group QQ event: %s", event_type)
             return
 
         msg_id = str(data.get("id") or "").strip()
@@ -876,7 +1109,8 @@ class QQOfficialBotClient:
         if msg_id:
             self._last_inbound_msg[user_openid] = (msg_id, time.monotonic())
 
-        text = str(data.get("content") or "").strip()
+        raw_text = str(data.get("content") or "")
+        text = raw_text.strip()
         raw_atts = [a for a in (data.get("attachments") or []) if isinstance(a, dict)]
         downloaded_atts, skipped_atts = await self._download_inbound_attachments(raw_atts)
 
@@ -886,6 +1120,8 @@ class QQOfficialBotClient:
             text=text,
             event_id=event_id or msg_id,
             chat_type="c2c",
+            timestamp=str(data.get("timestamp") or "").strip(),
+            raw_text=raw_text,
             attachment_paths=[a.path for a in downloaded_atts],
             attachments=downloaded_atts,
             skipped_attachments=skipped_atts,
@@ -893,11 +1129,91 @@ class QQOfficialBotClient:
         )
         asyncio.create_task(self._dispatch_user_message(msg), name=f"qq:c2c:{msg_id[:8]}")
 
+    async def _handle_group_dispatch(self, event_type: str, data: dict[str, Any], event_id: str = "") -> None:
+        if not self.config.group_enabled:
+            logger.debug("Ignoring %s because qq_official.group_enabled is false.", event_type)
+            return
+
+        author = data.get("author") if isinstance(data.get("author"), dict) else {}
+        if _is_truthy_bot_flag(author.get("bot")):
+            logger.debug("Ignoring bot-authored group event %s.", event_type)
+            return
+
+        group_openid = str(data.get("group_openid") or "").strip()
+        member_openid = str(author.get("member_openid") or author.get("id") or "").strip()
+        if not group_openid or not member_openid:
+            logger.warning("Received %s without group_openid or member_openid: %s", event_type, data)
+            return
+
+        if group_openid not in self._logged_groups:
+            self._logged_groups.add(group_openid)
+            logger.info(
+                "QQ GROUP seen group_openid=%s (event=%s; add to qq_official.allowed_group_openids if restricting)",
+                group_openid,
+                event_type,
+            )
+        if member_openid not in self._logged_openids:
+            self._logged_openids.add(member_openid)
+            logger.info(
+                "QQ GROUP sender member_openid=%s (group=%s; add to allowed_group_member_openids / allowed_group_admin_openids)",
+                member_openid,
+                group_openid,
+            )
+
+        if self.config.allowed_group_openids and group_openid not in self.config.allowed_group_openids:
+            logger.warning("Blocked unauthorized QQ group_openid=%s", group_openid)
+            return
+        if self.config.allowed_group_member_openids and member_openid not in self.config.allowed_group_member_openids:
+            logger.warning("Blocked unauthorized QQ group member_openid=%s in group=%s", member_openid, group_openid)
+            return
+
+        raw_text = str(data.get("content") or "")
+        mentions = [m for m in (data.get("mentions") or []) if isinstance(m, dict)]
+        is_mention_me = event_type == "GROUP_AT_MESSAGE_CREATE" or self._message_mentions_me(raw_text, mentions)
+
+        # Check mention gate before recording msg_id so a subsequent GROUP_AT_MESSAGE_CREATE
+        # with the same msg_id is still accepted if GROUP_MESSAGE_CREATE arrived first without mention metadata.
+        if self.config.group_require_mention and not is_mention_me:
+            logger.debug("Ignoring unmentioned group message in group=%s (group_require_mention=true).", group_openid)
+            return
+
+        msg_id = str(data.get("id") or "").strip()
+        if self._is_duplicate_msg(msg_id):
+            logger.debug("Skipping duplicate group msg_id=%s (event=%s)", msg_id, event_type)
+            return
+
+        if msg_id:
+            self._last_inbound_msg[f"group:{group_openid}"] = (msg_id, time.monotonic())
+
+        text = _strip_qq_mention_tags(raw_text)
+        raw_atts = [a for a in (data.get("attachments") or []) if isinstance(a, dict)]
+        downloaded_atts, skipped_atts = await self._download_inbound_attachments(raw_atts)
+
+        msg = OfficialQQMessage(
+            msg_id=msg_id,
+            user_openid=member_openid,
+            text=text,
+            event_id=event_id or msg_id,
+            chat_type="group",
+            group_openid=group_openid,
+            is_mention_me=is_mention_me,
+            mentions=mentions,
+            sender_name=str(author.get("member_nickname") or author.get("username") or "").strip(),
+            sender_role=str(author.get("member_role") or "").strip(),
+            timestamp=str(data.get("timestamp") or "").strip(),
+            raw_text=raw_text,
+            attachment_paths=[a.path for a in downloaded_atts],
+            attachments=downloaded_atts,
+            skipped_attachments=skipped_atts,
+            raw_attachments=raw_atts,
+        )
+        asyncio.create_task(self._dispatch_user_message(msg), name=f"qq:group:{msg_id[:8]}")
+
     async def _dispatch_user_message(self, msg: OfficialQQMessage) -> None:
         try:
             await self.on_message(msg)
         except Exception:
-            logger.exception("Unhandled error while handling QQ C2C message %s", msg.msg_id)
+            logger.exception("Unhandled error while handling QQ %s message %s", msg.chat_type.upper(), msg.msg_id)
 
     async def _run_single_ws_session(self, gateway_url: str) -> None:
         connect_kwargs: dict[str, Any] = {"ping_interval": None}

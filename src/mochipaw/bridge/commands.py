@@ -114,6 +114,12 @@ class BridgeCommandsMixin:
         allowed = [o.strip() for o in self.config.qq_official.allowed_openids if o and o.strip()]
         return bool(allowed) and openid in allowed
 
+    def _is_admin_for_message(self, msg: OfficialQQMessage) -> bool:
+        if msg.chat_type == "group" and msg.group_openid:
+            allowed = [o.strip() for o in self.config.qq_official.allowed_group_admin_openids if o and o.strip()]
+            return bool(allowed) and msg.user_openid in allowed
+        return self._is_admin_openid(msg.user_openid)
+
     def _admin_denied_message(self, openid: str, cmd_name: str) -> str:
         allowed = [o.strip() for o in self.config.qq_official.allowed_openids if o and o.strip()]
         if not allowed:
@@ -123,6 +129,25 @@ class BridgeCommandsMixin:
             )
         return f"⛔ 权限不足：仅白名单管理员可执行 {cmd_name}。"
 
+    def _admin_denied_for_message(self, msg: OfficialQQMessage, cmd_name: str) -> str:
+        if msg.chat_type == "group" and msg.group_openid:
+            allowed = [o.strip() for o in self.config.qq_official.allowed_group_admin_openids if o and o.strip()]
+            if not allowed:
+                return (
+                    f"⛔ 出于安全保护，群聊中 {cmd_name} 仅限群管理员白名单使用。\n"
+                    f"当前 config.yaml 中 qq_official.allowed_group_admin_openids 为空，请先把你的 member_openid 加入白名单后再执行：\n{msg.user_openid}"
+                )
+            return f"⛔ 权限不足：仅 qq_official.allowed_group_admin_openids 白名单管理员可在群聊中执行 {cmd_name}。"
+        return self._admin_denied_message(msg.user_openid, cmd_name)
+
+    @staticmethod
+    def _command_session_key(msg: OfficialQQMessage, session_key: str | None = None) -> str:
+        if session_key:
+            return session_key
+        if msg.chat_type == "group" and msg.group_openid:
+            return f"group:{msg.group_openid}"
+        return msg.user_openid
+
     def _check_restart_blockers(self) -> str | None:
         active = self.task_manager.active_task()
         if active is not None:
@@ -130,8 +155,8 @@ class BridgeCommandsMixin:
         return self.registry.find_restart_blocker()
 
     async def _handle_restart_command(self, msg: OfficialQQMessage, arg: str) -> str:
-        if not self._is_admin_openid(msg.user_openid):
-            return self._admin_denied_message(msg.user_openid, "/restart")
+        if not self._is_admin_for_message(msg):
+            return self._admin_denied_for_message(msg, "/restart")
 
         tokens = {t.lower() for t in arg.split() if t.strip()}
         force = bool(tokens & {"force", "-f", "--force", "强制"})
@@ -228,10 +253,11 @@ class BridgeCommandsMixin:
         targets: list[str],
         *,
         force: bool = False,
+        session_key: str | None = None,
     ) -> str:
         cmd_label = "/update " + ("cli" if len(targets) > 1 else targets[0])
-        if not self._is_admin_openid(msg.user_openid):
-            return self._admin_denied_message(msg.user_openid, cmd_label)
+        if not self._is_admin_for_message(msg):
+            return self._admin_denied_for_message(msg, cmd_label)
 
         async with self._cli_update_lock:
             if not force:
@@ -273,8 +299,9 @@ class BridgeCommandsMixin:
 
                 if res.ok and self.config.acp_bridge.prewarm_on_startup and int(self.config.acp_bridge.idle_timeout_seconds) < 0:
                     prewarm_keys = list(affected)
-                    if self.acp.effective_backend(msg.user_openid) == target and msg.user_openid not in prewarm_keys:
-                        prewarm_keys.append(msg.user_openid)
+                    sk_self = self._command_session_key(msg, session_key)
+                    if self.acp.effective_backend(sk_self) == target and sk_self not in prewarm_keys:
+                        prewarm_keys.append(sk_self)
                     for sk in prewarm_keys:
                         if self.acp.effective_backend(sk) == target:
                             asyncio.create_task(
@@ -284,7 +311,14 @@ class BridgeCommandsMixin:
 
             return format_cli_update_summary(results)
 
-    async def _handle_update_command(self, msg: OfficialQQMessage, arg: str) -> str:
+    async def _handle_update_command(
+        self,
+        msg: OfficialQQMessage,
+        arg: str,
+        *,
+        session_key: str | None = None,
+    ) -> str:
+        sk = self._command_session_key(msg, session_key)
         tokens = [t.strip() for t in arg.split() if t.strip()]
         force_tokens = {"force", "-f", "--force", "强制"}
         force = any(t.lower() in force_tokens for t in tokens)
@@ -294,22 +328,22 @@ class BridgeCommandsMixin:
             head = non_force[0]
             sub = non_force[1] if len(non_force) > 1 else ""
             if head in ("check", "检查", "status"):
-                return await self._handle_check_updates_command(msg.user_openid, sub)
+                return await self._handle_check_updates_command(sk, sub)
             if head in ("agy", "antigravity"):
-                return await self._handle_cli_update_command(msg, ["agy"], force=force)
+                return await self._handle_cli_update_command(msg, ["agy"], force=force, session_key=sk)
             if head in ("dsh", "deepseek"):
-                return await self._handle_cli_update_command(msg, ["dsh"], force=force)
+                return await self._handle_cli_update_command(msg, ["dsh"], force=force, session_key=sk)
             if head in ("codex", "openai", "openai-codex"):
-                return await self._handle_cli_update_command(msg, ["codex"], force=force)
+                return await self._handle_cli_update_command(msg, ["codex"], force=force, session_key=sk)
             if head in ("cli", "tools", "backends"):
-                return await self._handle_cli_update_command(msg, ["agy", "dsh", "codex"], force=force)
+                return await self._handle_cli_update_command(msg, ["agy", "dsh", "codex"], force=force, session_key=sk)
             return (
                 f"⚠️ 未知 /update 子命令 '{head}'。"
                 "可用：/update [force] | /update check | /update agy | /update dsh | /update codex | /update cli"
             )
 
-        if not self._is_admin_openid(msg.user_openid):
-            return self._admin_denied_message(msg.user_openid, "/update")
+        if not self._is_admin_for_message(msg):
+            return self._admin_denied_for_message(msg, "/update")
 
         async with self._restart_lock:
             if self._restart_in_progress:
@@ -698,23 +732,32 @@ class BridgeCommandsMixin:
             return "\n".join(lines)
         return out or err or f"{cli_cmd} 无返回内容。"
 
-    async def _handle_quick_command(self, msg: OfficialQQMessage) -> str | None:
+    async def _handle_quick_command(
+        self,
+        msg: OfficialQQMessage,
+        *,
+        session_key: str | None = None,
+    ) -> str | None:
         raw = msg.text.strip()
         if not raw:
             return None
+        is_group = bool(msg.chat_type == "group" and msg.group_openid)
+        if is_group and not msg.is_mention_me and not raw.startswith("/"):
+            return None
+        sk = self._command_session_key(msg, session_key)
         parts = raw.split(None, 1)
         head = parts[0].lower()
         rest = parts[1].strip() if len(parts) > 1 else ""
 
-        backend_lbl = self.acp.backend_display_name_for(msg.user_openid)
+        backend_lbl = self.acp.backend_display_name_for(sk)
         if head in ("/help", "help", "帮助"):
-            if self.acp.use_codex_for(msg.user_openid):
+            if self.acp.use_codex_for(sk):
                 usage_line = "• /usage — 查看当前 Codex 订阅额度与会话上下文占用\n"
-            elif self.acp.supports_usage_cli_for(msg.user_openid):
+            elif self.acp.supports_usage_cli_for(sk):
                 usage_line = "• /usage — 查看当前 AGY 模型配额\n"
             else:
                 usage_line = "• /usage — 查看当前会话上下文占用（DSH）\n"
-            steer_note = "（对话中途随时可发消息插话引导）" if self.acp.supports_steering_for(msg.user_openid) else ""
+            steer_note = "（对话中途随时可发消息插话引导）" if self.acp.supports_steering_for(sk) else ""
             cap_summary = self.registry.combined_help_summaries() or "对话并按需调用已启用的本地与外部工具"
             return (
                 f"🐾 MochiPaw × {backend_lbl} 通用 Agent 助手\n"
@@ -737,19 +780,19 @@ class BridgeCommandsMixin:
                 "• /help — 显示本帮助"
             )
         if head in ("/backend", "/agent", "切换后端"):
-            return await self._handle_backend_command(msg.user_openid, rest)
+            return await self._handle_backend_command(sk, rest)
         if head in ("/checkupdate", "/version", "/versions", "检查更新"):
-            return await self._handle_check_updates_command(msg.user_openid, rest)
+            return await self._handle_check_updates_command(sk, rest)
         if head in ("/restart", "重启"):
             return await self._handle_restart_command(msg, rest)
         if head in ("/update", "更新服务"):
-            return await self._handle_update_command(msg, rest)
+            return await self._handle_update_command(msg, rest, session_key=sk)
         if head in ("/model", "/models"):
-            return await self._handle_model_command(msg.user_openid, rest)
+            return await self._handle_model_command(sk, rest)
         if head == "/effort":
-            return await self._handle_effort_command(msg.user_openid, rest)
+            return await self._handle_effort_command(sk, rest)
         if head in ("/autocompact", "/auto-compact", "/ac", "自动压缩"):
-            return await self._handle_autocompact_command(msg.user_openid, rest)
+            return await self._handle_autocompact_command(sk, rest)
         if head in ("/stream", "/streaming"):
             arg_st = rest.strip().lower()
             if not arg_st:
@@ -785,40 +828,41 @@ class BridgeCommandsMixin:
             self.channel.set_markdown_mode(arg_md)
             return f"✅ Markdown 渲染模式已切换为：{arg_md}"
         if head in ("/usage", "/credits"):
-            return await self._handle_usage_command(msg.user_openid, head)
+            return await self._handle_usage_command(sk, head)
         if head in ("/status", "状态"):
             active = self.task_manager.active_task()
             recent = self.task_manager.list_recent(limit=2)
-            conv_id = self.acp.get_conversation_id(msg.user_openid) or "（尚未创建）"
+            conv_id = self.acp.get_conversation_id(sk) or "（尚未创建）"
             keep_mode = "常驻热启动" if int(self.config.acp_bridge.idle_timeout_seconds) < 0 else f"空闲 {self.config.acp_bridge.idle_timeout_seconds}s 休眠"
-            if self.acp.use_codex_for(msg.user_openid):
+            if self.acp.use_codex_for(sk):
                 proto_label = "App Server 随时插话"
             else:
-                proto_label = "ACP 随时插话" if self.acp.supports_steering_for(msg.user_openid) else "ACP 顺序执行"
-            warm = f"热进程在线（{proto_label} / {keep_mode}）" if self.acp.is_process_warm(msg.user_openid) else f"待命（{proto_label} / {keep_mode}）"
-            cur_model_raw = self.acp.effective_model(msg.user_openid)
+                proto_label = "ACP 随时插话" if self.acp.supports_steering_for(sk) else "ACP 顺序执行"
+            warm = f"热进程在线（{proto_label} / {keep_mode}）" if self.acp.is_process_warm(sk) else f"待命（{proto_label} / {keep_mode}）"
+            cur_model_raw = self.acp.effective_model(sk)
             cur_model = _format_model_slug_hint(cur_model_raw) if cur_model_raw else f"{backend_lbl} 默认"
-            cur_effort = self.acp.effective_effort(msg.user_openid) or "默认"
-            stream_lbl = "开启" if self.channel.effective_streaming_enabled else "关闭"
-            persona_lbl = self.acp.active_persona_label(msg.user_openid)
-            ctx_usage = self.acp.get_context_usage(msg.user_openid)
+            cur_effort = self.acp.effective_effort(sk) or "默认"
+            stream_lbl = "群聊不支持" if is_group else ("开启" if self.channel.effective_streaming_enabled else "关闭")
+            persona_lbl = self.acp.active_persona_label(sk)
+            ctx_usage = self.acp.get_context_usage(sk)
+            scope_lbl = f"（群聊 {sk}）" if is_group else ""
             lines = [
-                f"🧠 {backend_lbl} 会话: {warm} | ID={conv_id[:12]}",
+                f"🧠 {backend_lbl} 会话{scope_lbl}: {warm} | ID={conv_id[:12]}",
                 f"🤖 当前模型: {cur_model} | 推理深度: {cur_effort} | 流式: {stream_lbl} | Markdown: {self.channel.effective_markdown_mode}",
             ]
             if ctx_usage:
                 used, size = ctx_usage
                 pct = (used / size * 100.0) if size > 0 else 0.0
                 lines.append(f"📐 上下文占用: {used:,} / {size:,} tokens ({pct:.1f}%)")
-            ac_state = "开启" if self.is_auto_compact_enabled(msg.user_openid) else "关闭"
-            pending_ac = self._auto_compact_tasks.get(msg.user_openid)
+            ac_state = "开启" if self.is_auto_compact_enabled(sk) else "关闭"
+            pending_ac = self._auto_compact_tasks.get(sk)
             if pending_ac is not None and not pending_ac.done():
                 ac_state += "（已排期等待空闲）"
             lines.append(f"🧹 自动压缩: {ac_state}")
             if persona_lbl:
                 lines.append(f"🎭 当前人设: {persona_lbl}")
             lines.append(
-                f"🔄 自动回调计数: {self._auto_callback_counts.get(msg.user_openid, 0)}/{self.config.acp_bridge.max_auto_callbacks}"
+                f"🔄 自动回调计数: {self._auto_callback_counts.get(sk, 0)}/{self.config.acp_bridge.max_auto_callbacks}"
             )
             if active:
                 lines.append(f"⚙️ 运行中任务: [{active.task_id}] {active.name} ({active.status.value})")
@@ -829,10 +873,10 @@ class BridgeCommandsMixin:
                 lines.append(f"🕘 最近任务: [{last['task_id']}] {last['name']} -> {last['status']}")
             return "\n".join(lines)
         if head in ("/stop", "停止"):
-            self.cancel_pending_auto_compact(msg.user_openid)
-            aborted_acp = await self.acp.abort(msg.user_openid)
+            self.cancel_pending_auto_compact(sk)
+            aborted_acp = await self.acp.abort(sk)
             stopped_task, task_msg = await self.task_manager.cancel_task()
-            self._auto_callback_counts[msg.user_openid] = 0
+            self._auto_callback_counts[sk] = 0
             parts_msg = []
             if stopped_task:
                 parts_msg.append(task_msg)
@@ -842,8 +886,10 @@ class BridgeCommandsMixin:
                 parts_msg.append("当前没有正在运行的后台任务或推理轮次。")
             return "⏹️ " + " ".join(parts_msg)
         if head in ("/new", "/reset", "新对话"):
-            self.cancel_pending_auto_compact(msg.user_openid)
-            await self.acp.reset(msg.user_openid)
-            self._auto_callback_counts[msg.user_openid] = 0
+            self.cancel_pending_auto_compact(sk)
+            await self.acp.reset(sk)
+            self._auto_callback_counts[sk] = 0
+            if is_group:
+                return f"✨ 已重置本群的 {backend_lbl} 对话上下文，下一条消息将开启全新群聊会话。"
             return f"✨ 已重置你的 {backend_lbl} 对话上下文，下一条消息将开启全新会话。"
         return None

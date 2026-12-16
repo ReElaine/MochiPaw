@@ -54,7 +54,13 @@ class MessageChannel(Protocol):
     async def close(self) -> None:
         ...
 
-    def can_stream_c2c(self, user_openid: str, reply_msg_id: str | None = None) -> bool:
+    def can_stream_c2c(
+        self,
+        user_openid: str,
+        reply_msg_id: str | None = None,
+        *,
+        group_openid: str | None = None,
+    ) -> bool:
         ...
 
     def open_c2c_stream(
@@ -63,6 +69,7 @@ class MessageChannel(Protocol):
         *,
         reply_msg_id: str | None = None,
         event_id: str = "",
+        group_openid: str | None = None,
     ) -> ChannelStream | None:
         ...
 
@@ -71,6 +78,9 @@ class MessageChannel(Protocol):
         user_openid: str,
         text: str,
         reply_msg_id: str | None = None,
+        *,
+        group_openid: str | None = None,
+        allow_active_fallback: bool | None = None,
     ) -> Any:
         ...
 
@@ -80,6 +90,9 @@ class MessageChannel(Protocol):
         text: str,
         reply_msg_id: str | None = None,
         mode_override: str | None = None,
+        *,
+        group_openid: str | None = None,
+        allow_active_fallback: bool | None = None,
     ) -> str:
         ...
 
@@ -90,6 +103,9 @@ class MessageChannel(Protocol):
         filename: str = "screenshot.jpg",
         caption: str = "",
         reply_msg_id: str | None = None,
+        *,
+        group_openid: str | None = None,
+        allow_active_fallback: bool | None = None,
     ) -> Any:
         ...
 
@@ -99,6 +115,9 @@ class MessageChannel(Protocol):
         file_path: str | Path,
         caption: str = "",
         reply_msg_id: str | None = None,
+        *,
+        group_openid: str | None = None,
+        allow_active_fallback: bool | None = None,
     ) -> Any:
         ...
 
@@ -109,6 +128,9 @@ class MessageChannel(Protocol):
         filename: str = "",
         caption: str = "",
         reply_msg_id: str | None = None,
+        *,
+        group_openid: str | None = None,
+        allow_active_fallback: bool | None = None,
     ) -> Any:
         ...
 
