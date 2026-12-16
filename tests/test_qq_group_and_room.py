@@ -26,11 +26,22 @@ from mochipaw.config import (
     AppConfig,
     ArknightsConfig,
     QQOfficialConfig,
+    RoomConfig,
     RuntimeConfig,
     load_config,
 )
 from mochipaw.core.task_manager import TaskRecord, TaskStatus
 from mochipaw.core.types import SessionContext
+from mochipaw.room import (
+    RoomClient,
+    RoomEvent,
+    RoomHTTPServer,
+    RoomHub,
+    RoomStore,
+    compute_ingest_fingerprint,
+    utf8_truncate,
+    validate_room_id,
+)
 from tests.qq_bridge_fixtures import MOCK_ACP_BASIC_SCRIPT, _MockQQPlatform
 
 _TINY_PNG = (
@@ -498,6 +509,312 @@ class QQGroupStageB1Tests(unittest.IsolatedAsyncioTestCase):
                     await svc.stop()
             finally:
                 await platform.stop()
+
+
+class RoomStageB2Tests(unittest.IsolatedAsyncioTestCase):
+    def test_room_config_defaults_and_validation(self) -> None:
+        cfg = RoomConfig()
+        self.assertFalse(cfg.enabled)
+        self.assertEqual(cfg.hub_url, "http://127.0.0.1:8770")
+        self.assertEqual(cfg.role, "member")
+        self.assertEqual(cfg.relay_mode, "summary")
+        self.assertEqual(cfg.context_max_bytes, 12288)
+        self.assertEqual(cfg.coalesce_window_ms, 450)
+        self.assertAlmostEqual(cfg.member_reply_probability, 0.5)
+        self.assertEqual(cfg.max_delegation_rounds, 3)
+        self.assertEqual(cfg.max_delegation_hard_cap, 12)
+        self.assertEqual(cfg.port, 8770)
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "config.yaml"
+            p.write_text(
+                "\n".join(
+                    [
+                        "room:",
+                        "  enabled: 'true'",
+                        "  hub_url: 'http://127.0.0.1:9770'",
+                        "  token: 'tok123'",
+                        "  member_id: 'neko'",
+                        "  display_name: '哈基米猫娘'",
+                        "  role: 'LEAD'",
+                        "  aliases: ['猫娘', 'Gemini']",
+                        "  group_bindings:",
+                        "    G1: 'main_room'",
+                        "  relay_mode: 'relay'",
+                        "  member_reply_probability: 0.75",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            loaded = load_config(p, dotenv_path=None)
+            r = loaded.room
+            self.assertTrue(r.enabled)
+            self.assertEqual(r.role, "lead")
+            self.assertEqual(r.relay_mode, "relay")
+            self.assertEqual(r.aliases, ["猫娘", "Gemini"])
+            self.assertEqual(r.group_bindings, {"G1": "main_room"})
+            self.assertAlmostEqual(r.member_reply_probability, 0.75)
+
+            bad = Path(td) / "bad.yaml"
+            bad.write_text("room:\n  member_reply_probability: 1.5\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_config(bad, dotenv_path=None)
+
+    def test_room_store_jsonl_recovery_validation_and_lead_changed(self) -> None:
+        for bad in ("", "../evil", "a/b", "bad room", "x" * 65):
+            with self.assertRaises(ValueError):
+                validate_room_id(bad)
+
+        with tempfile.TemporaryDirectory() as td:
+            store = RoomStore(td)
+            e1 = store.append("r1", RoomEvent(room_id="r1", kind="user", speaker_id="u1", speaker_name="U", role="user", text="hi"))
+            e2 = store.append(
+                "r1",
+                RoomEvent(
+                    room_id="r1",
+                    kind="lead_changed",
+                    speaker_id="system",
+                    speaker_name="系统",
+                    role="system",
+                    text="大肥鱼当选",
+                    meta={"new_lead_id": "fish", "new_lead_name": "大肥鱼"},
+                ),
+            )
+            self.assertEqual((e1.seq, e2.seq), (1, 2))
+            self.assertEqual(store.current_lead_id("r1"), "fish")
+
+            # Inject a truncated/corrupt trailing line and reload in a fresh RoomStore
+            with store.room_path("r1").open("a", encoding="utf-8") as fh:
+                fh.write("{corrupt json\n")
+
+            reloaded = RoomStore(td)
+            self.assertEqual(reloaded.next_seq("r1"), 3)
+            self.assertEqual(reloaded.count("r1"), 2)
+            self.assertEqual(reloaded.current_lead_id("r1"), "fish")
+            self.assertEqual([e.seq for e in reloaded.since("r1", 1)], [2])
+            self.assertEqual([e.seq for e in reloaded.tail("r1", 1)], [2])
+            self.assertEqual(reloaded.list_rooms(), ["r1"])
+
+    async def test_room_hub_soft_dedup_lead_override_and_incremental_context(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = RoomStore(td)
+            hub = RoomHub(store, context_max_bytes=260, dedup_window_seconds=4.0, coalesce_window_ms=0)
+            hub.register("r1", member_id="neko", display_name="猫娘", role="lead", group_openid="G_NEKO")
+            hub.register("r1", member_id="dragon", display_name="白龙娘", role="member", group_openid="G_DRAGON")
+            self.assertEqual(hub.resolve_lead_id("r1"), "neko")
+
+            # Cross-bot soft dedup within 4s
+            r1 = hub.ingest("r1", member_id="neko", text="今晚  吃火锅", msg_id="mn1", group_openid="G_NEKO", sender_name="E", now_monotonic=100.0)
+            r2 = hub.ingest("r1", member_id="dragon", text="今晚 吃火锅", msg_id="md1", group_openid="G_DRAGON", sender_name="E", is_mention_me=True, now_monotonic=101.5)
+            self.assertFalse(r1["merged"])
+            self.assertTrue(r2["merged"])
+            self.assertEqual(r1["turn_id"], r2["turn_id"])
+            self.assertEqual(store.count("r1"), 1)
+            turn = hub._state("r1").turns[r1["turn_id"]]
+            self.assertEqual(set(turn.tickets.keys()), {"neko", "dragon"})
+            self.assertIn("dragon", turn.explicit_mention_ids)
+
+            # Same member_id + same msg_id -> idempotent retry
+            r_dup = hub.ingest("r1", member_id="neko", text="今晚 吃火锅", msg_id="mn1", now_monotonic=102.0)
+            self.assertTrue(r_dup["merged"])
+            self.assertEqual(store.count("r1"), 1)
+
+            # Same member_id + DIFFERENT msg_id -> MUST NOT merge
+            r_again = hub.ingest("r1", member_id="neko", text="今晚 吃火锅", msg_id="mn2", now_monotonic=102.5)
+            self.assertFalse(r_again["merged"])
+            self.assertNotEqual(r_again["turn_id"], r1["turn_id"])
+            self.assertEqual(store.count("r1"), 2)
+
+            # Attachment-only fingerprint dedup across distinct bots
+            self.assertEqual(
+                compute_ingest_fingerprint("", [{"filename": "Plan.PDF", "size_bytes": 42}]),
+                compute_ingest_fingerprint("  ", [{"filename": "plan.pdf", "size": 42}]),
+            )
+            a1 = hub.ingest("r1", member_id="neko", text="", attachments=[{"filename": "a.png", "size_bytes": 99}], msg_id="ma1", now_monotonic=110.0)
+            a2 = hub.ingest("r1", member_id="dragon", text="", attachments=[{"filename": "a.png", "size_bytes": 99}], msg_id="ma2", now_monotonic=111.0)
+            self.assertTrue(a2["merged"])
+            self.assertEqual(a1["turn_id"], a2["turn_id"])
+
+            # lead_changed overrides config role when online; falls back when offline
+            store.append("r1", RoomEvent(room_id="r1", kind="lead_changed", speaker_id="sys", speaker_name="系统", role="system", text="换届", meta={"new_lead_id": "dragon"}))
+            self.assertEqual(hub.resolve_lead_id("r1"), "dragon")
+            hub.unregister("r1", member_id="dragon")
+            self.assertEqual(hub.resolve_lead_id("r1"), "neko")
+            hub.register("r1", member_id="dragon", display_name="白龙娘", role="member", last_seen_seq=0)
+            self.assertEqual(hub.resolve_lead_id("r1"), "dragon")
+
+            # Incremental context filters self / internal / silent and respects UTF-8 byte cap
+            base_seq = store.last_seq("r1")
+            hub._state("r1").members["dragon"].last_seen_seq = base_seq
+            store.append("r1", RoomEvent(room_id="r1", kind="reply", speaker_id="dragon", speaker_name="白龙娘", role="member", text="我自己说的"))
+            store.append("r1", RoomEvent(room_id="r1", kind="reply", speaker_id="neko", speaker_name="猫娘", role="lead", text="[[SKIP]]", meta={"silent": True}))
+            store.append("r1", RoomEvent(room_id="r1", kind="notice", speaker_id="neko", speaker_name="猫娘", role="system", text="内部错误", meta={"internal": True}))
+            store.append("r1", RoomEvent(room_id="r1", kind="reply", speaker_id="neko", speaker_name="猫娘", role="lead", text="超长刷屏" * 80))
+            store.append("r1", RoomEvent(room_id="r1", kind="reply", speaker_id="neko", speaker_name="猫娘", role="lead", text="最新短句！"))
+
+            ctx, upto = hub.build_incremental_context("r1", "dragon")
+            self.assertEqual(upto, store.last_seq("r1"))
+            self.assertNotIn("我自己说的", ctx)
+            self.assertNotIn("[[SKIP]]", ctx)
+            self.assertNotIn("内部错误", ctx)
+            self.assertIn("最新短句！", ctx)
+            self.assertLessEqual(len(ctx.encode("utf-8")), 260)
+            self.assertLessEqual(len(utf8_truncate("你好世界", 7).encode("utf-8")), 7)
+
+    async def test_room_http_server_auth_long_poll_and_bridge_integration(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data_dir = root / "data"
+            mock_script = root / "mock_acp.py"
+            mock_script.write_text(MOCK_ACP_BASIC_SCRIPT, encoding="utf-8")
+
+            store = RoomStore(data_dir / "rooms")
+            hub = RoomHub(store, coalesce_window_ms=0)
+            server = RoomHTTPServer(hub, host="127.0.0.1", port=0, auth_token="secret-room-tok")
+            await server.start()
+            hub_url = f"http://127.0.0.1:{server.bound_port}"
+
+            platform = _MockQQPlatform()
+            await platform.start()
+            qq_base = f"http://127.0.0.1:{platform.http_port}"
+
+            bad_client = RoomClient(hub_url, token="wrong")
+            try:
+                # /healthz works without valid auth; /status requires valid Bearer token
+                hz = await bad_client.healthz()
+                self.assertEqual(hz["status"], "ok")
+                with self.assertRaises(httpx.HTTPStatusError) as cm:
+                    await bad_client.status("main")
+                self.assertEqual(cm.exception.response.status_code, 401)
+
+                # Invalid room_id returns 400
+                raw_http = httpx.AsyncClient(base_url=hub_url, headers={"Authorization": "Bearer secret-room-tok"}, trust_env=False)
+                try:
+                    resp_bad = await raw_http.get("/v1/rooms/bad%20id/status")
+                    self.assertEqual(resp_bad.status_code, 400)
+                finally:
+                    await raw_http.aclose()
+
+                cfg = AppConfig(
+                    qq_official=QQOfficialConfig(
+                        app_id="app_neko",
+                        client_secret="sec_neko",
+                        api_base_url=qq_base,
+                        token_url=f"{qq_base}/app/getAppAccessToken",
+                        group_enabled=True,
+                        markdown_mode="text",
+                        streaming_enabled=False,
+                        inbound_media_dir=str(data_dir / "inbound"),
+                        outbound_media_dir=str(data_dir / "outbox"),
+                    ),
+                    acp_bridge=AcpBridgeConfig(
+                        workdir=str(root),
+                        prewarm_on_startup=False,
+                        mcp_enabled=False,
+                        mcp_port=0,
+                        sessions_file=str(data_dir / "acp_sessions.json"),
+                    ),
+                    arknights=ArknightsConfig(enabled=False, mock_mode=True),
+                    runtime=RuntimeConfig(data_dir=str(data_dir), screenshot_dir=str(data_dir / "shots")),
+                    room=RoomConfig(
+                        enabled=True,
+                        hub_url=hub_url,
+                        token="secret-room-tok",
+                        member_id="neko",
+                        display_name="哈基米猫娘",
+                        role="lead",
+                        group_bindings={"G_NEKO": "main"},
+                    ),
+                )
+                svc = AcpQQBridgeService(
+                    config=cfg,
+                    acp_command_override=[sys.executable, str(mock_script)],
+                    repo_dir=root,
+                )
+                # Ensure trust_env=False on RoomClient
+                rc = svc._ensure_room_client()
+                assert rc is not None
+                self.assertFalse(rc._client()._trust_env)
+
+                # Start poll loop without opening a real WS gateway reconnect loop
+                with mock.patch.object(svc.channel, "start_background"):
+                    await svc.start()
+                try:
+                    # Wait for registration
+                    for _ in range(40):
+                        st = await rc.status("main")
+                        if any(m["member_id"] == "neko" and m["online"] for m in st["members"]):
+                            break
+                        await asyncio.sleep(0.05)
+                    self.assertEqual(hub.resolve_lead_id("main"), "neko")
+
+                    # Unmentioned per-bot /model command is ignored and NOT ingested into room
+                    await svc.handle_inbound_message(
+                        OfficialQQMessage(
+                            msg_id="m_other_cmd",
+                            user_openid="M1",
+                            text="/model",
+                            chat_type="group",
+                            group_openid="G_NEKO",
+                            is_mention_me=False,
+                        )
+                    )
+                    self.assertEqual(store.count("main"), 0)
+
+                    # Send normal group message -> ingested -> polled -> ACP replies -> sent to /v2/groups/G_NEKO/messages
+                    await svc.handle_inbound_message(
+                        OfficialQQMessage(
+                            msg_id="m_hi_1",
+                            user_openid="M1",
+                            sender_name="Elaine",
+                            text="猫娘晚上好",
+                            chat_type="group",
+                            group_openid="G_NEKO",
+                            is_mention_me=False,
+                        )
+                    )
+                    for _ in range(80):
+                        if any(m["payload"].get("msg_id") == "m_hi_1" for m in platform.sent_messages):
+                            break
+                        await asyncio.sleep(0.05)
+
+                    delivered = [m for m in platform.sent_messages if m["payload"].get("msg_id") == "m_hi_1"]
+                    self.assertEqual(len(delivered), 1)
+                    self.assertEqual(delivered[0]["path"], "/v2/groups/G_NEKO/messages")
+                    self.assertIn("猫娘晚上好", delivered[0]["payload"]["content"])
+
+                    # Session key is isolated as room:main
+                    self.assertIsNotNone(svc.acp.get_conversation_id("room:main"))
+                    self.assertIsNone(svc.acp.get_conversation_id("group:G_NEKO"))
+
+                    # /room status & /room tail work
+                    st_txt = await svc._handle_quick_command(
+                        OfficialQQMessage(msg_id="m_rs", user_openid="M1", text="/room status", chat_type="group", group_openid="G_NEKO", is_mention_me=True)
+                    )
+                    assert st_txt is not None
+                    self.assertIn("共享房间：main", st_txt)
+                    self.assertIn("哈基米猫娘", st_txt)
+
+                    tail_txt = await svc._handle_quick_command(
+                        OfficialQQMessage(msg_id="m_rt", user_openid="M1", text="/room tail 5", chat_type="group", group_openid="G_NEKO", is_mention_me=True)
+                    )
+                    assert tail_txt is not None
+                    self.assertIn("猫娘晚上好", tail_txt)
+
+                    # /v1/rooms/main/control stop clears queued jobs cleanly
+                    ctrl = await rc.control("main", "stop", member_id="neko")
+                    self.assertTrue(ctrl["ok"])
+                finally:
+                    await svc.stop()
+
+                # Clean unregister on stop
+                st_after = hub.status("main")
+                neko_info = next(m for m in st_after["members"] if m["member_id"] == "neko")
+                self.assertFalse(neko_info["online"])
+            finally:
+                await bad_client.close()
+                await platform.stop()
+                await server.stop()
 
 
 if __name__ == "__main__":

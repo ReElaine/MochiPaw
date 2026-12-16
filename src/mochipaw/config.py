@@ -219,6 +219,28 @@ class PluginsConfig:
     disabled: list[str] = field(default_factory=list)
 
 
+@dataclass
+class RoomConfig:
+    enabled: bool = False
+    hub_url: str = "http://127.0.0.1:8770"
+    token: str = ""
+    member_id: str = ""
+    display_name: str = ""
+    role: str = "member"  # "lead" | "member"
+    aliases: list[str] = field(default_factory=list)
+    default_room_id: str = "default"
+    group_bindings: dict[str, str] = field(default_factory=dict)  # group_openid -> room_id
+    relay_mode: str = "summary"  # "summary" | "relay" | "off"
+    context_max_bytes: int = 12288
+    coalesce_window_ms: int = 450
+    member_reply_probability: float = 0.5
+    max_delegation_rounds: int = 3
+    max_delegation_hard_cap: int = 12
+    data_dir: str = r"data\rooms"
+    host: str = "127.0.0.1"
+    port: int = 8770
+
+
 @dataclass(init=False)
 class AppConfig:
     qq_official: QQOfficialConfig = field(default_factory=QQOfficialConfig)
@@ -227,6 +249,7 @@ class AppConfig:
     arknights: ArknightsConfig = field(default_factory=ArknightsConfig)
     runtime: RuntimeConfig = field(default_factory=RuntimeConfig)
     plugins: PluginsConfig = field(default_factory=PluginsConfig)
+    room: RoomConfig = field(default_factory=RoomConfig)
 
     def __init__(
         self,
@@ -236,6 +259,7 @@ class AppConfig:
         arknights: ArknightsConfig | None = None,
         runtime: RuntimeConfig | None = None,
         plugins: PluginsConfig | None = None,
+        room: RoomConfig | None = None,
         *,
         agy_bridge: AcpBridgeConfig | None = None,
     ) -> None:
@@ -250,6 +274,7 @@ class AppConfig:
         self.arknights = arknights if arknights is not None else ArknightsConfig()
         self.runtime = runtime if runtime is not None else RuntimeConfig()
         self.plugins = plugins if plugins is not None else PluginsConfig()
+        self.room = room if room is not None else RoomConfig()
 
     @property
     def agy_bridge(self) -> AcpBridgeConfig:
@@ -458,6 +483,48 @@ def load_config(
         if list_key in plugins_raw:
             plugins_raw[list_key] = [str(x).strip() for x in (plugins_raw[list_key] or []) if str(x).strip()]
 
+    room_raw = dict(expanded.get("room") or {})
+    if "enabled" in room_raw and room_raw["enabled"] is not None:
+        room_raw["enabled"] = _parse_bool(room_raw["enabled"])
+    for str_key in ("hub_url", "token", "member_id", "display_name", "role", "default_room_id", "relay_mode", "data_dir", "host"):
+        if str_key in room_raw and room_raw[str_key] is not None:
+            room_raw[str_key] = str(room_raw[str_key]).strip()
+    if "role" in room_raw:
+        role_val = (room_raw["role"] or "member").strip().lower() or "member"
+        if role_val not in ("lead", "member"):
+            raise ValueError(f"Unsupported room.role: {role_val!r} (expected 'lead' or 'member').")
+        room_raw["role"] = role_val
+    if "relay_mode" in room_raw:
+        rm_val = (room_raw["relay_mode"] or "summary").strip().lower() or "summary"
+        if rm_val not in ("summary", "relay", "off"):
+            raise ValueError(f"Unsupported room.relay_mode: {rm_val!r} (expected 'summary', 'relay', or 'off').")
+        room_raw["relay_mode"] = rm_val
+    if "aliases" in room_raw:
+        room_raw["aliases"] = [str(x).strip() for x in (room_raw["aliases"] or []) if str(x).strip()]
+    if "group_bindings" in room_raw:
+        if isinstance(room_raw["group_bindings"], dict):
+            room_raw["group_bindings"] = {
+                str(k).strip(): str(v).strip()
+                for k, v in room_raw["group_bindings"].items()
+                if str(k).strip() and str(v).strip()
+            }
+        else:
+            room_raw["group_bindings"] = {}
+    for int_key in (
+        "context_max_bytes",
+        "coalesce_window_ms",
+        "max_delegation_rounds",
+        "max_delegation_hard_cap",
+        "port",
+    ):
+        if int_key in room_raw and room_raw[int_key] is not None:
+            room_raw[int_key] = int(room_raw[int_key])
+    if "member_reply_probability" in room_raw and room_raw["member_reply_probability"] is not None:
+        prob = float(room_raw["member_reply_probability"])
+        if not (0.0 <= prob <= 1.0):
+            raise ValueError(f"room.member_reply_probability must be between 0.0 and 1.0, got {prob!r}.")
+        room_raw["member_reply_probability"] = prob
+
     cfg = AppConfig(
         qq_official=_construct(QQOfficialConfig, qq_raw),
         acp_bridge=_construct(AcpBridgeConfig, bridge_raw),
@@ -465,5 +532,6 @@ def load_config(
         arknights=_construct(ArknightsConfig, ark_raw),
         runtime=_construct(RuntimeConfig, runtime_raw),
         plugins=_construct(PluginsConfig, plugins_raw),
+        room=_construct(RoomConfig, room_raw),
     )
     return cfg

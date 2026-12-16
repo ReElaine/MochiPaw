@@ -38,6 +38,7 @@ if TYPE_CHECKING:
     from mochipaw.config import AppConfig
     from mochipaw.core.registry import ToolRegistry
     from mochipaw.core.task_manager import TaskManager
+    from mochipaw.room.client import RoomClient
 
 
 def _format_model_slug_hint(slug: str) -> str:
@@ -109,6 +110,8 @@ class BridgeCommandsMixin:
     _plugin_sync_override: Any
     _cli_check_override: Any
     _cli_update_override: Any
+    room_client: RoomClient | None
+    _cached_room_lead_ids: dict[str, str | None]
 
     def _is_admin_openid(self, openid: str) -> bool:
         allowed = [o.strip() for o in self.config.qq_official.allowed_openids if o and o.strip()]
@@ -732,6 +735,76 @@ class BridgeCommandsMixin:
             return "\n".join(lines)
         return out or err or f"{cli_cmd} 无返回内容。"
 
+    async def _handle_room_command(self, msg: OfficialQQMessage, arg: str) -> str:
+        rcfg = self.config.room
+        if not rcfg.enabled:
+            return "ℹ️ 当前实例未启用宿主机共享房间（请在 config.yaml 中设置 room.enabled: true）。"
+        client = self._ensure_room_client()  # type: ignore[attr-defined]
+        if client is None:
+            return "⚠️ 共享房间客户端未初始化。"
+        room_id = self._room_id_for_group(msg.group_openid) or (rcfg.default_room_id or "default")  # type: ignore[attr-defined]
+        parts = [p for p in (arg or "").strip().split() if p]
+        sub = parts[0].lower() if parts else "status"
+
+        if sub in ("status", "info", "状态"):
+            try:
+                st = await client.status(room_id)
+            except Exception as exc:
+                return f"⚠️ 无法连接 RoomHub ({rcfg.hub_url})：{exc}"
+            lead_id = st.get("lead_id")
+            if isinstance(lead_id, str) and lead_id:
+                self._cached_room_lead_ids[room_id] = lead_id
+            persisted = st.get("persisted_lead_id")
+            members = st.get("members") if isinstance(st.get("members"), list) else []
+            online_cnt = sum(1 for m in members if isinstance(m, dict) and m.get("online"))
+            lines = [
+                f"🏠 共享房间：{room_id}（{rcfg.hub_url}）",
+                f"• 现任主控：{lead_id or '无'}"
+                + (f"（持久化记录：{persisted}）" if persisted and persisted != lead_id else ""),
+                f"• 成员：{online_cnt}/{len(members)} 在线 | 历史事件：{st.get('event_count', 0)} 条（last_seq={st.get('last_seq', 0)}）",
+                f"• 活跃轮次：{st.get('active_turn_id') or '空闲'} | 待派发：{st.get('pending_jobs', 0)} | 执行中：{st.get('active_jobs', 0)}",
+            ]
+            for m in members:
+                if not isinstance(m, dict):
+                    continue
+                mid = m.get("member_id", "")
+                disp = m.get("display_name") or mid
+                dot = "🟢" if m.get("online") else "⚪"
+                role_tag = "lead" if mid == lead_id else (m.get("role") or "member")
+                lines.append(f"  {dot} {disp} ({mid}) [{role_tag}] seen={m.get('last_seen_seq', 0)}")
+            return "\n".join(lines)
+
+        if sub in ("tail", "log", "logs", "history", "记录"):
+            limit = 15
+            if len(parts) >= 2 and parts[1].isdigit():
+                limit = max(1, min(50, int(parts[1])))
+            try:
+                data = await client.events(room_id, limit=limit)
+            except Exception as exc:
+                return f"⚠️ 拉取房间 {room_id} 历史失败：{exc}"
+            events = data.get("events") if isinstance(data.get("events"), list) else []
+            if not events:
+                return f"📜 房间 {room_id} 暂无历史记录。"
+            lines = [f"📜 房间 {room_id} 最近 {len(events)} 条记录："]
+            for ev in events:
+                if not isinstance(ev, dict):
+                    continue
+                meta = ev.get("meta") if isinstance(ev.get("meta"), dict) else {}
+                if meta.get("internal"):
+                    continue
+                seq = ev.get("seq", 0)
+                kind = ev.get("kind", "")
+                speaker = ev.get("speaker_name") or ev.get("speaker_id") or kind
+                text = str(ev.get("text") or "").replace("\r", " ").replace("\n", " ").strip()
+                if meta.get("silent"):
+                    text = "（[[SKIP]] 已略过）"
+                elif len(text) > 120:
+                    text = text[:117] + "..."
+                lines.append(f"#{seq} [{speaker}] {text}")
+            return "\n".join(lines)
+
+        return "⚠️ 用法：/room status | /room tail [条数]"
+
     async def _handle_quick_command(
         self,
         msg: OfficialQQMessage,
@@ -777,8 +850,11 @@ class BridgeCommandsMixin:
                 "• /compact — 压缩当前上下文以恢复秒回速度\n"
                 "• /autocompact [on|off|now] — 设置趁热缓存自动压缩（高占用空闲自动瘦身）\n"
                 f"• /new — 开启全新 {backend_lbl} 对话（清除上下文）\n"
-                "• /help — 显示本帮助"
+                + ("• /room [status|tail N] — 查看宿主机共享房间状态与最近记录\n" if self.config.room.enabled else "")
+                + "• /help — 显示本帮助"
             )
+        if head == "/room":
+            return await self._handle_room_command(msg, rest)
         if head in ("/backend", "/agent", "切换后端"):
             return await self._handle_backend_command(sk, rest)
         if head in ("/checkupdate", "/version", "/versions", "检查更新"):
@@ -877,11 +953,24 @@ class BridgeCommandsMixin:
             aborted_acp = await self.acp.abort(sk)
             stopped_task, task_msg = await self.task_manager.cancel_task()
             self._auto_callback_counts[sk] = 0
+            room_dropped = 0
+            if is_group:
+                rid = self._room_id_for_group(msg.group_openid)  # type: ignore[attr-defined]
+                if rid:
+                    client = self._ensure_room_client()  # type: ignore[attr-defined]
+                    if client is not None:
+                        try:
+                            ctrl = await client.control(rid, "stop", member_id=self._room_member_id())  # type: ignore[attr-defined]
+                            room_dropped = int(ctrl.get("dropped_jobs") or 0)
+                        except Exception:
+                            pass
             parts_msg = []
             if stopped_task:
                 parts_msg.append(task_msg)
             if aborted_acp:
                 parts_msg.append("已中止当前运行中的对话轮次。")
+            if room_dropped > 0:
+                parts_msg.append(f"已清空共享房间 {room_dropped} 条待派发任务。")
             if not parts_msg:
                 parts_msg.append("当前没有正在运行的后台任务或推理轮次。")
             return "⏹️ " + " ".join(parts_msg)

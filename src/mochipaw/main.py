@@ -25,6 +25,7 @@ from mochipaw.core.plugin_loader import load_configured_plugins
 from mochipaw.core.registry import ToolRegistry
 from mochipaw.core.task_manager import TaskManager
 from mochipaw.mcp.server import MCPProtocolHandler, StreamableHTTPMCPServer, run_stdio_server
+from mochipaw.room import RoomHTTPServer, RoomHub, RoomStore
 
 logger = logging.getLogger(__name__)
 
@@ -103,6 +104,38 @@ async def run_mcp(
     finally:
         await task_manager.shutdown()
         await registry.shutdown_all()
+
+
+async def run_room(
+    config: AppConfig,
+    *,
+    host: str | None = None,
+    port: int | None = None,
+    token: str = "",
+) -> None:
+    rcfg = config.room
+    listen_host = (host or rcfg.host or "127.0.0.1").strip() or "127.0.0.1"
+    listen_port = int(port if port is not None else (rcfg.port or 8770))
+    effective_token = (token or rcfg.token or os.environ.get("MOCHIPAW_ROOM_TOKEN", "")).strip()
+    store = RoomStore(rcfg.data_dir or r"data\rooms")
+    hub = RoomHub(
+        store,
+        context_max_bytes=rcfg.context_max_bytes,
+        coalesce_window_ms=rcfg.coalesce_window_ms,
+        member_reply_probability=rcfg.member_reply_probability,
+        max_delegation_rounds=rcfg.max_delegation_rounds,
+        max_delegation_hard_cap=rcfg.max_delegation_hard_cap,
+        passive_reply_window_seconds=config.qq_official.group_passive_reply_window_seconds,
+    )
+    server = RoomHTTPServer(hub, host=listen_host, port=listen_port, auth_token=effective_token)
+    await server.start()
+    stop_event = asyncio.Event()
+    try:
+        await stop_event.wait()
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        pass
+    finally:
+        await server.stop()
 
 
 def disable_windows_console_quick_edit() -> bool:
@@ -350,8 +383,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "command",
-        choices=["mcp", "acp-qq", "agy-qq", "install-agy-plugin", "check"],
-        help="acp-qq (兼容别名 agy-qq): 启动常驻官方 QQ Bot + 本地 HTTP MCP + 通用 Agent 桥接 (AGY/DSH/Codex); install-agy-plugin: 安装 AGY 插件并写入 CLI MCP 权限; mcp: 启动通用 MCP Server; check: 环境自检",
+        choices=["mcp", "acp-qq", "agy-qq", "room", "install-agy-plugin", "check"],
+        help="acp-qq (兼容别名 agy-qq): 启动常驻官方 QQ Bot + 本地 HTTP MCP + 通用 Agent 桥接 (AGY/DSH/Codex); room: 启动宿主机共享群聊 Room HTTP Hub; install-agy-plugin: 安装 AGY 插件并写入 CLI MCP 权限; mcp: 启动通用 MCP Server; check: 环境自检",
     )
     parser.add_argument(
         "-c",
@@ -370,10 +403,10 @@ def main(argv: list[str] | None = None) -> int:
         default="stdio",
         help="仅用于 mcp 命令：stdio（默认，推荐本机 DSH/IDE）或 http（Streamable HTTP，适合跨机/容器接入）",
     )
-    parser.add_argument("--host", default="127.0.0.1", help="仅用于 mcp --transport http：监听地址")
-    parser.add_argument("--port", type=int, default=8765, help="仅用于 mcp --transport http：监听端口")
+    parser.add_argument("--host", default=None, help="用于 mcp --transport http（默认 127.0.0.1）或 room（默认读取 room.host）")
+    parser.add_argument("--port", type=int, default=None, help="用于 mcp --transport http（默认 8765）或 room（默认读取 room.port / 8770）")
     parser.add_argument("--path", default="/mcp", help="仅用于 mcp --transport http：MCP HTTP 路径")
-    parser.add_argument("--token", default="", help="仅用于 mcp --transport http：Bearer 鉴权 Token（也可设 MCP_AUTH_TOKEN）")
+    parser.add_argument("--token", default="", help="用于 mcp --transport http（MCP_AUTH_TOKEN）或 room（MOCHIPAW_ROOM_TOKEN）Bearer 鉴权 Token")
     parser.add_argument(
         "--plugin-mode",
         choices=["http", "stdio"],
@@ -401,16 +434,22 @@ def main(argv: list[str] | None = None) -> int:
     if not config_path.is_file():
         if args.mock and Path("config.example.yaml").is_file():
             config_path = Path("config.example.yaml")
-        elif args.command in ("mcp", "install-agy-plugin") and Path("config.example.yaml").is_file():
+        elif args.command in ("mcp", "install-agy-plugin", "room") and Path("config.example.yaml").is_file():
             config_path = Path("config.example.yaml")
 
-    config = load_config(config_path)
+    if args.command == "room" and not config_path.is_file():
+        config = AppConfig()
+    else:
+        config = load_config(config_path)
     if args.mock:
         config.arknights.mock_mode = True
     is_resident = args.command in ("acp-qq", "agy-qq")
     if is_resident:
         disable_windows_console_quick_edit()
         log_file = Path(config.runtime.data_dir) / "logs" / "mochipaw.log"
+    elif args.command == "room":
+        disable_windows_console_quick_edit()
+        log_file = Path(config.runtime.data_dir) / "logs" / "mochipaw_room.log"
     else:
         log_file = None
     _setup_logging(config.runtime.log_level, log_file=log_file)
@@ -446,13 +485,16 @@ def main(argv: list[str] | None = None) -> int:
                 stderr_log_path=stderr_log,
             )
         return asyncio.run(run_acp_qq(config, config_path=config_path))
+    if args.command == "room":
+        asyncio.run(run_room(config, host=args.host, port=args.port, token=args.token))
+        return 0
     if args.command == "mcp":
         asyncio.run(
             run_mcp(
                 config,
                 transport=args.transport,
-                host=args.host,
-                port=args.port,
+                host=args.host or "127.0.0.1",
+                port=args.port if args.port is not None else 8765,
                 path=args.path,
                 token=args.token,
             )

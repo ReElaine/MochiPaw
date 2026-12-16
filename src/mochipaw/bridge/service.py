@@ -46,6 +46,8 @@ if TYPE_CHECKING:
     from mochipaw.bridge.cli_updater import CliCheckResult, CliUpdateResult
     from mochipaw.bridge.lifecycle import GitUpdateResult
 from mochipaw.mcp.server import MCPProtocolHandler, StreamableHTTPMCPServer
+from mochipaw.room.client import RoomClient
+from mochipaw.room.models import DispatchJob
 
 logger = logging.getLogger(__name__)
 
@@ -115,6 +117,7 @@ class AcpQQBridgeService(BridgeCommandsMixin):
         cli_update_override: Callable[[str], Awaitable[CliUpdateResult]] | None = None,
         agy_brain_roots: list[Path] | None = None,
         channel: MessageChannel | None = None,
+        room_client: RoomClient | None = None,
     ) -> None:
         self.config = config
         self.config.ensure_directories()
@@ -172,6 +175,9 @@ class AcpQQBridgeService(BridgeCommandsMixin):
         self._auto_compact_last_at: dict[str, float] = {}
         self._auto_compact_last_summary: dict[str, str] = {}
         self._auto_compact_running: set[str] = set()
+        self.room_client: RoomClient | None = room_client
+        self._room_poll_tasks: list[asyncio.Task[None]] = []
+        self._cached_room_lead_ids: dict[str, str | None] = {}
 
         # Register bridge-specific QQ screenshot push tool so ACP agent can push saved screenshots anytime
         self._register_qq_bridge_tools()
@@ -299,8 +305,63 @@ class AcpQQBridgeService(BridgeCommandsMixin):
             kw["allow_active_fallback"] = allow_active_fallback
         return kw
 
+    def _room_id_for_group(self, group_openid: str | None) -> str | None:
+        if not self.config.room.enabled or not group_openid:
+            return None
+        rid = (self.config.room.group_bindings.get(group_openid) or "").strip()
+        return rid or None
+
+    def _group_openid_for_room(self, room_id: str) -> str:
+        for gid, rid in (self.config.room.group_bindings or {}).items():
+            if rid == room_id and gid:
+                return gid
+        return ""
+
+    def _room_member_id(self) -> str:
+        explicit = (self.config.room.member_id or "").strip()
+        if explicit:
+            return explicit
+        app_id = (self.config.qq_official.app_id or "").strip()
+        if app_id:
+            return f"bot_{app_id}"
+        return (self.config.acp_bridge.backend or "agent").strip() or "agent"
+
+    def _room_display_name(self) -> str:
+        return (self.config.room.display_name or "").strip() or self._room_member_id()
+
+    def _ensure_room_client(self) -> RoomClient | None:
+        if not self.config.room.enabled:
+            return None
+        if self.room_client is None:
+            self.room_client = RoomClient(
+                self.config.room.hub_url,
+                token=self.config.room.token,
+            )
+        return self.room_client
+
+    def _register_payload_for_room(self, room_id: str) -> dict[str, Any]:
+        bot_uid = str(getattr(self.channel, "_bot_user_id", "") or "").strip()
+        return {
+            "member_id": self._room_member_id(),
+            "display_name": self._room_display_name(),
+            "role": self.config.room.role,
+            "aliases": list(self.config.room.aliases or []),
+            "relay_mode": self.config.room.relay_mode,
+            "group_openid": self._group_openid_for_room(room_id),
+            "bot_user_id": bot_uid,
+        }
+
+    def _is_room_lead_candidate(self, room_id: str) -> bool:
+        cached = self._cached_room_lead_ids.get(room_id)
+        if cached:
+            return cached == self._room_member_id()
+        return (self.config.room.role or "member").strip().lower() == "lead"
+
     def _resolve_session_key(self, msg: OfficialQQMessage) -> str:
         if msg.chat_type == "group" and msg.group_openid:
+            rid = self._room_id_for_group(msg.group_openid)
+            if rid:
+                return f"room:{rid}"
             return f"group:{msg.group_openid}"
         return msg.user_openid
 
@@ -515,6 +576,30 @@ class AcpQQBridgeService(BridgeCommandsMixin):
             self.acp.set_mcp_endpoint("", "")
             mcp_desc = "disabled"
         self.channel.start_background()
+        if self.config.room.enabled:
+            client = self._ensure_room_client()
+            if client is not None:
+                room_ids: list[str] = []
+                for rid in (self.config.room.group_bindings or {}).values():
+                    clean_rid = str(rid or "").strip()
+                    if clean_rid and clean_rid not in room_ids:
+                        room_ids.append(clean_rid)
+                if not room_ids and (self.config.room.default_room_id or "").strip():
+                    room_ids.append(self.config.room.default_room_id.strip())
+                my_mid = self._room_member_id()
+                for rid in room_ids:
+                    task = asyncio.create_task(
+                        client.run_poll_loop(
+                            rid,
+                            member_id=my_mid,
+                            register_payload_factory=lambda r=rid: self._register_payload_for_room(r),
+                            on_job=self._handle_room_job,
+                            stop_event=self._shutdown_event,
+                        ),
+                        name=f"room:poll:{rid}",
+                    )
+                    self._room_poll_tasks.append(task)
+                logger.info("RoomHub polling enabled for rooms=%s as member=%s", room_ids, my_mid)
         prewarm_tasks: list[asyncio.Task[None]] = []
         if self.config.acp_bridge.prewarm_on_startup:
             targets: list[str] = []
@@ -591,6 +676,17 @@ class AcpQQBridgeService(BridgeCommandsMixin):
         logger.info("Shutting down AcpQQBridgeService...")
         self._shutdown_event.set()
         self.cancel_pending_auto_compact()
+        for task in list(self._room_poll_tasks):
+            if not task.done():
+                task.cancel()
+        if self._room_poll_tasks:
+            await asyncio.gather(*self._room_poll_tasks, return_exceptions=True)
+            self._room_poll_tasks.clear()
+        if self.room_client is not None:
+            try:
+                await self.room_client.close()
+            except Exception as exc:
+                logger.debug("Error closing room_client: %s", exc)
         await self.channel.close()
         await self.acp.shutdown()
         await self.task_manager.shutdown()
@@ -775,6 +871,53 @@ class AcpQQBridgeService(BridgeCommandsMixin):
         else:
             logger.info("QQ C2C from %s: %s (attachments=%d)", msg.user_openid, msg.text[:100], len(msg.attachment_paths))
 
+        room_id = self._room_id_for_group(group_openid)
+        if room_id is not None:
+            stripped = msg.text.strip()
+            if stripped.startswith("/"):
+                head = stripped.split(None, 1)[0].lower()
+                is_shared = head in ("/room", "/stop", "/continue")
+                if not msg.is_mention_me:
+                    if not is_shared:
+                        # Per-bot slash command targeting another bot in a shared room; never ingest as chat.
+                        return
+                    if not self._is_room_lead_candidate(room_id):
+                        if head == "/stop":
+                            self.cancel_pending_auto_compact(session_key)
+                            await self.acp.abort(session_key)
+                        return
+                quick = await self._handle_quick_command(msg, session_key=session_key)
+                if quick is not None:
+                    try:
+                        await self._send_text(msg.user_openid, quick, reply_msg_id=msg.msg_id, group_openid=group_openid)
+                    except GroupPassiveReplyExpiredError as exc:
+                        logger.warning("Quick command reply skipped (group passive reply expired) for %s: %s", session_key, exc)
+                    if self._pending_restart_trigger:
+                        self._pending_restart_trigger = False
+                        asyncio.create_task(self._finalize_restart(), name="agy-qq:trigger_restart")
+                    return
+                if not msg.is_mention_me:
+                    return
+                # Explicitly @-mentioned non-quick slash command (e.g. /compact) runs directly on this instance.
+            elif msg.is_mention_me:
+                quick = await self._handle_quick_command(msg, session_key=session_key)
+                if quick is not None:
+                    try:
+                        await self._send_text(msg.user_openid, quick, reply_msg_id=msg.msg_id, group_openid=group_openid)
+                    except GroupPassiveReplyExpiredError as exc:
+                        logger.warning("Quick command reply skipped (group passive reply expired) for %s: %s", session_key, exc)
+                    if self._pending_restart_trigger:
+                        self._pending_restart_trigger = False
+                        asyncio.create_task(self._finalize_restart(), name="agy-qq:trigger_restart")
+                    return
+            else:
+                await self._ingest_room_message(room_id, msg)
+                return
+
+            if not stripped.startswith("/"):
+                await self._ingest_room_message(room_id, msg)
+                return
+
         quick = await self._handle_quick_command(msg, session_key=session_key)
         if quick is not None:
             try:
@@ -819,6 +962,198 @@ class AcpQQBridgeService(BridgeCommandsMixin):
             group_openid=group_openid,
             session_key=session_key,
         )
+
+    async def _ingest_room_message(self, room_id: str, msg: OfficialQQMessage) -> None:
+        client = self._ensure_room_client()
+        if client is None:
+            return
+        if not msg.text and not msg.attachments and not msg.attachment_paths:
+            return
+        if msg.attachments:
+            att_meta = [
+                {"filename": a.filename, "size_bytes": a.size_bytes, "kind": a.kind}
+                for a in msg.attachments
+            ]
+        else:
+            att_meta = [
+                {"filename": str(a.get("filename") or ""), "size": a.get("size") or 0}
+                for a in msg.raw_attachments
+                if isinstance(a, dict)
+            ]
+        payload = {
+            "member_id": self._room_member_id(),
+            "text": msg.text,
+            "raw_text": msg.raw_text or msg.text,
+            "msg_id": msg.msg_id,
+            "event_id": msg.event_id,
+            "group_openid": msg.group_openid or "",
+            "sender_openid": msg.user_openid,
+            "sender_name": msg.sender_name or "群成员",
+            "is_mention_me": bool(msg.is_mention_me),
+            "mentions": list(msg.mentions or []),
+            "attachments": att_meta,
+            "attachment_notes": format_inbound_attachment_notes(msg),
+        }
+        try:
+            res = await client.ingest(room_id, payload)
+            logger.debug(
+                "Ingested group message into room=%s (merged=%s, turn_id=%s, seq=%s)",
+                room_id,
+                res.get("merged"),
+                res.get("turn_id"),
+                res.get("seq"),
+            )
+        except Exception as exc:
+            logger.warning("Failed to ingest message into RoomHub room=%s: %s", room_id, exc)
+
+    def _format_room_job_prompt(self, job: DispatchJob) -> str:
+        sections: list[str] = []
+        if job.context_text.strip():
+            sections.append(f"[群聊近期动态]\n{job.context_text.strip()}")
+        if job.prompt.strip():
+            sections.append(job.prompt.strip())
+        elif job.user_text.strip():
+            sections.append(f"[{job.sender_name or '群成员'}] {job.user_text.strip()}")
+        return "\n\n".join(sections).strip()
+
+    async def _handle_room_job(self, job: DispatchJob) -> None:
+        client = self._ensure_room_client()
+        if client is None:
+            return
+        my_mid = self._room_member_id()
+        session_key = f"room:{job.room_id}"
+        target_group = (job.group_openid or "").strip() or self._group_openid_for_room(job.room_id) or None
+
+        if job.is_lead:
+            self._cached_room_lead_ids[job.room_id] = my_mid
+
+        # Direct relay delivery job (Stage B3 relay_mode="relay") skips ACP execution entirely.
+        if job.kind == "relay":
+            relay_text = (job.relay_text or "").strip()
+            if relay_text and target_group and job.reply_msg_id:
+                try:
+                    await self._send_markdown(
+                        job.sender_openid,
+                        relay_text,
+                        reply_msg_id=job.reply_msg_id,
+                        group_openid=target_group,
+                        allow_active_fallback=False,
+                    )
+                except GroupPassiveReplyExpiredError as exc:
+                    logger.warning("Room relay send skipped (ticket expired) room=%s job=%s: %s", job.room_id, job.job_id, exc)
+                except Exception as exc:
+                    logger.warning("Room relay send failed room=%s job=%s: %s", job.room_id, job.job_id, exc)
+            try:
+                await client.reply(
+                    job.room_id,
+                    {"member_id": my_mid, "job_id": job.job_id, "turn_id": job.turn_id, "ok": True, "text": ""},
+                )
+            except Exception as exc:
+                logger.warning("Room relay ack failed room=%s job=%s: %s", job.room_id, job.job_id, exc)
+            return
+
+        full_prompt = self._format_room_job_prompt(job)
+        if not full_prompt:
+            return
+
+        self._auto_callback_counts[session_key] = 0
+        self.cancel_pending_auto_compact(session_key)
+
+        lock = self._lock_for(session_key)
+        async with lock:
+            self._active_turn_token += 1
+            my_token = self._active_turn_token
+            self._session_turn_tokens[session_key] = my_token
+            self._active_turn_openid = job.sender_openid or ""
+            self._active_turn_group_openid = target_group
+            self._turn_user_images = []
+            self._turn_explicit_image_sent = False
+            try:
+                result = await self.acp.ask(session_key, full_prompt, allow_steer=False)
+                ok = bool(result.ok) and not result.cancelled and not result.superseded
+                reply_text = (result.response or "").strip()
+                err_text = result.error or ("" if ok else f"status={result.status}")
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.exception("Room job %s failed in room=%s", job.job_id, job.room_id)
+                ok = False
+                reply_text = ""
+                err_text = f"{type(exc).__name__}: {exc}"
+            finally:
+                if self._active_turn_token == my_token:
+                    queued_images = list(self._turn_user_images)
+                    self._turn_user_images = []
+                    self._active_turn_openid = None
+                    self._active_turn_group_openid = None
+                else:
+                    queued_images = []
+
+        try:
+            resp = await client.reply(
+                job.room_id,
+                {
+                    "member_id": my_mid,
+                    "job_id": job.job_id,
+                    "turn_id": job.turn_id,
+                    "ok": ok,
+                    "text": reply_text,
+                    "error": err_text,
+                },
+            )
+        except Exception as exc:
+            logger.warning("Failed to submit room reply for job=%s room=%s: %s", job.job_id, job.room_id, exc)
+            return
+
+        new_lead = resp.get("lead_id")
+        if isinstance(new_lead, str) and new_lead:
+            self._cached_room_lead_ids[job.room_id] = new_lead
+
+        send_text = str(resp.get("send_text") if resp.get("send_text") is not None else reply_text).strip()
+        send_group = str(resp.get("group_openid") or "").strip() or target_group
+        send_msg_id = str(resp.get("reply_msg_id") or "").strip() or None
+        if resp.get("should_send") and send_text and send_group:
+            try:
+                await self._send_markdown(
+                    job.sender_openid or "",
+                    send_text,
+                    reply_msg_id=send_msg_id,
+                    group_openid=send_group,
+                    allow_active_fallback=False,
+                )
+            except GroupPassiveReplyExpiredError as exc:
+                logger.warning(
+                    "Room reply archived safely (group passive reply expired) room=%s job=%s seq=%s: %s",
+                    job.room_id,
+                    job.job_id,
+                    resp.get("seq"),
+                    exc,
+                )
+            except Exception as exc:
+                logger.warning("Room reply QQ send failed room=%s job=%s: %s", job.room_id, job.job_id, exc)
+
+        if send_group and resp.get("should_send"):
+            for idx, img in enumerate(queued_images):
+                try:
+                    ext = "png" if "png" in img.mime_type.lower() else "jpg"
+                    await self._send_image(
+                        job.sender_openid or "",
+                        img.data,
+                        filename=f"screen_{idx + 1}.{ext}",
+                        reply_msg_id=send_msg_id,
+                        group_openid=send_group,
+                        allow_active_fallback=False,
+                    )
+                except Exception as exc:
+                    logger.warning("Failed to send queued room image #%d: %s", idx + 1, exc)
+
+        if ok:
+            self._schedule_auto_compact(
+                session_key,
+                my_token,
+                reply_openid=job.sender_openid or "",
+                group_openid=send_group,
+            )
 
     async def _on_background_task_finished(self, record: TaskRecord, awaited_by_waiter: bool) -> None:
         meta_openid = str(record.metadata.get("qq_openid") or "").strip()
