@@ -154,7 +154,11 @@ class AcpQQBridgeService(BridgeCommandsMixin):
         self.channel: MessageChannel = (
             channel
             if channel is not None
-            else QQOfficialBotClient(config=config.qq_official, on_message=self._handle_qq_message)
+            else QQOfficialBotClient(
+                config=config.qq_official,
+                on_message=self._handle_qq_message,
+                on_ready=self._on_qq_ready,
+            )
         )
 
         # Active turn routing state (maps MCP side effects back to the triggering QQ user/group)
@@ -340,17 +344,44 @@ class AcpQQBridgeService(BridgeCommandsMixin):
             )
         return self.room_client
 
+    def _bound_room_ids(self) -> list[str]:
+        room_ids: list[str] = []
+        for rid in (self.config.room.group_bindings or {}).values():
+            clean_rid = str(rid or "").strip()
+            if clean_rid and clean_rid not in room_ids:
+                room_ids.append(clean_rid)
+        if not room_ids and (self.config.room.default_room_id or "").strip():
+            room_ids.append(self.config.room.default_room_id.strip())
+        return room_ids
+
     def _register_payload_for_room(self, room_id: str) -> dict[str, Any]:
         bot_uid = str(getattr(self.channel, "_bot_user_id", "") or "").strip()
+        bot_uname = str(getattr(self.channel, "_bot_username", "") or "").strip()
+        aliases = [str(a).strip() for a in (self.config.room.aliases or []) if str(a).strip()]
+        if bot_uname:
+            folded = {a.casefold() for a in aliases}
+            if bot_uname.casefold() not in folded:
+                aliases.append(bot_uname)
         return {
             "member_id": self._room_member_id(),
             "display_name": self._room_display_name(),
             "role": self.config.room.role,
-            "aliases": list(self.config.room.aliases or []),
+            "aliases": aliases,
             "relay_mode": self.config.room.relay_mode,
             "group_openid": self._group_openid_for_room(room_id),
             "bot_user_id": bot_uid,
         }
+
+    async def _on_qq_ready(self) -> None:
+        """Refresh RoomHub registration once QQ READY populates `bot_user_id` and `bot_username`."""
+        client = self._ensure_room_client()
+        if client is None:
+            return
+        for rid in self._bound_room_ids():
+            try:
+                await client.register(rid, self._register_payload_for_room(rid))
+            except Exception as exc:
+                logger.debug("Deferred RoomHub re-register after READY failed for room=%s: %s", rid, exc)
 
     def _is_room_lead_candidate(self, room_id: str) -> bool:
         cached = self._cached_room_lead_ids.get(room_id)
@@ -580,13 +611,7 @@ class AcpQQBridgeService(BridgeCommandsMixin):
         if self.config.room.enabled:
             client = self._ensure_room_client()
             if client is not None:
-                room_ids: list[str] = []
-                for rid in (self.config.room.group_bindings or {}).values():
-                    clean_rid = str(rid or "").strip()
-                    if clean_rid and clean_rid not in room_ids:
-                        room_ids.append(clean_rid)
-                if not room_ids and (self.config.room.default_room_id or "").strip():
-                    room_ids.append(self.config.room.default_room_id.strip())
+                room_ids = self._bound_room_ids()
                 my_mid = self._room_member_id()
                 for rid in room_ids:
                     def _on_lead(new_lead: str | None, r: str = rid) -> None:
@@ -1064,6 +1089,7 @@ class AcpQQBridgeService(BridgeCommandsMixin):
         # Direct relay delivery job (Stage B3 relay_mode="relay") skips ACP execution entirely.
         if job.kind == "relay":
             relay_text = (job.relay_text or "").strip()
+            relay_ok = True
             if relay_text and target_group and job.reply_msg_id:
                 try:
                     await self._send_markdown(
@@ -1074,13 +1100,15 @@ class AcpQQBridgeService(BridgeCommandsMixin):
                         allow_active_fallback=False,
                     )
                 except GroupPassiveReplyExpiredError as exc:
+                    relay_ok = False
                     logger.warning("Room relay send skipped (ticket expired) room=%s job=%s: %s", job.room_id, job.job_id, exc)
                 except Exception as exc:
+                    relay_ok = False
                     logger.warning("Room relay send failed room=%s job=%s: %s", job.room_id, job.job_id, exc)
             try:
                 await client.reply(
                     job.room_id,
-                    {"member_id": my_mid, "job_id": job.job_id, "turn_id": job.turn_id, "ok": True, "text": ""},
+                    {"member_id": my_mid, "job_id": job.job_id, "turn_id": job.turn_id, "ok": relay_ok, "text": ""},
                 )
             except Exception as exc:
                 logger.warning("Room relay ack failed room=%s job=%s: %s", job.room_id, job.job_id, exc)
@@ -1090,7 +1118,9 @@ class AcpQQBridgeService(BridgeCommandsMixin):
         if not full_prompt:
             return
 
-        is_silent_election = job.kind in ("election_speech", "election_vote") and bool(job.meta.get("silent_turn", True))
+        is_silent_election = job.kind in ("election_speech", "election_vote", "election_inauguration") and bool(
+            job.meta.get("silent_turn", True)
+        )
         if is_silent_election:
             target_group = None
 

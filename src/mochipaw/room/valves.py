@@ -174,6 +174,7 @@ def resolve_user_explicit_mentions(
 
     # 2. Structured QQ `mentions` array or raw `<@!bot_user_id>` tags
     mention_tokens: set[str] = set()
+    mention_names: set[str] = set()
     for item in raw_mentions or ():
         if not isinstance(item, dict):
             continue
@@ -181,11 +182,25 @@ def resolve_user_explicit_mentions(
             val = str(item.get(key) or "").strip()
             if val:
                 mention_tokens.add(val)
+        # QQ `GROUP_MESSAGE_CREATE` sends a per-app hashed `member_openid` as `id` (not READY's numeric bot id),
+        # so also match `username` / `member_nickname` for bot mentions without hijacking explicit human mentions.
+        bot_flag = item.get("bot")
+        is_explicit_human = (
+            bot_flag is False
+            or (isinstance(bot_flag, (int, float)) and not isinstance(bot_flag, bool) and bot_flag == 0)
+            or (isinstance(bot_flag, str) and bot_flag.strip().lower() in ("0", "false", "no"))
+        )
+        if not is_explicit_human:
+            for key in ("username", "member_nickname", "nick"):
+                name_val = str(item.get(key) or "").strip()
+                if name_val:
+                    mention_names.add(name_val.casefold())
     for member in members:
         buid = (member.bot_user_id or "").strip()
-        if not buid:
+        if buid and (buid in mention_tokens or f"<@!{buid}>" in (raw_text or "") or f"<@{buid}>" in (raw_text or "")):
+            _add(member.member_id)
             continue
-        if buid in mention_tokens or f"<@!{buid}>" in (raw_text or "") or f"<@{buid}>" in (raw_text or ""):
+        if mention_names and any(n.strip().casefold() in mention_names for n in member.all_names() if n.strip()):
             _add(member.member_id)
 
     # 3. Text `@name` / `@「name」` (strip QQ `<@!...>` tags first so raw IDs don't interfere)

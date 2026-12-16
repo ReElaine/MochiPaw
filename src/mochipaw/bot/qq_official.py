@@ -131,10 +131,12 @@ class QQOfficialBotClient:
         config: QQOfficialConfig,
         on_message: OfficialMessageHandler,
         intents: int = INTENT_GROUP_AND_C2C_EVENT,
+        on_ready: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self.config = config
         self.on_message = on_message
         self.intents = intents
+        self.on_ready = on_ready
 
         self._access_token: str = ""
         self._token_expires_at: float = 0.0
@@ -1052,15 +1054,20 @@ class QQOfficialBotClient:
 
     def _message_mentions_me(self, raw_text: str, mentions: list[dict[str, Any]]) -> bool:
         bot_id = self._bot_user_id
-        if not bot_id:
-            return False
-        if f"<@!{bot_id}>" in raw_text or f"<@{bot_id}>" in raw_text:
+        if bot_id and (f"<@!{bot_id}>" in raw_text or f"<@{bot_id}>" in raw_text):
             return True
         for item in mentions:
-            for key in ("id", "member_openid", "user_openid"):
-                val = str(item.get(key) or "").strip()
-                if val and val == bot_id:
+            # QQ `GROUP_MESSAGE_CREATE` populates `id`/`member_openid` with a per-app hashed openid
+            # rather than READY's numeric `user.id`, and provides an explicit boolean `is_you`.
+            if "is_you" in item:
+                if _is_truthy_bot_flag(item.get("is_you")):
                     return True
+                continue
+            if bot_id:
+                for key in ("id", "member_openid", "user_openid"):
+                    val = str(item.get(key) or "").strip()
+                    if val and val == bot_id:
+                        return True
         return False
 
     async def _handle_dispatch(self, event_type: str, data: dict[str, Any], event_id: str = "") -> None:
@@ -1076,6 +1083,15 @@ class QQOfficialBotClient:
                 self._bot_user_id or "-",
                 self._session_id,
             )
+            if self.on_ready is not None:
+                async def _run_on_ready() -> None:
+                    try:
+                        assert self.on_ready is not None
+                        await self.on_ready()
+                    except Exception as exc:
+                        logger.warning("QQ Official Bot on_ready callback failed: %s", exc)
+
+                asyncio.create_task(_run_on_ready(), name="qq:on_ready")
             return
         if event_type == "RESUMED":
             logger.info("QQ Official Bot session RESUMED.")

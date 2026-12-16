@@ -850,6 +850,8 @@ class BridgeCommandsMixin:
                     prefix_icon = "🎤 "
                 elif kind == "election_vote":
                     prefix_icon = "🗳️ "
+                elif kind == "election_inauguration":
+                    prefix_icon = "🎉 "
                 elif kind == "lead_changed":
                     prefix_icon = "👑 "
                 lines.append(f"#{seq} {prefix_icon}[{speaker}] {text}")

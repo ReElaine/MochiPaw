@@ -16,6 +16,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from mochipaw.room.election import (
     ElectionState,
     build_inauguration_hint,
+    build_live_inauguration_prompt,
     build_speech_prompt,
     build_vote_prompt,
     format_tally_text,
@@ -133,6 +134,7 @@ class _RoomState:
     active_jobs: dict[str, DispatchJob] = field(default_factory=dict)  # job_id -> DispatchJob
     active_election: ElectionState | None = None
     deposited_tickets: dict[str, TurnTicket] = field(default_factory=dict)  # member_id -> recent command ticket
+    pending_live_inauguration: dict[str, Any] | None = None
 
 
 class RoomHub:
@@ -515,6 +517,7 @@ class RoomHub:
                     prev.coalesce_task.cancel()
         state.active_turn_id = None
         state.active_jobs.clear()
+        state.pending_live_inauguration = None
         logger.debug("Cleared room=%s active turn (reason=%s, dropped_jobs=%d).", state.room_id, reason, cleared)
         return cleared
 
@@ -1132,10 +1135,23 @@ class RoomHub:
         summary_only = bool(job.meta.get("summary_only")) if job is not None else False
 
         if job_kind == "relay":
+            if job is not None and job.meta.get("election_result"):
+                self._maybe_dispatch_live_inauguration(
+                    state,
+                    str(job.meta.get("election_id") or ""),
+                    announcer_id=mid,
+                    relay_ok=ok,
+                )
             return {"ok": True, "accepted": True, "should_send": False, "delivery_mode": "relay_ack", "lead_id": lead_id}
 
         if job_kind in ("election_speech", "election_vote"):
             return self._handle_election_reply(state, job, mid, member, ok=ok, text=text, error=error)
+
+        if job_kind == "election_inauguration":
+            return self._handle_election_inauguration_reply(state, job, mid, member, ok=ok, text=text, error=error)
+
+        if job is None and effective_turn_id.startswith("el_"):
+            return {"ok": True, "accepted": False, "reason": "stale_election_job", "should_send": False, "lead_id": lead_id}
 
         if turn is not None and turn.cancelled:
             return {"ok": True, "accepted": False, "reason": "turn_cancelled", "should_send": False, "lead_id": lead_id}
@@ -1393,13 +1409,23 @@ class RoomHub:
         return [state.members[cid] for cid in candidate_ids if cid in state.members]
 
     def _cancel_active_election(self, state: _RoomState, *, reason: str = "stop") -> bool:
+        pending_inaug = state.pending_live_inauguration
+        state.pending_live_inauguration = None
+        if pending_inaug is not None:
+            for q in state.pending_jobs.values():
+                kept = deque(j for j in q if j.kind != "election_inauguration")
+                q.clear()
+                q.extend(kept)
+            ijid = str(pending_inaug.get("job_id") or "")
+            if ijid:
+                state.active_jobs.pop(ijid, None)
         el = state.active_election
         if el is None or el.phase in ("done", "cancelled"):
             return False
         el.phase = "cancelled"
         state.active_election = None
         for q in state.pending_jobs.values():
-            kept = deque(j for j in q if j.kind not in ("election_speech", "election_vote"))
+            kept = deque(j for j in q if j.kind not in ("election_speech", "election_vote", "election_inauguration"))
             q.clear()
             q.extend(kept)
         for jid in list(el.active_job_ids):
@@ -1508,6 +1534,7 @@ class RoomHub:
             live=is_live,
             tickets=tickets,
         )
+        state.pending_live_inauguration = None
         state.active_election = el
         names = "、".join(f"「{m.display_name}」" for m in online)
         trigger_lbl = "群主强制发起" if reason == "manual" else "定期自动触发"
@@ -1647,40 +1674,17 @@ class RoomHub:
         verb = "成功连任" if reelected else "当选新任"
         summary = f"「{winner_name}」{verb}主控！票型：{tally_text}{tie_note}"
 
-        announced_live = False
-        if el.live:
-            # Prefer winner (or member with most remaining passive ticket uses) to announce the result live
-            announcer_order = sorted(
-                eligible_pool,
-                key=lambda cid: (
-                    0 if cid == winner_id else 1,
-                    -(el.tickets[cid].uses_left if cid in el.tickets else 0),
-                ),
-            )
-            for aid in announcer_order:
-                amem = state.members.get(aid)
-                aticket = el.tickets.get(aid) or state.deposited_tickets.get(aid)
-                agroup = (aticket.group_openid if (aticket and aticket.group_openid) else (amem.group_openid if amem else ""))
-                if amem is not None and amem.online and aticket is not None and aticket.is_valid() and agroup:
-                    aticket.consume()
-                    self._enqueue_job(
-                        state,
-                        DispatchJob(
-                            job_id=f"jr_{uuid.uuid4().hex[:10]}",
-                            room_id=state.room_id,
-                            turn_id=el.election_id,
-                            member_id=aid,
-                            kind="relay",
-                            sender_openid=aticket.sender_openid,
-                            group_openid=agroup,
-                            reply_msg_id=aticket.msg_id,
-                            is_lead=(aid == winner_id),
-                            relay_text=f"👑【选举结果】{summary}",
-                            meta={"election_id": el.election_id, "election_result": True},
-                        ),
-                    )
-                    announced_live = True
-                    break
+        vote_lines: list[str] = []
+        for vid in el.candidate_ids:
+            vname = name_map.get(vid, vid)
+            tid = el.votes.get(vid)
+            note = el.vote_notes.get(vid, "")
+            if tid:
+                vote_lines.append(f"- {vname} → {name_map.get(tid, tid)}")
+            elif note == "self_vote_rejected":
+                vote_lines.append(f"- {vname} → 弃权（违规自投）")
+            else:
+                vote_lines.append(f"- {vname} → 弃权")
 
         self.store.append(
             state.room_id,
@@ -1703,16 +1707,232 @@ class RoomHub:
                     "reelected": reelected,
                     "votes": dict(el.votes),
                     "vote_notes": dict(el.vote_notes),
+                    "vote_lines": vote_lines,
                     "tally": dict(res["tally"]),
                     "tally_text": tally_text,
                     "tiebreak": bool(res["tiebreak"]),
-                    "inauguration_pending": not announced_live,
+                    "inauguration_pending": True,
                 },
             ),
         )
+
+        if el.live:
+            def _announcer_key(cid: str) -> tuple[int, int]:
+                tk = el.tickets.get(cid) or state.deposited_tickets.get(cid)
+                rem = tk.uses_left if (tk is not None and tk.is_valid()) else 0
+                # Prefer winner when it can cover both the result banner and its own inauguration (>= 2);
+                # otherwise let another member announce so the winner keeps its last ticket for the speech.
+                if cid == winner_id:
+                    return (0 if rem >= 2 else 2, -rem)
+                return (1, -rem)
+
+            announcer_order = sorted(eligible_pool, key=_announcer_key)
+            for aid in announcer_order:
+                amem = state.members.get(aid)
+                aticket = el.tickets.get(aid) or state.deposited_tickets.get(aid)
+                agroup = (aticket.group_openid if (aticket and aticket.group_openid) else (amem.group_openid if amem else ""))
+                if amem is not None and amem.online and aticket is not None and aticket.is_valid() and agroup:
+                    aticket.consume()
+                    winner_ticket = el.tickets.get(winner_id) or state.deposited_tickets.get(winner_id)
+                    state.pending_live_inauguration = {
+                        "election_id": el.election_id,
+                        "winner_id": winner_id,
+                        "ticket": winner_ticket,
+                        "dispatched": False,
+                        "job_id": "",
+                    }
+                    self._enqueue_job(
+                        state,
+                        DispatchJob(
+                            job_id=f"jr_{uuid.uuid4().hex[:10]}",
+                            room_id=state.room_id,
+                            turn_id=el.election_id,
+                            member_id=aid,
+                            kind="relay",
+                            sender_openid=aticket.sender_openid,
+                            group_openid=agroup,
+                            reply_msg_id=aticket.msg_id,
+                            is_lead=(aid == winner_id),
+                            relay_text=f"👑【选举结果】{summary}",
+                            meta={"election_id": el.election_id, "election_result": True},
+                        ),
+                    )
+                    break
+
         el.phase = "done"
         state.active_election = None
         logger.info("Room=%s election %s finished: %s", state.room_id, el.election_id, summary)
+
+    def _maybe_dispatch_live_inauguration(
+        self,
+        state: _RoomState,
+        election_id: str,
+        *,
+        announcer_id: str = "",
+        relay_ok: bool = True,
+    ) -> DispatchJob | None:
+        """Dispatch the winner's immediate live inauguration speech after the result relay acks.
+
+        If the winner is offline or has no remaining passive ticket, `inauguration_pending` stays
+        true in `RoomStore` so the speech naturally falls back to the user's next group message.
+        """
+        info = state.pending_live_inauguration
+        if not info or not election_id or info.get("election_id") != election_id or info.get("dispatched"):
+            return None
+        winner_id = str(info.get("winner_id") or "")
+        if not relay_ok and announcer_id == winner_id:
+            state.pending_live_inauguration = None
+            return None
+        inaug_ev = self.store.pending_inauguration(state.room_id)
+        if inaug_ev is None or str(inaug_ev.meta.get("election_id") or "") != election_id:
+            state.pending_live_inauguration = None
+            return None
+        if str(inaug_ev.meta.get("new_lead_id") or "").strip() != winner_id:
+            state.pending_live_inauguration = None
+            return None
+        winner = state.members.get(winner_id)
+        if winner is None or not winner.online:
+            state.pending_live_inauguration = None
+            return None
+        ticket = info.get("ticket") or state.deposited_tickets.get(winner_id)
+        group_openid = (ticket.group_openid if (ticket is not None and ticket.group_openid) else winner.group_openid)
+        if ticket is None or not ticket.is_valid() or not group_openid:
+            state.pending_live_inauguration = None
+            return None
+        meta = inaug_ev.meta or {}
+        prompt = build_live_inauguration_prompt(
+            winner,
+            prev_lead_name=str(meta.get("prev_lead_name") or meta.get("prev_lead_id") or "").strip(),
+            reelected=bool(meta.get("reelected")),
+            tally_text=str(meta.get("tally_text") or "").strip(),
+            tiebreak=bool(meta.get("tiebreak")),
+            vote_lines=[str(x) for x in (meta.get("vote_lines") or []) if str(x).strip()],
+        )
+        job = DispatchJob(
+            job_id=f"ji_{uuid.uuid4().hex[:10]}",
+            room_id=state.room_id,
+            turn_id=election_id,
+            member_id=winner_id,
+            kind="election_inauguration",
+            prompt=prompt,
+            context_text="",
+            context_upto_seq=self.store.last_seq(state.room_id),
+            sender_openid=ticket.sender_openid,
+            group_openid=group_openid,
+            reply_msg_id=ticket.msg_id,
+            may_skip=False,
+            is_lead=True,
+            meta={"election_id": election_id, "silent_turn": False},
+        )
+        info["dispatched"] = True
+        info["job_id"] = job.job_id
+        self._enqueue_job(state, job)
+        return job
+
+    def _handle_election_inauguration_reply(
+        self,
+        state: _RoomState,
+        job: DispatchJob | None,
+        member_id: str,
+        member: RoomMember | None,
+        *,
+        ok: bool,
+        text: str,
+        error: str,
+    ) -> dict[str, Any]:
+        rid = state.room_id
+        lead_id = self.resolve_lead_id(rid)
+        election_id = str(job.meta.get("election_id") or "") if job is not None else ""
+        info = state.pending_live_inauguration
+        if info is None or not election_id or info.get("election_id") != election_id:
+            return {"ok": True, "accepted": False, "reason": "stale_inauguration", "should_send": False, "lead_id": lead_id}
+        state.pending_live_inauguration = None
+        inaug_ev = self.store.pending_inauguration(rid)
+        if inaug_ev is None or str(inaug_ev.meta.get("election_id") or "") != election_id:
+            return {"ok": True, "accepted": False, "reason": "stale_inauguration", "should_send": False, "lead_id": lead_id}
+        if str(inaug_ev.meta.get("new_lead_id") or "").strip() != member_id:
+            return {"ok": True, "accepted": False, "reason": "not_winner", "should_send": False, "lead_id": lead_id}
+
+        clean = (text or "").strip()
+        if not ok or not clean:
+            logger.warning(
+                "Live inauguration failed in room=%s election=%s member=%s (ok=%s, error=%s); keeping pending fallback.",
+                rid,
+                election_id,
+                member_id,
+                ok,
+                error,
+            )
+            return {
+                "ok": True,
+                "accepted": False,
+                "reason": "error" if not ok else "empty",
+                "should_send": False,
+                "lead_id": lead_id,
+            }
+
+        ticket = info.get("ticket") or state.deposited_tickets.get(member_id)
+        group_openid = (
+            (ticket.group_openid if (ticket is not None and ticket.group_openid) else "")
+            or (member.group_openid if member is not None else "")
+        )
+        if ticket is None or not ticket.is_valid() or not group_openid:
+            logger.info(
+                "Live inauguration ticket unavailable in room=%s election=%s member=%s; keeping pending fallback.",
+                rid,
+                election_id,
+                member_id,
+            )
+            return {"ok": True, "accepted": False, "reason": "no_ticket", "should_send": False, "lead_id": lead_id}
+
+        ticket.consume()
+        disp = member.display_name if member is not None else member_id
+        ev = self.store.append(
+            rid,
+            RoomEvent(
+                room_id=rid,
+                turn_id=election_id,
+                kind="election_inauguration",
+                speaker_id=member_id,
+                speaker_name=disp,
+                role="lead",
+                text=clean,
+                meta={"election_id": election_id, "context_exclude": True},
+            ),
+        )
+        if member is not None and ev.seq > member.last_seen_seq:
+            member.last_seen_seq = ev.seq
+        self.store.append(
+            rid,
+            RoomEvent(
+                room_id=rid,
+                turn_id=election_id,
+                kind="system",
+                speaker_id="system",
+                speaker_name="选举委员会",
+                role="system",
+                text="新任主控已发表就职感言",
+                meta={
+                    "inauguration_done": True,
+                    "election_id": election_id,
+                    "live": True,
+                    "internal": True,
+                    "context_exclude": True,
+                },
+            ),
+        )
+        title = "🎉【连任感言】" if bool(inaug_ev.meta.get("reelected")) else "🎉【就职感言】"
+        return {
+            "ok": True,
+            "accepted": True,
+            "seq": ev.seq,
+            "lead_id": lead_id,
+            "should_send": True,
+            "delivery_mode": "election_live",
+            "send_text": f"{title}\n{clean}",
+            "reply_msg_id": ticket.msg_id,
+            "group_openid": group_openid,
+        }
 
     def _handle_election_member_offline(self, state: _RoomState, member_id: str) -> None:
         el = state.active_election

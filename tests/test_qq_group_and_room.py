@@ -48,6 +48,7 @@ from mochipaw.room import (
     has_need_decision_marker,
     parse_vote_target,
     plan_turn,
+    resolve_user_explicit_mentions,
     strip_need_decision_marker,
     tally_votes,
     utf8_truncate,
@@ -1477,12 +1478,237 @@ class RoomStageB4Tests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((rvd["should_send"], rvd["reply_msg_id"]), (True, "md"))
 
             self.assertEqual(hub.resolve_lead_id("main"), "dragon")
-            # Winner gets live result announcement relay job, and inauguration_pending is False since announced live
+            # Winner gets live result announcement relay job first; inauguration stays pending until relay acks
             rel = (await hub.poll("main", member_id="dragon", timeout=0.0))[0]
             self.assertEqual(rel["kind"], "relay")
             self.assertEqual(rel["reply_msg_id"], "md")
             self.assertIn("👑【选举结果】", rel["relay_text"])
+            self.assertEqual(await hub.poll("main", member_id="dragon", timeout=0.0), [])
+            self.assertIsNotNone(store.pending_inauguration("main"))
+
+            # After relay ack, winner immediately receives live `election_inauguration` job
+            await hub.submit_reply("main", member_id="dragon", job_id=rel["job_id"], text="")
+            inaug = (await hub.poll("main", member_id="dragon", timeout=0.0))[0]
+            self.assertEqual(inaug["kind"], "election_inauguration")
+            self.assertTrue(inaug["is_lead"])
+            self.assertFalse(inaug["meta"]["silent_turn"])
+            self.assertEqual(inaug["reply_msg_id"], "md")
+            self.assertIn("就职感言", inaug["prompt"])
+            ri = await hub.submit_reply("main", member_id="dragon", job_id=inaug["job_id"], text="哼，本龙实至名归！")
+            self.assertEqual((ri["should_send"], ri["reply_msg_id"], ri["group_openid"]), (True, "md", "G_D"))
+            self.assertIn("🎉【就职感言】", ri["send_text"])
             self.assertIsNone(store.pending_inauguration("main"))
+            self.assertIsNone(RoomStore(td).pending_inauguration("main"))
+            # Inauguration speech is archived with its own kind and excluded from incremental CLI context
+            self.assertTrue(any(e.kind == "election_inauguration" and "实至名归" in e.text for e in store.tail("main", 10)))
+            ctx_neko, _ = hub.build_incremental_context("main", "neko")
+            self.assertNotIn("实至名归", ctx_neko)
+
+    async def test_live_inauguration_reelection_budget_sibling_relay_and_fallback(self) -> None:
+        # 1. Initiator reelection fits exact 5-reply passive budget (1 ack + speech + vote + relay + inauguration)
+        with tempfile.TemporaryDirectory() as td:
+            store = RoomStore(td)
+            hub = RoomHub(store, coalesce_window_ms=0, shuffle_fn=lambda lst: None, pick_one=lambda leaders: "neko")
+            hub.register("main", member_id="neko", display_name="哈基米猫娘", role="lead", group_openid="G_N")
+            hub.register("main", member_id="dragon", display_name="GPT 小姐", role="member", group_openid="G_D")
+            hub.deposit_ticket("main", member_id="neko", msg_id="mn", group_openid="G_N", sender_openid="U_N", uses_left=4)
+            hub.deposit_ticket("main", member_id="dragon", msg_id="md", group_openid="G_D", sender_openid="U_D", uses_left=5)
+            hub.start_election("main", reason="manual", live=True)
+
+            sn = (await hub.poll("main", member_id="neko", timeout=0.0))[0]
+            await hub.submit_reply("main", member_id="neko", job_id=sn["job_id"], text="连任喵")
+            sd = (await hub.poll("main", member_id="dragon", timeout=0.0))[0]
+            await hub.submit_reply("main", member_id="dragon", job_id=sd["job_id"], text="本龙上")
+            vn = (await hub.poll("main", member_id="neko", timeout=0.0))[0]
+            vd = (await hub.poll("main", member_id="dragon", timeout=0.0))[0]
+            await hub.submit_reply("main", member_id="neko", job_id=vn["job_id"], text="[[VOTE:「GPT 小姐」]]")
+            await hub.submit_reply("main", member_id="dragon", job_id=vd["job_id"], text="[[VOTE:「哈基米猫娘」]]")
+
+            self.assertEqual(hub.resolve_lead_id("main"), "neko")
+            rel = (await hub.poll("main", member_id="neko", timeout=0.0))[0]
+            self.assertEqual(rel["kind"], "relay")
+            await hub.submit_reply("main", member_id="neko", job_id=rel["job_id"], text="")
+            inaug = (await hub.poll("main", member_id="neko", timeout=0.0))[0]
+            self.assertEqual(inaug["kind"], "election_inauguration")
+            ri = await hub.submit_reply("main", member_id="neko", job_id=inaug["job_id"], text="谢谢大家支持连任喵！")
+            self.assertTrue(ri["should_send"])
+            self.assertIn("🎉【连任感言】", ri["send_text"])
+            self.assertIsNone(store.pending_inauguration("main"))
+
+        # 2. Winner has only 1 ticket left after voting -> sibling announces relay so winner keeps its last ticket
+        with tempfile.TemporaryDirectory() as td:
+            store = RoomStore(td)
+            hub = RoomHub(store, coalesce_window_ms=0, shuffle_fn=lambda lst: None)
+            hub.register("main", member_id="neko", display_name="哈基米猫娘", role="lead", group_openid="G_N")
+            hub.register("main", member_id="dragon", display_name="GPT 小姐", role="member", group_openid="G_D")
+            hub.deposit_ticket("main", member_id="neko", msg_id="mn", group_openid="G_N", sender_openid="U_N", uses_left=5)
+            hub.deposit_ticket("main", member_id="dragon", msg_id="md", group_openid="G_D", sender_openid="U_D", uses_left=3)
+            hub.start_election("main", reason="manual", live=True)
+
+            sn = (await hub.poll("main", member_id="neko", timeout=0.0))[0]
+            await hub.submit_reply("main", member_id="neko", job_id=sn["job_id"], text="猫")
+            sd = (await hub.poll("main", member_id="dragon", timeout=0.0))[0]
+            await hub.submit_reply("main", member_id="dragon", job_id=sd["job_id"], text="龙")
+            vn = (await hub.poll("main", member_id="neko", timeout=0.0))[0]
+            vd = (await hub.poll("main", member_id="dragon", timeout=0.0))[0]
+            await hub.submit_reply("main", member_id="neko", job_id=vn["job_id"], text="[[VOTE:「GPT 小姐」]]")
+            await hub.submit_reply("main", member_id="dragon", job_id=vd["job_id"], text="[[VOTE:「GPT 小姐」]]")
+
+            # neko announces relay (dragon has 1 left, preserved for inauguration)
+            self.assertEqual(await hub.poll("main", member_id="dragon", timeout=0.0), [])
+            rel = (await hub.poll("main", member_id="neko", timeout=0.0))[0]
+            self.assertEqual(rel["kind"], "relay")
+            await hub.submit_reply("main", member_id="neko", job_id=rel["job_id"], text="")
+            inaug = (await hub.poll("main", member_id="dragon", timeout=0.0))[0]
+            self.assertEqual(inaug["kind"], "election_inauguration")
+            ri = await hub.submit_reply("main", member_id="dragon", job_id=inaug["job_id"], text="压线感言！")
+            self.assertTrue(ri["should_send"])
+            self.assertIsNone(store.pending_inauguration("main"))
+
+        # 3. Failure & user-interruption fallback keep inauguration pending for next user message with live wording
+        with tempfile.TemporaryDirectory() as td:
+            store = RoomStore(td)
+            hub = RoomHub(store, coalesce_window_ms=0, member_reply_probability=0.0, shuffle_fn=lambda lst: None)
+            hub.register("main", member_id="neko", display_name="哈基米猫娘", role="lead", group_openid="G_N")
+            hub.register("main", member_id="dragon", display_name="GPT 小姐", role="member", group_openid="G_D")
+            hub.deposit_ticket("main", member_id="neko", msg_id="mn", group_openid="G_N", sender_openid="U_N", uses_left=4)
+            hub.deposit_ticket("main", member_id="dragon", msg_id="md", group_openid="G_D", sender_openid="U_D", uses_left=5)
+            hub.start_election("main", reason="manual", live=True)
+
+            sn = (await hub.poll("main", member_id="neko", timeout=0.0))[0]
+            await hub.submit_reply("main", member_id="neko", job_id=sn["job_id"], text="猫")
+            sd = (await hub.poll("main", member_id="dragon", timeout=0.0))[0]
+            await hub.submit_reply("main", member_id="dragon", job_id=sd["job_id"], text="龙")
+            vn = (await hub.poll("main", member_id="neko", timeout=0.0))[0]
+            vd = (await hub.poll("main", member_id="dragon", timeout=0.0))[0]
+            await hub.submit_reply("main", member_id="neko", job_id=vn["job_id"], text="[[VOTE:「GPT 小姐」]]")
+            await hub.submit_reply("main", member_id="dragon", job_id=vd["job_id"], text="[[VOTE:「GPT 小姐」]]")
+
+            rel = (await hub.poll("main", member_id="dragon", timeout=0.0))[0]
+            await hub.submit_reply("main", member_id="dragon", job_id=rel["job_id"], text="")
+            inaug = (await hub.poll("main", member_id="dragon", timeout=0.0))[0]
+            # New user message interrupts before live inauguration replies -> stale reply ignored, next turn injects live hint
+            hub.ingest("main", member_id="dragon", text="恭喜呀", msg_id="m_next", group_openid="G_D", sender_name="E")
+            stale = await hub.submit_reply(
+                "main", member_id="dragon", job_id=inaug["job_id"], turn_id=inaug["turn_id"], text="迟到的感言"
+            )
+            self.assertFalse(stale["should_send"])
+            self.assertEqual(stale["reason"], "stale_election_job")
+            next_job = (await hub.poll("main", member_id="dragon", timeout=0.0))[0]
+            self.assertIn("现场主控选举", next_job["prompt"])
+            self.assertNotIn("后台静默", next_job["prompt"])
+            await hub.submit_reply("main", member_id="dragon", job_id=next_job["job_id"], text="谢啦，本龙上任！")
+            self.assertIsNone(store.pending_inauguration("main"))
+
+    async def test_qq_group_mention_is_you_structured_username_and_ready_reregister(self) -> None:
+        # 1. QQOfficialBotClient detects `is_you: true` even when `id`/`member_openid` is a hashed openid != READY user.id
+        received: list[OfficialQQMessage] = []
+        ready_called = asyncio.Event()
+
+        async def _on_msg(m: OfficialQQMessage) -> None:
+            received.append(m)
+
+        async def _on_ready() -> None:
+            ready_called.set()
+
+        cfg = QQOfficialConfig(app_id="a1", client_secret="s1", group_enabled=True, group_require_mention=False)
+        bot = QQOfficialBotClient(config=cfg, on_message=_on_msg, on_ready=_on_ready)
+        await bot._handle_dispatch("READY", {"session_id": "s1", "user": {"id": "13612624049942154247", "username": "Gemini"}})
+        await asyncio.wait_for(ready_called.wait(), timeout=2.0)
+
+        await bot._handle_dispatch(
+            "GROUP_MESSAGE_CREATE",
+            {
+                "id": "msg_at_me",
+                "group_openid": "G1",
+                "author": {"member_openid": "USER_1", "member_nickname": "Kanna", "bot": False},
+                "content": "<@6518378DAA509A4558CFC598E92FAE75> 说句话来",
+                "mentions": [
+                    {
+                        "bot": True,
+                        "id": "6518378DAA509A4558CFC598E92FAE75",
+                        "is_you": True,
+                        "member_nickname": "Gemini",
+                        "member_openid": "6518378DAA509A4558CFC598E92FAE75",
+                        "username": "Gemini",
+                    }
+                ],
+            },
+        )
+        await bot._handle_dispatch(
+            "GROUP_MESSAGE_CREATE",
+            {
+                "id": "msg_at_other",
+                "group_openid": "G1",
+                "author": {"member_openid": "USER_1", "member_nickname": "Kanna", "bot": False},
+                "content": "<@9999999999999999> 说句话来",
+                "mentions": [
+                    {
+                        "bot": True,
+                        "id": "9999999999999999",
+                        "is_you": False,
+                        "member_nickname": "Chatgpt",
+                        "member_openid": "9999999999999999",
+                        "username": "Chatgpt",
+                    }
+                ],
+            },
+        )
+        await asyncio.sleep(0.05)
+        by_id = {m.msg_id: m for m in received}
+        self.assertTrue(by_id["msg_at_me"].is_mention_me)
+        self.assertFalse(by_id["msg_at_other"].is_mention_me)
+        await bot.close()
+
+        # 2. RoomHub routes to @Gemini exclusively even if reported first by another bot with empty bot_user_id,
+        #    and never hijacks explicit human mentions (`bot: False`)
+        members = [
+            RoomMember(member_id="neko", display_name="哈基米猫娘", aliases=["猫娘", "Gemini"], bot_user_id=""),
+            RoomMember(member_id="dragon", display_name="GPT 小姐", aliases=["白龙娘", "Chatgpt"], bot_user_id=""),
+            RoomMember(member_id="fish", display_name="大肥鱼", aliases=["鲸鱼娘", "Deepseek"], bot_user_id=""),
+        ]
+        bot_mentions = [
+            {
+                "bot": True,
+                "id": "6518378DAA509A4558CFC598E92FAE75",
+                "is_you": False,
+                "member_nickname": "Gemini",
+                "member_openid": "6518378DAA509A4558CFC598E92FAE75",
+                "username": "Gemini",
+            }
+        ]
+        self.assertEqual(
+            resolve_user_explicit_mentions("<@6518378DAA509A4558CFC598E92FAE75> 说句话来", "说句话来", bot_mentions, set(), members),
+            ["neko"],
+        )
+        human_mentions = [{"bot": False, "id": "H1", "is_you": False, "member_nickname": "Gemini", "username": "Gemini"}]
+        self.assertEqual(
+            resolve_user_explicit_mentions("<@H1> 说句话来", "说句话来", human_mentions, set(), members),
+            [],
+        )
+
+        # End-to-end Hub routing: fish is lead, dragon reports @Gemini -> ONLY neko is dispatched (NOT fish)
+        with tempfile.TemporaryDirectory() as td:
+            hub = RoomHub(RoomStore(td), coalesce_window_ms=0, member_reply_probability=0.0)
+            hub.register("main", member_id="neko", display_name="哈基米猫娘", role="member", aliases=["Gemini"], group_openid="G_N")
+            hub.register("main", member_id="dragon", display_name="GPT 小姐", role="member", aliases=["Chatgpt"], group_openid="G_D")
+            hub.register("main", member_id="fish", display_name="大肥鱼", role="lead", aliases=["Deepseek"], group_openid="G_F")
+            hub.ingest(
+                "main",
+                member_id="dragon",
+                text="说句话来",
+                raw_text="<@6518378DAA509A4558CFC598E92FAE75> 说句话来",
+                msg_id="md1",
+                group_openid="G_D",
+                sender_name="Kanna",
+                is_mention_me=False,
+                mentions=bot_mentions,
+            )
+            self.assertEqual(await hub.poll("main", member_id="fish", timeout=0.0), [])
+            self.assertEqual(await hub.poll("main", member_id="dragon", timeout=0.0), [])
+            nj = await hub.poll("main", member_id="neko", timeout=0.0)
+            self.assertEqual(len(nj), 1)
+            self.assertEqual(nj[0]["kind"], "user")
 
 
 if __name__ == "__main__":

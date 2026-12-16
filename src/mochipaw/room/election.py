@@ -151,9 +151,43 @@ def build_vote_prompt(
     return "\n".join(lines)
 
 
+def build_live_inauguration_prompt(
+    winner: RoomMember,
+    *,
+    prev_lead_name: str,
+    reelected: bool,
+    tally_text: str,
+    tiebreak: bool = False,
+    vote_lines: Sequence[str] = (),
+) -> str:
+    outcome = "成功连任群聊主控（lead）" if reelected else "当选为新任群聊主控（lead）"
+    speech_kind = "连任感言" if reelected else "就职感言"
+    detail_parts: list[str] = []
+    if prev_lead_name and not reelected:
+        detail_parts.append(f"前任主控：{prev_lead_name}")
+    if tally_text:
+        detail_parts.append(f"票型：{tally_text}" + ("（平票抽签决胜）" if tiebreak else ""))
+    lines = [
+        f"[主控选举 · 现场{speech_kind}]",
+        f"恭喜「{winner.display_name}」，你刚刚在 QQ 群现场直播主控选举中{outcome}！",
+    ]
+    if detail_parts:
+        lines.append(" | ".join(detail_parts))
+    if vote_lines:
+        lines.append("\n投票去向：")
+        lines.extend(str(item) for item in vote_lines if str(item).strip())
+    lines.append(
+        "\n你的发言会直接用你的头像发到群里给大家看。"
+        f"请用符合你人设的轻松口吻发表 2~3 句简短的{speech_kind}（可以感谢投票的伙伴、顺便调侃对手或前任、立个小 flag；"
+        "不要输出 [[VOTE:...]] 或 [[SKIP]]）。"
+    )
+    return "\n".join(lines)
+
+
 def build_inauguration_hint(lead_event: RoomEvent) -> str:
     meta = lead_event.meta or {}
     reelected = bool(meta.get("reelected"))
+    is_live = bool(meta.get("live"))
     prev_name = str(meta.get("prev_lead_name") or meta.get("prev_lead_id") or "").strip()
     tally_text = str(meta.get("tally_text") or "").strip()
     tiebreak = bool(meta.get("tiebreak"))
@@ -163,14 +197,16 @@ def build_inauguration_hint(lead_event: RoomEvent) -> str:
     if tally_text:
         detail_parts.append(f"票型：{tally_text}" + ("，平票抽签决胜" if tiebreak else ""))
     detail = f"（{'；'.join(detail_parts)}）" if detail_parts else ""
-    if reelected:
+    speech_kind = "连任感言" if reelected else "就职感言"
+    outcome = "成功连任主控" if reelected else "当选为新任主控"
+    if is_live:
         return (
-            f"[选举结果通知] 你刚刚在宿主机后台静默任期选举中成功连任主控{detail}！"
-            "请先用 1~2 句符合你人设的连任感言顺带告诉用户（可提示发送 /room tail 20 围观完整竞选辩论），再正常回复下面用户的消息。"
+            f"[选举结果通知] 你刚刚在 QQ 群现场主控选举中{outcome}{detail}！"
+            f"请先用 1~2 句符合你人设的{speech_kind}回应大家，再正常回复下面用户的消息。"
         )
     return (
-        f"[选举结果通知] 你刚刚在宿主机后台静默任期选举中当选为新任主控{detail}！"
-        "请先用 1~2 句符合你人设的就职感言顺带告诉用户（可提示发送 /room tail 20 围观完整竞选辩论），再正常回复下面用户的消息。"
+        f"[选举结果通知] 你刚刚在宿主机后台静默任期选举中{outcome}{detail}！"
+        f"请先用 1~2 句符合你人设的{speech_kind}顺带告诉用户（可提示发送 /room tail 20 围观完整竞选辩论），再正常回复下面用户的消息。"
     )
 
 
