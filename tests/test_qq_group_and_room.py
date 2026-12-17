@@ -1644,7 +1644,7 @@ class RoomStageB4Tests(unittest.IsolatedAsyncioTestCase):
 
         cfg = QQOfficialConfig(app_id="a1", client_secret="s1", group_enabled=True, group_require_mention=False)
         bot = QQOfficialBotClient(config=cfg, on_message=_on_msg, on_ready=_on_ready)
-        await bot._handle_dispatch("READY", {"session_id": "s1", "user": {"id": "13612624049942154247", "username": "Gemini"}})
+        await bot._handle_dispatch("READY", {"session_id": "s1", "user": {"id": "10000000000000000001", "username": "Gemini"}})
         await asyncio.wait_for(ready_called.wait(), timeout=2.0)
 
         await bot._handle_dispatch(
@@ -1652,15 +1652,15 @@ class RoomStageB4Tests(unittest.IsolatedAsyncioTestCase):
             {
                 "id": "msg_at_me",
                 "group_openid": "G1",
-                "author": {"member_openid": "USER_1", "member_nickname": "Kanna", "bot": False},
-                "content": "<@6518378DAA509A4558CFC598E92FAE75> 说句话来",
+                "author": {"member_openid": "USER_1", "member_nickname": "Alice", "bot": False},
+                "content": "<@AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA> 说句话来",
                 "mentions": [
                     {
                         "bot": True,
-                        "id": "6518378DAA509A4558CFC598E92FAE75",
+                        "id": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                         "is_you": True,
                         "member_nickname": "Gemini",
-                        "member_openid": "6518378DAA509A4558CFC598E92FAE75",
+                        "member_openid": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                         "username": "Gemini",
                     }
                 ],
@@ -1671,7 +1671,7 @@ class RoomStageB4Tests(unittest.IsolatedAsyncioTestCase):
             {
                 "id": "msg_at_other",
                 "group_openid": "G1",
-                "author": {"member_openid": "USER_1", "member_nickname": "Kanna", "bot": False},
+                "author": {"member_openid": "USER_1", "member_nickname": "Alice", "bot": False},
                 "content": "<@9999999999999999> 说句话来",
                 "mentions": [
                     {
@@ -1701,15 +1701,15 @@ class RoomStageB4Tests(unittest.IsolatedAsyncioTestCase):
         bot_mentions = [
             {
                 "bot": True,
-                "id": "6518378DAA509A4558CFC598E92FAE75",
+                "id": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                 "is_you": False,
                 "member_nickname": "Gemini",
-                "member_openid": "6518378DAA509A4558CFC598E92FAE75",
+                "member_openid": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                 "username": "Gemini",
             }
         ]
         self.assertEqual(
-            resolve_user_explicit_mentions("<@6518378DAA509A4558CFC598E92FAE75> 说句话来", "说句话来", bot_mentions, set(), members),
+            resolve_user_explicit_mentions("<@AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA> 说句话来", "说句话来", bot_mentions, set(), members),
             ["neko"],
         )
         human_mentions = [{"bot": False, "id": "H1", "is_you": False, "member_nickname": "Gemini", "username": "Gemini"}]
@@ -1728,10 +1728,10 @@ class RoomStageB4Tests(unittest.IsolatedAsyncioTestCase):
                 "main",
                 member_id="dragon",
                 text="说句话来",
-                raw_text="<@6518378DAA509A4558CFC598E92FAE75> 说句话来",
+                raw_text="<@AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA> 说句话来",
                 msg_id="md1",
                 group_openid="G_D",
-                sender_name="Kanna",
+                sender_name="Alice",
                 is_mention_me=False,
                 mentions=bot_mentions,
             )

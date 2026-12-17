@@ -29,7 +29,7 @@ class QQInboundAndWatchdogTests(unittest.IsolatedAsyncioTestCase):
     async def test_inbound_filename_sanitization_and_classification(self) -> None:
         self.assertEqual(sanitize_inbound_filename("../../etc/基建换班.json"), ("基建换班", ".json"))
         self.assertEqual(sanitize_inbound_filename(r"..\..\Windows\win.ini"), ("win", ".ini"))
-        self.assertEqual(sanitize_inbound_filename(r"C:\Users\kanna\plan<1>:?.YAML"), ("plan_1", ".yaml"))
+        self.assertEqual(sanitize_inbound_filename(r"C:\Users\alice\plan<1>:?.YAML"), ("plan_1", ".yaml"))
         self.assertEqual(sanitize_inbound_filename("CON.txt"), ("_CON", ".txt"))
         self.assertEqual(sanitize_inbound_filename("../../.."), ("", ""))
         self.assertEqual(sanitize_inbound_filename(".env"), ("env", ""))
