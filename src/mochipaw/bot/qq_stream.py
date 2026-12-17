@@ -76,6 +76,9 @@ class C2CStreamSession:
             return incoming
         if incoming.startswith(self.last_sent_text):
             return incoming
+        trimmed = incoming.strip()
+        if trimmed and self.last_sent_text.rstrip().endswith(trimmed):
+            return self.last_sent_text
         lcp = _longest_common_prefix_len(self.last_sent_text, incoming)
         extra = incoming[lcp:]
         return self.last_sent_text + extra
@@ -129,7 +132,11 @@ class C2CStreamSession:
         if final_text and final_text.strip() and not self.failed:
             cleaned = final_text.strip()
             if self.sent_chunk_count > 0:
-                self.pending_text = self._align_prefix(cleaned)
+                buffered = self._align_prefix(self.pending_text) if self.pending_text else self.last_sent_text
+                if buffered.rstrip().endswith(cleaned) and not cleaned.startswith(self.last_sent_text):
+                    self.pending_text = buffered
+                else:
+                    self.pending_text = self._align_prefix(cleaned)
             elif not self.pending_text:
                 self.pending_text = cleaned
 

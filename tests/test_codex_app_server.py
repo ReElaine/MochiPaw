@@ -515,6 +515,163 @@ for raw in sys.stdin:
             finally:
                 await runner.shutdown()
 
+    async def test_codex_commentary_websearch_and_final_answer_do_not_duplicate_in_c2c_stream(self) -> None:
+        from mochipaw.bot.qq_stream import C2CStreamSession
+
+        mock_codex_commentary = r'''
+import json, sys, threading, time
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=True) + "\n")
+    sys.stdout.flush()
+
+def run_turn(turn_id, text):
+    emit({"method": "turn/started", "params": {"threadId": "th-cm-1", "turn": {"id": turn_id, "status": "inProgress"}}})
+    if "partial" in text:
+        emit({"method": "item/started", "params": {"threadId": "th-cm-1", "turnId": turn_id, "item": {"type": "agentMessage", "id": "m-1", "phase": "partial_answer"}}})
+        emit({"method": "item/agentMessage/delta", "params": {"threadId": "th-cm-1", "turnId": turn_id, "itemId": "m-1", "delta": "第一条。"}})
+        emit({"method": "item/completed", "params": {"threadId": "th-cm-1", "turnId": turn_id, "item": {"type": "agentMessage", "id": "m-1", "text": "第一条。", "phase": "partial_answer"}}})
+        emit({"method": "item/started", "params": {"threadId": "th-cm-1", "turnId": turn_id, "item": {"type": "agentMessage", "id": "m-2", "phase": "final_answer"}}})
+        emit({"method": "item/agentMessage/delta", "params": {"threadId": "th-cm-1", "turnId": turn_id, "itemId": "m-2", "delta": "第二条。"}})
+        emit({"method": "item/completed", "params": {"threadId": "th-cm-1", "turnId": turn_id, "item": {"type": "agentMessage", "id": "m-2", "text": "第二条。", "phase": "final_answer"}}})
+    elif "only-commentary" in text:
+        emit({"method": "item/started", "params": {"threadId": "th-cm-1", "turnId": turn_id, "item": {"type": "agentMessage", "id": "oc-1", "phase": "commentary"}}})
+        emit({"method": "item/agentMessage/delta", "params": {"threadId": "th-cm-1", "turnId": turn_id, "itemId": "oc-1", "delta": "仅有的补充说明。"}})
+        emit({"method": "item/completed", "params": {"threadId": "th-cm-1", "turnId": turn_id, "item": {"type": "agentMessage", "id": "oc-1", "text": "仅有的补充说明。", "phase": "commentary"}}})
+    else:
+        emit({"method": "item/started", "params": {"threadId": "th-cm-1", "turnId": turn_id, "item": {"type": "agentMessage", "id": "c-1", "phase": "commentary"}}})
+        emit({"method": "item/agentMessage/delta", "params": {"threadId": "th-cm-1", "turnId": turn_id, "itemId": "c-1", "delta": "我查一下。"}})
+        emit({"method": "item/completed", "params": {"threadId": "th-cm-1", "turnId": turn_id, "item": {"type": "agentMessage", "id": "c-1", "text": "我查一下。", "phase": "commentary"}}})
+        emit({"method": "item/started", "params": {"threadId": "th-cm-1", "turnId": turn_id, "item": {"type": "webSearch", "id": "ws-1", "query": "test"}}})
+        time.sleep(0.05)
+        emit({"method": "item/completed", "params": {"threadId": "th-cm-1", "turnId": turn_id, "item": {"type": "webSearch", "id": "ws-1", "query": "test"}}})
+        emit({"method": "item/started", "params": {"threadId": "th-cm-1", "turnId": turn_id, "item": {"type": "agentMessage", "id": "f-1", "phase": "final_answer"}}})
+        emit({"method": "item/agentMessage/delta", "params": {"threadId": "th-cm-1", "turnId": turn_id, "itemId": "f-1", "delta": "最终结论"}})
+        emit({"method": "item/agentMessage/delta", "params": {"threadId": "th-cm-1", "turnId": turn_id, "itemId": "f-1", "delta": "在这里。"}})
+        emit({"method": "item/completed", "params": {"threadId": "th-cm-1", "turnId": turn_id, "item": {"type": "agentMessage", "id": "f-1", "text": "最终结论在这里。", "phase": "final_answer"}}})
+    emit({"method": "turn/completed", "params": {"threadId": "th-cm-1", "turn": {"id": turn_id, "status": "completed"}}})
+
+seq = 0
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    rid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        emit({"id": rid, "result": {"userAgent": "codex-test"}})
+    elif method == "model/list":
+        emit({"id": rid, "result": {"data": [{"model": "gpt-5.5", "displayName": "GPT-5.5", "isDefault": True}]}})
+    elif method == "thread/start":
+        emit({"id": rid, "result": {"thread": {"id": "th-cm-1"}}})
+    elif method == "turn/start":
+        seq += 1
+        tid = f"turn-{seq}"
+        txt = ((params.get("input") or [{}])[0]).get("text", "")
+        emit({"id": rid, "result": {"turn": {"id": tid, "status": "inProgress"}}})
+        threading.Thread(target=run_turn, args=(tid, txt), daemon=True).start()
+'''
+
+        class _StubQQClient:
+            def __init__(self) -> None:
+                self.frames: list[dict[str, object]] = []
+                self._stream_messages_supported: bool | None = None
+                self._seq = 0
+
+            def _next_msg_seq(self, _msg_id: str) -> int:
+                self._seq += 1
+                return self._seq
+
+            async def _post_api(self, _path: str, req: dict[str, object]) -> dict[str, object]:
+                self.frames.append(dict(req))
+                return {"id": "sm_1"}
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            script = root / "mock_codex_commentary.py"
+            script.write_text(mock_codex_commentary, encoding="utf-8")
+            cfg = AcpBridgeConfig(
+                backend="codex",
+                workdir=str(root),
+                idle_timeout_seconds=-1,
+                prewarm_on_startup=False,
+                sessions_file=str(root / "data" / "acp_sessions.json"),
+            )
+            runner = AcpRunner(cfg, command_overrides_by_backend={"codex": [sys.executable, str(script)]})
+            try:
+                # 1. Streaming C2C: commentary is suppressed; only final_answer streams once
+                client = _StubQQClient()
+                stream = C2CStreamSession(client, "U_CM", msg_id="m_1", throttle_ms=300)  # type: ignore[arg-type]
+                steps: list[str] = []
+
+                async def _on_text(_delta: str, full: str) -> None:
+                    await stream.update(full)
+
+                res_stream = await runner.ask(
+                    "U_CM",
+                    "查一下",
+                    on_step=lambda s: _async_append(steps, str(s.get("tool_name"))),
+                    on_text=_on_text,
+                )
+                await asyncio.sleep(0)
+                delivered = await stream.complete(res_stream.response)
+                self.assertTrue(delivered)
+                self.assertIn("web_search", steps)
+                self.assertEqual(res_stream.response, "最终结论在这里。")
+                for fr in client.frames:
+                    self.assertNotIn("我查一下", str(fr["content_raw"]))
+                done_frames = [f for f in client.frames if f["input_state"] == 10]
+                self.assertEqual(len(done_frames), 1)
+                self.assertEqual(done_frames[0]["content_raw"], "最终结论在这里。")
+                self.assertEqual(str(done_frames[0]["content_raw"]).count("最终结论在这里。"), 1)
+
+                # 2. Non-streaming (e.g. group chat): also returns strictly final_answer
+                res_plain = await runner.ask("U_CM", "查一下")
+                self.assertEqual(res_plain.response, "最终结论在这里。")
+
+                # 3. Commentary-only completed turn: suppressed during stream, safely returned as fallback
+                seen_oc: list[str] = []
+                res_oc = await runner.ask("U_CM", "only-commentary", on_text=lambda d, _f: _async_append(seen_oc, d))
+                await asyncio.sleep(0)
+                self.assertEqual(seen_oc, [])
+                self.assertEqual(res_oc.response, "仅有的补充说明。")
+
+                # 4. partial_answer + final_answer without tool: separated with \n\n and never duplicated
+                client_pt = _StubQQClient()
+                stream_pt = C2CStreamSession(client_pt, "U_CM", msg_id="m_2", throttle_ms=300)  # type: ignore[arg-type]
+
+                async def _on_text_pt(_delta: str, full: str) -> None:
+                    await stream_pt.update(full)
+
+                res_pt = await runner.ask("U_CM", "partial", on_text=_on_text_pt)
+                await asyncio.sleep(0)
+                await stream_pt.complete(res_pt.response)
+                self.assertEqual(client_pt.frames[-1]["content_raw"], "第一条。\n\n第二条。")
+
+                # 5. C2CStreamSession defense-in-depth when caller passes only the final suffix
+                client_def = _StubQQClient()
+                stream_def = C2CStreamSession(client_def, "U_CM", msg_id="m_3", throttle_ms=5000)  # type: ignore[arg-type]
+                await stream_def.update("我查下。\n\n我查完了。")
+                await stream_def.complete("我查完了。")
+                self.assertEqual(client_def.frames[-1]["content_raw"], "我查下。\n\n我查完了。")
+
+                client_buf = _StubQQClient()
+                stream_buf = C2CStreamSession(client_buf, "U_CM", msg_id="m_4", throttle_ms=5000)  # type: ignore[arg-type]
+                await stream_buf.update("我查下。")
+                await stream_buf.update("我查下。\n\n最终答案")
+                await stream_buf.complete("最终答案")
+                self.assertEqual(client_buf.frames[-1]["content_raw"], "我查下。\n\n最终答案")
+
+                client_norm = _StubQQClient()
+                stream_norm = C2CStreamSession(client_norm, "U_CM", msg_id="m_5", throttle_ms=5000)  # type: ignore[arg-type]
+                await stream_norm.update("你好")
+                await stream_norm.complete("你好世界")
+                self.assertEqual(client_norm.frames[-1]["content_raw"], "你好世界")
+            finally:
+                await runner.shutdown()
+
 
 async def _async_append(target: list[str], value: str) -> None:
     target.append(value)

@@ -480,6 +480,8 @@ class _CodexCallerHandle:
     text_parts: list[str] = field(default_factory=list)
     tool_names: list[str] = field(default_factory=list)
     final_answer: str = ""
+    commentary_fallback: str = ""
+    streamed_to_callback: bool = False
     superseded: bool = False
     done_event: asyncio.Event = field(default_factory=asyncio.Event)
 
@@ -490,6 +492,8 @@ class _CodexTurnState:
     turn_id: str = ""
     started_event: asyncio.Event = field(default_factory=asyncio.Event)
     item_streamed: dict[str, int] = field(default_factory=dict)
+    suppressed_item_ids: set[str] = field(default_factory=set)
+    last_agent_item_id: str = ""
     saw_tool_since_last_text: bool = False
     final_status: str = ""
     error_message: str = ""
@@ -600,6 +604,7 @@ class _LiveCodexAppServerProcess(JsonRpcStdioProcess):
         turn.saw_tool_since_last_text = False
         handle.text_parts.append(delta)
         if handle.on_text is not None and not handle.superseded:
+            handle.streamed_to_callback = True
             full_so_far = "".join(handle.text_parts)
 
             async def _run_text(cb: TextCallback, d: str, full: str) -> None:
@@ -662,6 +667,13 @@ class _LiveCodexAppServerProcess(JsonRpcStdioProcess):
             item_id = str(params.get("itemId") or "__default__").strip() or "__default__"
             delta = params.get("delta")
             if isinstance(delta, str) and delta:
+                turn.touch()
+                if item_id in turn.suppressed_item_ids:
+                    turn.item_streamed[item_id] = turn.item_streamed.get(item_id, 0) + len(delta)
+                    return
+                if turn.last_agent_item_id and turn.last_agent_item_id != item_id and handle.text_parts:
+                    turn.saw_tool_since_last_text = True
+                turn.last_agent_item_id = item_id
                 turn.item_streamed[item_id] = turn.item_streamed.get(item_id, 0) + len(delta)
                 self._emit_text(turn, handle, delta)
             return
@@ -680,31 +692,62 @@ class _LiveCodexAppServerProcess(JsonRpcStdioProcess):
                 self._emit_step(handle, display or "mcpToolCall", status=str(item.get("status") or ""))
                 return
 
-            if itype == "commandExecution":
+            if itype in (
+                "commandExecution",
+                "fileChange",
+                "webSearch",
+                "dynamicToolCall",
+                "collabAgentToolCall",
+                "imageView",
+                "imageGeneration",
+            ):
                 if handle.text_parts:
                     turn.saw_tool_since_last_text = True
-                self._emit_step(handle, "shell", status=str(item.get("status") or ""))
+                labels = {
+                    "commandExecution": "shell",
+                    "fileChange": "file_change",
+                    "webSearch": "web_search",
+                    "imageView": "image_view",
+                    "imageGeneration": "image_generation",
+                }
+                display = labels.get(itype) or str(item.get("tool") or itype).strip() or itype
+                self._emit_step(handle, display, status=str(item.get("status") or ""))
                 return
 
-            if itype == "fileChange":
-                if handle.text_parts:
-                    turn.saw_tool_since_last_text = True
-                self._emit_step(handle, "file_change", status=str(item.get("status") or ""))
+            if method == "item/started" and itype == "agentMessage":
+                item_id = str(item.get("id") or "").strip()
+                phase = str(item.get("phase") or "").strip().lower()
+                if item_id and phase == "commentary":
+                    turn.suppressed_item_ids.add(item_id)
+                elif item_id:
+                    turn.suppressed_item_ids.discard(item_id)
                 return
 
             if method == "item/completed" and itype == "agentMessage":
                 item_id = str(item.get("id") or "__default__").strip() or "__default__"
+                phase = str(item.get("phase") or "").strip().lower()
                 full_item_text = item.get("text")
+                if phase == "commentary" or item_id in turn.suppressed_item_ids:
+                    turn.suppressed_item_ids.discard(item_id)
+                    if isinstance(full_item_text, str):
+                        turn.item_streamed[item_id] = len(full_item_text)
+                        if full_item_text.strip():
+                            handle.commentary_fallback = full_item_text.strip()
+                    return
                 if isinstance(full_item_text, str):
                     already = turn.item_streamed.get(item_id, 0)
                     if already <= len(full_item_text):
                         suffix = full_item_text[already:]
                         if suffix:
+                            if turn.last_agent_item_id and turn.last_agent_item_id != item_id and handle.text_parts:
+                                turn.saw_tool_since_last_text = True
+                            turn.last_agent_item_id = item_id
                             turn.item_streamed[item_id] = len(full_item_text)
                             self._emit_text(turn, handle, suffix)
                     else:
                         turn.item_streamed[item_id] = len(full_item_text)
                         if not handle.text_parts and full_item_text:
+                            turn.last_agent_item_id = item_id
                             self._emit_text(turn, handle, full_item_text)
                     if item.get("phase") == "final_answer" and full_item_text.strip():
                         handle.final_answer = full_item_text.strip()
@@ -919,8 +962,19 @@ class _LiveCodexAppServerProcess(JsonRpcStdioProcess):
                 "superseded": True,
                 "cancelled": False,
             }
-        final_text = (handle.final_answer or "".join(handle.text_parts)).strip()
+        streamed_text = "".join(handle.text_parts).strip()
         st = (turn.final_status or "completed").lower()
+        if handle.final_answer:
+            if handle.streamed_to_callback and streamed_text and streamed_text.endswith(handle.final_answer):
+                final_text = streamed_text
+            else:
+                final_text = handle.final_answer
+        elif streamed_text:
+            final_text = streamed_text
+        elif st == "completed":
+            final_text = handle.commentary_fallback
+        else:
+            final_text = ""
         if st == "interrupted":
             return {
                 "conversation_id": self.conversation_id,
@@ -998,6 +1052,7 @@ class _LiveCodexAppServerProcess(JsonRpcStdioProcess):
                     prev.done_event.set()
                     new_handle = _CodexCallerHandle(on_step=on_step, on_text=on_text)
                     turn.current_handle = new_handle
+                    turn.last_agent_item_id = ""
                     turn.saw_tool_since_last_text = False
                     turn.touch()
                     logger.info("Steered active Codex turn %s on thread %s.", turn.turn_id, self.conversation_id[:12])
