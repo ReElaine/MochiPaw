@@ -188,6 +188,8 @@ acp_bridge:
   max_auto_callbacks: 8
   # 会话持久化文件（自动兼容并迁入旧版 data\agy_sessions.json，且按后端与人设自动隔离会话）
   sessions_file: "data\\acp_sessions.json"
+  # 可选：所有激活人设共用的公共提示词文件（自动追加在具体人设之后，仅在会话初始化/恢复时注入一次）
+  persona_common: "personas\\common.md"
   # 按模型家族/关键词自动切换人设提示词（支持 AGY 私有 systemPrompt、DSH --patch personaPrefix 与 Codex developerInstructions 注入）
   personas:
     gemini: "personas\\gemini.md"

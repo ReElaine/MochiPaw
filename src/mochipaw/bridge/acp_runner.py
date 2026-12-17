@@ -409,10 +409,31 @@ class AcpRunner:
         if not body:
             return matched_key, matched_key, ""
 
+        common_body = ""
+        raw_common = str(getattr(self.config, "persona_common", "") or "").strip()
+        if raw_common:
+            cp = Path(raw_common)
+            if not cp.is_absolute():
+                workdir_base = Path(self.config.workdir).resolve() if self.config.workdir else Path.cwd().resolve()
+                cand_w = workdir_base / cp
+                cand_sib = p.parent / cp
+                if cand_w.is_file():
+                    cp = cand_w
+                elif cand_sib.is_file():
+                    cp = cand_sib
+            if cp.is_file():
+                try:
+                    common_body = cp.read_text(encoding="utf-8-sig").strip()
+                except Exception as exc:
+                    logger.warning("Failed to read common persona file %s: %s", cp, exc)
+            else:
+                logger.warning("Configured common persona file not found: %s", cp)
+
         display = self._extract_persona_name(body, matched_key)
+        combined = f"{body}\n\n{common_body}" if common_body else body
         prompt_text = (
             "【当前激活角色设定（最高优先级，请严格以此角色身份与语言风格回复，不要混用其他角色设定或口癖）】\n"
-            f"{body}"
+            f"{combined}"
         )
         return matched_key, display, prompt_text
 

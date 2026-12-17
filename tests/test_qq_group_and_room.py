@@ -1349,15 +1349,46 @@ class RoomStageB4Tests(unittest.IsolatedAsyncioTestCase):
 
     async def test_command_isolation_admin_gate_and_deepseek_persona_file(self) -> None:
         repo_root = Path(__file__).resolve().parent.parent
+        common_persona = repo_root / "personas" / "common.md"
+        gpt_persona = repo_root / "personas" / "codex.md"
+        gem_persona = repo_root / "personas" / "gemini.md"
         ds_persona = repo_root / "personas" / "deepseek.md"
-        self.assertTrue(ds_persona.is_file())
-        self.assertIn("鲸鱼娘", ds_persona.read_text(encoding="utf-8"))
+        for pf in (common_persona, gpt_persona, gem_persona, ds_persona):
+            self.assertTrue(pf.is_file(), f"missing persona file: {pf}")
+        self.assertIn("你在和熟悉的网友聊天", common_persona.read_text(encoding="utf-8"))
+        self.assertIn("贴吧老用户气质", ds_persona.read_text(encoding="utf-8"))
         ex_cfg = load_config(repo_root / "config.example.yaml", dotenv_path=None)
+        self.assertEqual(ex_cfg.acp_bridge.persona_common, r"personas\common.md")
         self.assertEqual(ex_cfg.acp_bridge.personas.get("deepseek"), r"personas\deepseek.md")
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             data_dir = root / "data"
+            from mochipaw.bridge.acp_runner import AcpRunner
+
+            isolated_ws = data_dir / "ws"
+            isolated_ws.mkdir(parents=True, exist_ok=True)
+            runner = AcpRunner(
+                AcpBridgeConfig(
+                    backend="dsh",
+                    workdir=str(isolated_ws),
+                    sessions_file=str(data_dir / "s_p.json"),
+                    persona_common=str(common_persona),
+                    personas={"deepseek": str(ds_persona), "codex": str(gpt_persona), "gemini": str(gem_persona)},
+                )
+            )
+            pkey, disp, prompt_txt = runner.resolve_persona("u1", backend="dsh")
+            self.assertEqual((pkey, disp), ("deepseek", "DSH"))
+            self.assertIn("贴吧老用户气质", prompt_txt)
+            self.assertIn("不使用 emoji、颜文字", prompt_txt)
+            _, disp_gpt, prompt_gpt = runner.resolve_persona("u1", backend="codex")
+            self.assertEqual(disp_gpt, "GPT")
+            self.assertIn("递台阶", prompt_gpt)
+            self.assertIn("你在和熟悉的网友聊天", prompt_gpt)
+            _, disp_gem, prompt_gem = runner.resolve_persona("u1", backend="agy")
+            self.assertEqual(disp_gem, "Gemini")
+            self.assertIn("乐子人属性", prompt_gem)
+            self.assertIn("你在和熟悉的网友聊天", prompt_gem)
             store = RoomStore(data_dir / "rooms")
             hub = RoomHub(store, coalesce_window_ms=0)
             server = RoomHTTPServer(hub, host="127.0.0.1", port=0)

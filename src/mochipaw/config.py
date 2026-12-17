@@ -198,6 +198,7 @@ class AcpBridgeConfig:
     reverse_wakeup_enabled: bool = True
     max_auto_callbacks: int = 8
     sessions_file: str = r"data\acp_sessions.json"
+    persona_common: str = ""  # Optional shared prompt file appended to every active persona (e.g. "personas/common.md")
     personas: dict[str, str] = field(default_factory=dict)  # e.g. {"gemini": "personas/gemini.md", "claude": "personas/claude.md"}
 
 
@@ -376,6 +377,7 @@ def load_config(
         "model",
         "effort",
         "mode",
+        "persona_common",
     ):
         if key in bridge_raw and bridge_raw[key] is not None:
             bridge_raw[key] = str(bridge_raw[key]).strip()
