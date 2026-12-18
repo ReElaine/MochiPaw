@@ -33,6 +33,7 @@ from mochipaw.config import (
 from mochipaw.core.task_manager import TaskRecord, TaskStatus
 from mochipaw.core.types import SessionContext
 from mochipaw.room import (
+    DELEGATE_MARKER,
     NEED_DECISION_MARKER,
     NEED_DECISION_NOTICE,
     SKIP_MARKER,
@@ -45,10 +46,13 @@ from mochipaw.room import (
     compute_ingest_fingerprint,
     draw_waiting_order,
     extract_mentioned_member_ids,
+    has_delegate_marker,
+    has_everyone_mention,
     has_need_decision_marker,
     parse_vote_target,
     plan_turn,
     resolve_user_explicit_mentions,
+    strip_delegate_marker,
     strip_need_decision_marker,
     tally_votes,
     utf8_truncate,
@@ -72,7 +76,9 @@ class QQGroupStageB1Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(default_cfg.allowed_group_admin_openids, [])
         self.assertFalse(default_cfg.group_require_mention)
         self.assertFalse(default_cfg.group_allow_active_fallback)
-        self.assertEqual(default_cfg.group_passive_reply_window_seconds, 280)
+        self.assertEqual(default_cfg.group_passive_reply_window_seconds, 3500)
+        self.assertEqual(default_cfg.passive_reply_window_seconds, 3500)
+        self.assertFalse(RoomConfig().allow_active_fallback)
 
         with tempfile.TemporaryDirectory() as td:
             cfg_path = Path(td) / "config.yaml"
@@ -1023,8 +1029,14 @@ class RoomStageB3Tests(unittest.IsolatedAsyncioTestCase):
             hub.ingest("r1", member_id="fish", text="排查一下", msg_id="mf", group_openid="G_F", sender_name="E")
 
             nj = (await hub.poll("r1", member_id="neko", timeout=0.0))[0]
-            # Lead delegates to queued dragon (takeover) AND eliminated fish (force wake)
-            await hub.submit_reply("r1", member_id="neko", job_id=nj["job_id"], text="请 @「白龙娘」 查日志，请 @大肥鱼 复核配置")
+            # Lead formally delegates with [[DELEGATE]] to queued dragon (takeover) AND eliminated fish (force wake)
+            n_del = await hub.submit_reply(
+                "r1",
+                member_id="neko",
+                job_id=nj["job_id"],
+                text=f"请 @「白龙娘」 查日志，请 @大肥鱼 复核配置\n{DELEGATE_MARKER}",
+            )
+            self.assertNotIn(DELEGATE_MARKER, n_del["send_text"])
 
             dj = await hub.poll("r1", member_id="dragon", timeout=0.0)
             fj = await hub.poll("r1", member_id="fish", timeout=0.0)
@@ -1071,7 +1083,13 @@ class RoomStageB3Tests(unittest.IsolatedAsyncioTestCase):
             # Rounds 1, 2, 3 execute automatically
             for r in (1, 2, 3):
                 nj = (await hub.poll("r1", member_id="neko", timeout=0.0))[0]
-                n_res = await hub.submit_reply("r1", member_id="neko", job_id=nj["job_id"], text=f"第{r}轮 @白龙娘")
+                n_res = await hub.submit_reply(
+                    "r1",
+                    member_id="neko",
+                    job_id=nj["job_id"],
+                    text=f"第{r}轮 @白龙娘\n{DELEGATE_MARKER}",
+                )
+                self.assertNotIn(DELEGATE_MARKER, n_res["send_text"])
                 self.assertNotIn("/continue", n_res["send_text"])
                 dj = (await hub.poll("r1", member_id="dragon", timeout=0.0))[0]
                 self.assertEqual(dj["delegation_round"], r)
@@ -1079,7 +1097,13 @@ class RoomStageB3Tests(unittest.IsolatedAsyncioTestCase):
 
             # Round 4 hits default budget 3 -> paused with /continue hint
             nj4 = (await hub.poll("r1", member_id="neko", timeout=0.0))[0]
-            n_res4 = await hub.submit_reply("r1", member_id="neko", job_id=nj4["job_id"], text="第4轮 @白龙娘")
+            n_res4 = await hub.submit_reply(
+                "r1",
+                member_id="neko",
+                job_id=nj4["job_id"],
+                text=f"第4轮 @白龙娘\n{DELEGATE_MARKER}",
+            )
+            self.assertNotIn(DELEGATE_MARKER, n_res4["send_text"])
             self.assertIn("/continue", n_res4["send_text"])
             self.assertTrue(hub.status("r1")["paused_delegation"])
             self.assertEqual(await hub.poll("r1", member_id="dragon", timeout=0.0), [])
@@ -1093,14 +1117,24 @@ class RoomStageB3Tests(unittest.IsolatedAsyncioTestCase):
             await hub.submit_reply("r1", member_id="dragon", job_id=dj4["job_id"], text="完成4")
 
             nj5 = (await hub.poll("r1", member_id="neko", timeout=0.0))[0]
-            await hub.submit_reply("r1", member_id="neko", job_id=nj5["job_id"], text="第5轮 @白龙娘")
+            await hub.submit_reply(
+                "r1",
+                member_id="neko",
+                job_id=nj5["job_id"],
+                text=f"第5轮 @白龙娘\n{DELEGATE_MARKER}",
+            )
             dj5 = (await hub.poll("r1", member_id="dragon", timeout=0.0))[0]
             self.assertEqual(dj5["delegation_round"], 5)
             await hub.submit_reply("r1", member_id="dragon", job_id=dj5["job_id"], text="完成5")
 
             # Round 6 hits hard cap 5 -> permanently stopped, no /continue
             nj6 = (await hub.poll("r1", member_id="neko", timeout=0.0))[0]
-            n_res6 = await hub.submit_reply("r1", member_id="neko", job_id=nj6["job_id"], text="第6轮 @白龙娘")
+            n_res6 = await hub.submit_reply(
+                "r1",
+                member_id="neko",
+                job_id=nj6["job_id"],
+                text=f"第6轮 @白龙娘\n{DELEGATE_MARKER}",
+            )
             self.assertIn("硬上限", n_res6["send_text"])
             self.assertFalse(hub.status("r1")["paused_delegation"])
             self.assertFalse(hub.control("r1", action="continue")["ok"])
@@ -1122,7 +1156,12 @@ class RoomStageB3Tests(unittest.IsolatedAsyncioTestCase):
             # Only neko receives a msg_id ticket (e.g. group @ only or others' tickets expired)
             hub.ingest("r1", member_id="neko", text="汇总", msg_id="mn", group_openid="G_N", sender_name="E")
             nj = (await hub.poll("r1", member_id="neko", timeout=0.0))[0]
-            await hub.submit_reply("r1", member_id="neko", job_id=nj["job_id"], text="@白龙娘 @大肥鱼 @隐身 各报一句")
+            await hub.submit_reply(
+                "r1",
+                member_id="neko",
+                job_id=nj["job_id"],
+                text=f"@白龙娘 @大肥鱼 @隐身 各报一句\n{DELEGATE_MARKER}",
+            )
 
             dj = (await hub.poll("r1", member_id="dragon", timeout=0.0))[0]
             fj = (await hub.poll("r1", member_id="fish", timeout=0.0))[0]
@@ -1235,6 +1274,9 @@ class RoomStageB3Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(example_cfg.room.relay_mode, "summary")
         self.assertAlmostEqual(example_cfg.room.member_reply_probability, 0.5)
         self.assertEqual(example_cfg.room.port, 8770)
+        self.assertEqual(example_cfg.room.max_peer_hops, 6)
+        self.assertEqual(example_cfg.room.max_peer_hops_hard_cap, 12)
+        self.assertEqual(example_cfg.room.max_peer_mentions_per_member, 2)
 
 
 class RoomStageB4Tests(unittest.IsolatedAsyncioTestCase):
@@ -1740,6 +1782,676 @@ class RoomStageB4Tests(unittest.IsolatedAsyncioTestCase):
             nj = await hub.poll("main", member_id="neko", timeout=0.0)
             self.assertEqual(len(nj), 1)
             self.assertEqual(nj[0]["kind"], "user")
+
+    async def test_group_active_fallback_unlocked_in_client_room_hub_and_service(self) -> None:
+        from mochipaw.room.models import DispatchJob
+
+        # 1. QQOfficialBotClient with group_allow_active_fallback=True:
+        #    passive-first, active fallback on expired/missing/40054005, and NO wasted active retry on 11253 markdown denial.
+        platform = _MockQQPlatform(allow_stream_messages=False)
+        await platform.start()
+        try:
+            base_url = f"http://127.0.0.1:{platform.http_port}"
+
+            async def _noop(_m: OfficialQQMessage) -> None:
+                return None
+
+            cfg_active = QQOfficialConfig(
+                app_id="app_act",
+                client_secret="sec_act",
+                api_base_url=base_url,
+                token_url=f"{base_url}/app/getAppAccessToken",
+                markdown_mode="auto",
+                group_enabled=True,
+                group_allow_active_fallback=True,
+                group_passive_reply_window_seconds=3500,
+            )
+            client = QQOfficialBotClient(cfg_active, on_message=_noop)
+            try:
+                # Missing ticket -> active group message (no msg_id)
+                await client.send_c2c_text("M1", "active no ticket", group_openid="G_ACT")
+                self.assertEqual(platform.sent_messages[-1]["path"], "/v2/groups/G_ACT/messages")
+                self.assertNotIn("msg_id", platform.sent_messages[-1]["payload"])
+
+                # Valid passive ticket -> prefers passive msg_id
+                client._last_inbound_msg["group:G_ACT"] = ("grp_valid", time.monotonic())
+                await client.send_c2c_text("M1", "passive first", group_openid="G_ACT")
+                self.assertEqual(platform.sent_messages[-1]["payload"].get("msg_id"), "grp_valid")
+
+                # Expired passive ticket -> active fallback
+                client._last_inbound_msg["group:G_ACT"] = ("grp_old", time.monotonic() - 4000)
+                await client.send_c2c_text("M1", "expired fallback", group_openid="G_ACT")
+                self.assertNotIn("msg_id", platform.sent_messages[-1]["payload"])
+
+                # Server-rejected passive (40054005) -> retries as active
+                platform.fail_passive_once = True
+                platform._failed_passive_already = False
+                client._last_inbound_msg["group:G_ACT"] = ("grp_rej", time.monotonic())
+                await client.send_c2c_text("M1", "retry active", group_openid="G_ACT")
+                self.assertNotIn("msg_id", platform.sent_messages[-1]["payload"])
+
+                # 11253 native markdown denial with valid passive ticket -> falls back to PASSIVE plain text (no active msg_type=2 retry)
+                client._last_inbound_msg["group:G_ACT"] = ("grp_md", time.monotonic())
+                orig_post_api = client._post_api
+                md_calls: list[dict[str, Any]] = []
+
+                async def _post_api_md_denied(path: str, payload: dict[str, Any]) -> dict[str, Any]:
+                    if payload.get("msg_type") == 2:
+                        md_calls.append(dict(payload))
+                        req = httpx.Request("POST", f"{base_url}{path}")
+                        resp = httpx.Response(403, text='{"code": 11253, "message": "privilege denied"}', request=req)
+                        raise httpx.HTTPStatusError("11253 privilege", request=req, response=resp)
+                    return await orig_post_api(path, payload)
+
+                with mock.patch.object(client, "_post_api", side_effect=_post_api_md_denied):
+                    fmt = await client.send_c2c_markdown("M1", "短句测试", group_openid="G_ACT")
+                self.assertEqual(fmt, "text")
+                self.assertEqual(len(md_calls), 1)
+                self.assertEqual(md_calls[0].get("msg_id"), "grp_md")
+                self.assertEqual(platform.sent_messages[-1]["payload"].get("msg_id"), "grp_md")
+            finally:
+                await client.close()
+
+            # 2. RoomHub + AcpQQBridgeService with group_allow_active_fallback=True sends active group replies & relays
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                data_dir = root / "data"
+                store = RoomStore(data_dir / "rooms")
+                hub = RoomHub(store, coalesce_window_ms=0, member_reply_probability=1.0)
+                server = RoomHTTPServer(hub, host="127.0.0.1", port=0)
+                await server.start()
+                hub_url = f"http://127.0.0.1:{server.bound_port}"
+                try:
+                    cfg = AppConfig(
+                        qq_official=QQOfficialConfig(
+                            app_id="app_act2",
+                            client_secret="sec_act2",
+                            api_base_url=base_url,
+                            token_url=f"{base_url}/app/getAppAccessToken",
+                            markdown_mode="text",
+                            group_enabled=True,
+                            group_allow_active_fallback=True,
+                            inbound_media_dir=str(data_dir / "in"),
+                            outbound_media_dir=str(data_dir / "out"),
+                        ),
+                        acp_bridge=AcpBridgeConfig(workdir=str(root), prewarm_on_startup=False, mcp_enabled=False, sessions_file=str(data_dir / "s.json")),
+                        arknights=ArknightsConfig(enabled=False, mock_mode=True),
+                        runtime=RuntimeConfig(data_dir=str(data_dir), screenshot_dir=str(data_dir / "shots")),
+                        room=RoomConfig(enabled=True, hub_url=hub_url, member_id="neko", display_name="Gemini", role="lead", group_bindings={"G_ROOM": "main"}),
+                    )
+                    svc = AcpQQBridgeService(config=cfg, repo_dir=root)
+                    try:
+                        # Bot registers allow_active_fallback=True into RoomHub
+                        payload = svc._register_payload_for_room("main")
+                        self.assertTrue(payload["allow_active_fallback"])
+                        rclient = svc._ensure_room_client()
+                        assert rclient is not None
+                        await rclient.register("main", payload)
+                        self.assertTrue(hub._state("main").members["neko"].allow_active_fallback)
+
+                        # Turn with NO passive ticket still delivers via active group message
+                        hub.ingest("main", member_id="neko", text="hello", msg_id="", group_openid="G_ROOM", sender_name="Kanna")
+                        raw_job = (await hub.poll("main", member_id="neko", timeout=0.0))[0]
+                        sent_before = len(platform.sent_messages)
+                        fake_res = mock.Mock(ok=True, cancelled=False, superseded=False, response="主动群消息成功", error="", status="end_turn")
+                        with mock.patch.object(svc.acp, "ask", return_value=fake_res):
+                            await svc._handle_room_job(DispatchJob.from_dict(raw_job))
+                        self.assertEqual(len(platform.sent_messages), sent_before + 1)
+                        self.assertEqual(platform.sent_messages[-1]["path"], "/v2/groups/G_ROOM/messages")
+                        self.assertNotIn("msg_id", platform.sent_messages[-1]["payload"])
+                        self.assertIn("主动群消息成功", platform.sent_messages[-1]["payload"]["content"])
+
+                        # Relay job with empty reply_msg_id delivers actively when group_allow_active_fallback=True
+                        sent_before_relay = len(platform.sent_messages)
+                        await svc._handle_room_job(
+                            DispatchJob(
+                                job_id="j_rel_act",
+                                room_id="main",
+                                turn_id="t_act",
+                                member_id="neko",
+                                kind="relay",
+                                group_openid="G_ROOM",
+                                reply_msg_id="",
+                                relay_text="👑【选举结果】主动播报",
+                                is_lead=True,
+                            )
+                        )
+                        self.assertEqual(len(platform.sent_messages), sent_before_relay + 1)
+                        self.assertNotIn("msg_id", platform.sent_messages[-1]["payload"])
+                        self.assertIn("主动播报", platform.sent_messages[-1]["payload"]["content"])
+                    finally:
+                        await svc.stop()
+                finally:
+                    await server.stop()
+        finally:
+            await platform.stop()
+
+        # 3. Live election with ZERO passive tickets succeeds end-to-end when members allow active fallback
+        with tempfile.TemporaryDirectory() as td:
+            hub = RoomHub(
+                RoomStore(td),
+                coalesce_window_ms=0,
+                election_enabled=True,
+                election_allow_self_vote=False,
+                shuffle_fn=lambda arr: None,
+            )
+            hub.register("main", member_id="neko", display_name="Gemini", role="lead", group_openid="G_N", allow_active_fallback=True)
+            hub.register("main", member_id="dragon", display_name="Chatgpt", role="member", group_openid="G_D", allow_active_fallback=True)
+            started = hub.start_election("main", reason="manual_active_test", live=True)
+            self.assertTrue(started["ok"])
+            self.assertTrue(started["live"])
+
+            # Speeches stream live with delivery_mode=election_live_active and empty reply_msg_id
+            j1 = (await hub.poll("main", member_id="neko", timeout=0.0))[0]
+            r1 = await hub.submit_reply("main", member_id="neko", job_id=j1["job_id"], turn_id=j1["turn_id"], text="猫娘拉票")
+            self.assertTrue(r1["should_send"])
+            self.assertEqual(r1["delivery_mode"], "election_live_active")
+            self.assertEqual(r1["reply_msg_id"], "")
+
+            j2 = (await hub.poll("main", member_id="dragon", timeout=0.0))[0]
+            r2 = await hub.submit_reply("main", member_id="dragon", job_id=j2["job_id"], turn_id=j2["turn_id"], text="白龙拉票")
+            self.assertTrue(r2["should_send"])
+            self.assertEqual(r2["delivery_mode"], "election_live_active")
+
+            # Votes stream live actively
+            v1 = (await hub.poll("main", member_id="neko", timeout=0.0))[0]
+            rv1 = await hub.submit_reply("main", member_id="neko", job_id=v1["job_id"], turn_id=v1["turn_id"], text="[[VOTE:dragon]]\n投白龙")
+            self.assertTrue(rv1["should_send"])
+            self.assertEqual(rv1["delivery_mode"], "election_live_active")
+
+            v2 = (await hub.poll("main", member_id="dragon", timeout=0.0))[0]
+            rv2 = await hub.submit_reply("main", member_id="dragon", job_id=v2["job_id"], turn_id=v2["turn_id"], text="[[VOTE:neko]]\n投猫娘")
+            self.assertTrue(rv2["should_send"])
+
+            # Tiebreak/winner announces result via active relay (reply_msg_id="") and then gives live active inauguration
+            winner_id = hub.resolve_lead_id("main")
+            assert winner_id in ("neko", "dragon")
+            relay_jobs = await hub.poll("main", member_id=winner_id, timeout=0.0)
+            self.assertEqual(len(relay_jobs), 1)
+            self.assertEqual(relay_jobs[0]["kind"], "relay")
+            self.assertEqual(relay_jobs[0]["reply_msg_id"], "")
+            await hub.submit_reply("main", member_id=winner_id, job_id=relay_jobs[0]["job_id"], turn_id=relay_jobs[0]["turn_id"], ok=True, text="")
+
+            inaug_jobs = await hub.poll("main", member_id=winner_id, timeout=0.0)
+            self.assertEqual(len(inaug_jobs), 1)
+            self.assertEqual(inaug_jobs[0]["kind"], "election_inauguration")
+            self.assertEqual(inaug_jobs[0]["reply_msg_id"], "")
+            r_in = await hub.submit_reply("main", member_id=winner_id, job_id=inaug_jobs[0]["job_id"], turn_id=inaug_jobs[0]["turn_id"], ok=True, text="谢谢大家！")
+            self.assertTrue(r_in["should_send"])
+            self.assertEqual(r_in["delivery_mode"], "election_live_active")
+            self.assertEqual(r_in["reply_msg_id"], "")
+            self.assertIsNone(hub.store.pending_inauguration("main"))
+
+    async def test_mid_sentence_mention_dedup_lead_gate_order_timestamps_and_per_member_attachments(self) -> None:
+        import re as _re
+
+        # 1. Mid/trailing per-app <@HASH> tags merge into a single turn, clean text, and keep exclusive routing
+        with tempfile.TemporaryDirectory() as td:
+            store = RoomStore(td)
+            hub = RoomHub(store, coalesce_window_ms=40, member_reply_probability=1.0, lead_release_grace_seconds=0.0)
+            hub.register("main", member_id="neko", display_name="Gemini", role="member", group_openid="G_N")
+            hub.register("main", member_id="dragon", display_name="Chatgpt", role="lead", group_openid="G_D")
+            hub.register("main", member_id="fish", display_name="Deepseek", role="member", group_openid="G_F")
+
+            r1 = hub.ingest(
+                "main",
+                member_id="fish",
+                text="你为什么要保护一个菜比<@14CC78C71FA5E57D31B241431FAD631D>",
+                raw_text="你为什么要保护一个菜比<@14CC78C71FA5E57D31B241431FAD631D> ",
+                msg_id="mf_1",
+                group_openid="G_F",
+                sender_name="Kanna",
+                is_mention_me=True,
+                mentions=[{"bot": True, "id": "14CC78C71FA5E57D31B241431FAD631D", "username": "Deepseek"}],
+            )
+            r2 = hub.ingest(
+                "main",
+                member_id="neko",
+                text="你为什么要保护一个菜比<@F94D531AECF953DB3B8CB2B1858D1238>",
+                raw_text="你为什么要保护一个菜比<@F94D531AECF953DB3B8CB2B1858D1238> ",
+                msg_id="mn_1",
+                group_openid="G_N",
+                sender_name="Kanna",
+                is_mention_me=False,
+                mentions=[{"bot": True, "id": "F94D531AECF953DB3B8CB2B1858D1238", "username": "Deepseek"}],
+            )
+            r3 = hub.ingest(
+                "main",
+                member_id="dragon",
+                text="你为什么要保护一个菜比<@A40A1655A5885E154F59ABFC077F0738>",
+                raw_text="你为什么要保护一个菜比<@A40A1655A5885E154F59ABFC077F0738> ",
+                msg_id="md_1",
+                group_openid="G_D",
+                sender_name="Kanna",
+                is_mention_me=False,
+                mentions=[{"bot": True, "id": "A40A1655A5885E154F59ABFC077F0738", "username": "Deepseek"}],
+            )
+            self.assertFalse(r1["merged"])
+            self.assertTrue(r2["merged"])
+            self.assertTrue(r3["merged"])
+            self.assertEqual(r1["turn_id"], r2["turn_id"])
+            self.assertEqual(r1["turn_id"], r3["turn_id"])
+
+            await asyncio.sleep(0.08)
+            user_evs = [e for e in store.tail("main", 10) if e.kind == "user"]
+            self.assertEqual(len(user_evs), 1)
+            self.assertEqual(user_evs[0].text, "你为什么要保护一个菜比 @Deepseek")
+            self.assertNotIn("<@", user_evs[0].text)
+
+            self.assertEqual(await hub.poll("main", member_id="dragon", timeout=0.0), [])
+            self.assertEqual(await hub.poll("main", member_id="neko", timeout=0.0), [])
+            fj = await hub.poll("main", member_id="fish", timeout=0.0)
+            self.assertEqual(len(fj), 1)
+            self.assertRegex(fj[0]["prompt"], r"\[\d{2}-\d{2} \d{2}:\d{2} Kanna\] 你为什么要保护一个菜比 @Deepseek")
+
+            # Explicit human mention whose username happens to match a bot name must NOT become @Gemini
+            hub.ingest(
+                "main",
+                member_id="dragon",
+                text="问一下<@HUMAN_123> 怎么看",
+                raw_text="问一下<@HUMAN_123> 怎么看",
+                msg_id="md_h",
+                group_openid="G_D",
+                sender_name="Kanna",
+                mentions=[{"bot": False, "id": "HUMAN_123", "username": "Gemini"}],
+            )
+            await asyncio.sleep(0.08)
+            h_ev = [e for e in store.tail("main", 10) if e.kind == "user"][-1]
+            self.assertEqual(h_ev.text, "问一下 怎么看")
+            self.assertNotIn("@Gemini", h_ev.text)
+            hub.shutdown()
+
+        # 2. Lead-first gate holds store.append until lead settles, keeps mutual next-turn visibility,
+        #    uses natural @Name guidance, and avoids ghost replies when cancelled mid-wait.
+        with tempfile.TemporaryDirectory() as td:
+            store = RoomStore(td)
+            hub = RoomHub(
+                store,
+                coalesce_window_ms=0,
+                member_reply_probability=1.0,
+                lead_release_grace_seconds=0.0,
+                draw_order=lambda _ids: [],  # all non-lead members are immediate
+            )
+            hub.register("main", member_id="dragon", display_name="Chatgpt", role="lead", group_openid="G_D")
+            hub.register("main", member_id="fish", display_name="Deepseek", role="member", group_openid="G_F")
+
+            hub.ingest("main", member_id="dragon", text="聊聊早饭", msg_id="md1", group_openid="G_D", sender_name="Kanna")
+            hub.ingest("main", member_id="fish", text="聊聊早饭", msg_id="mf1", group_openid="G_F", sender_name="Kanna")
+            dj = (await hub.poll("main", member_id="dragon", timeout=0.0))[0]
+            fj = (await hub.poll("main", member_id="fish", timeout=0.0))[0]
+            self.assertIn("@Deepseek", dj["prompt"])
+            self.assertNotIn("@「", dj["prompt"])
+
+            # fish finishes BEFORE lead -> must NOT append to store while blocked at gate
+            f_task = asyncio.create_task(hub.submit_reply("main", member_id="fish", job_id=fj["job_id"], text="鱼先想好了豆浆油条"))
+            await asyncio.sleep(0.03)
+            self.assertFalse(f_task.done())
+            self.assertFalse(any(e.text == "鱼先想好了豆浆油条" for e in store.tail("main", 10)))
+
+            # lead finishes -> store order is strictly lead BEFORE fish
+            d_res = await hub.submit_reply("main", member_id="dragon", job_id=dj["job_id"], text="主控先说煎饼果子")
+            f_res = await f_task
+            self.assertLess(d_res["seq"], f_res["seq"])
+            replies = [e for e in store.tail("main", 10) if e.kind == "reply"]
+            self.assertEqual([e.speaker_id for e in replies], ["dragon", "fish"])
+
+            # Next turn: BOTH dragon and fish see each other's concurrent replies with [MM-DD HH:MM] timestamps
+            hub.ingest("main", member_id="dragon", text="还有啥", msg_id="md2", group_openid="G_D", sender_name="Kanna")
+            hub.ingest("main", member_id="fish", text="还有啥", msg_id="mf2", group_openid="G_F", sender_name="Kanna")
+            dj2 = (await hub.poll("main", member_id="dragon", timeout=0.0))[0]
+            fj2 = (await hub.poll("main", member_id="fish", timeout=0.0))[0]
+            self.assertIn("鱼先想好了豆浆油条", dj2["context_text"])
+            self.assertIn("主控先说煎饼果子", fj2["context_text"])
+            self.assertNotIn("鱼先想好了豆浆油条", fj2["context_text"])
+            self.assertTrue(_re.search(r"\[\d{2}-\d{2} \d{2}:\d{2} Chatgpt\] 主控先说煎饼果子", fj2["context_text"]))
+
+            # Cancelled while waiting at gate -> zero ghost record in RoomStore
+            f_ghost = asyncio.create_task(hub.submit_reply("main", member_id="fish", job_id=fj2["job_id"], text="GHOST_SHOULD_NOT_PERSIST"))
+            await asyncio.sleep(0.03)
+            self.assertFalse(f_ghost.done())
+            hub.ingest("main", member_id="dragon", text="打断一下", msg_id="md3", group_openid="G_D", sender_name="Kanna")
+            res_ghost = await f_ghost
+            self.assertFalse(res_ghost["accepted"])
+            self.assertFalse(res_ghost["should_send"])
+            self.assertFalse(any(e.text == "GHOST_SHOULD_NOT_PERSIST" for e in store.tail("main", 20)))
+            hub.shutdown()
+
+        # 3. Per-member local attachment paths survive merge and dispatch each bot its own downloaded path
+        with tempfile.TemporaryDirectory() as td:
+            store = RoomStore(td)
+            hub = RoomHub(
+                store,
+                coalesce_window_ms=40,
+                member_reply_probability=1.0,
+                lead_release_grace_seconds=0.0,
+                draw_order=lambda _ids: [],
+            )
+            hub.register("main", member_id="neko", display_name="Gemini", role="member", group_openid="G_N")
+            hub.register("main", member_id="dragon", display_name="Chatgpt", role="lead", group_openid="G_D")
+            hub.register("main", member_id="fish", display_name="Deepseek", role="member", group_openid="G_F")
+
+            att = [{"filename": "shot.png", "size_bytes": 12345, "kind": "image"}]
+            i1 = hub.ingest(
+                "main",
+                member_id="fish",
+                text="",
+                msg_id="mf_img",
+                group_openid="G_F",
+                sender_name="Kanna",
+                attachments=att,
+                attachment_notes=[r"[用户附带图片文件: D:\MochiPaw\data\dsh\qq_inbound\shot_f.png]"],
+            )
+            i2 = hub.ingest(
+                "main",
+                member_id="neko",
+                text="",
+                msg_id="mn_img",
+                group_openid="G_N",
+                sender_name="Kanna",
+                attachments=att,
+                attachment_notes=[r"[用户附带图片文件: D:\MochiPaw\data\agy\qq_inbound\shot_n.png]"],
+            )
+            i3 = hub.ingest(
+                "main",
+                member_id="dragon",
+                text="",
+                msg_id="md_img",
+                group_openid="G_D",
+                sender_name="Kanna",
+                attachments=att,
+                attachment_notes=[r"[用户附带图片文件: D:\MochiPaw\data\codex\qq_inbound\shot_d.png]"],
+            )
+            self.assertFalse(i1["merged"])
+            self.assertTrue(i2["merged"])
+            self.assertTrue(i3["merged"])
+            await asyncio.sleep(0.08)
+
+            jn = (await hub.poll("main", member_id="neko", timeout=0.0))[0]
+            jd = (await hub.poll("main", member_id="dragon", timeout=0.0))[0]
+            jf = (await hub.poll("main", member_id="fish", timeout=0.0))[0]
+            self.assertIn("shot_n.png", jn["prompt"])
+            self.assertNotIn("shot_f.png", jn["prompt"])
+            self.assertIn("shot_d.png", jd["prompt"])
+            self.assertNotIn("shot_f.png", jd["prompt"])
+            self.assertIn("shot_f.png", jf["prompt"])
+            self.assertRegex(jd["prompt"], r"\[\d{2}-\d{2} \d{2}:\d{2} Kanna\]")
+            hub.shutdown()
+
+    async def test_peer_mention_casual_relay_vs_explicit_delegate_marker(self) -> None:
+        # 1. DELEGATE_MARKER detection ignores code fences & inline code; strip removes only prose marker
+        code_only = f"示例 `{DELEGATE_MARKER}`\n```\n{DELEGATE_MARKER}\n```\n不算派活"
+        self.assertFalse(has_delegate_marker(code_only))
+        with_marker = f"@Gemini 查一下日志\n{DELEGATE_MARKER}"
+        self.assertTrue(has_delegate_marker(with_marker))
+        self.assertEqual(strip_delegate_marker(with_marker), "@Gemini 查一下日志")
+
+        # Default RoomConfig peer-mention settings
+        rcfg = RoomConfig()
+        self.assertEqual(rcfg.max_peer_hops, 6)
+        self.assertEqual(rcfg.max_peer_hops_hard_cap, 12)
+        self.assertEqual(rcfg.max_peer_mentions_per_member, 2)
+
+        # 2. Lead @ without [[DELEGATE]] runs casual serial peer_mention (no forced report,
+        #    takes over queued waiting slot without duplicate dispatch, [[SKIP]] advances queue)
+        with tempfile.TemporaryDirectory() as td:
+            store = RoomStore(td)
+            flips = iter([True, False])  # neko queued, fish eliminated
+            hub = RoomHub(
+                store,
+                coalesce_window_ms=0,
+                member_reply_probability=0.5,
+                coin_flip=lambda _p: next(flips),
+                draw_order=lambda ids: list(ids),
+            )
+            hub.register("main", member_id="dragon", display_name="Chatgpt", role="lead", group_openid="G_D")
+            hub.register("main", member_id="neko", display_name="Gemini", role="member", group_openid="G_N")
+            hub.register("main", member_id="fish", display_name="Deepseek", role="member", group_openid="G_F")
+
+            hub.ingest("main", member_id="dragon", text="今天聊点啥", msg_id="md", group_openid="G_D", sender_name="Kanna")
+            hub.ingest("main", member_id="neko", text="今天聊点啥", msg_id="mn", group_openid="G_N", sender_name="Kanna")
+            hub.ingest("main", member_id="fish", text="今天聊点啥", msg_id="mf", group_openid="G_F", sender_name="Kanna")
+
+            dj = (await hub.poll("main", member_id="dragon", timeout=0.0))[0]
+            self.assertIn(DELEGATE_MARKER, dj["prompt"])
+            # Lead casually mentions both neko (queued) and fish (eliminated) WITHOUT [[DELEGATE]]
+            await hub.submit_reply("main", member_id="dragon", job_id=dj["job_id"], text="@Gemini @Deepseek 你们俩觉得呢")
+
+            # Serial dispatch: neko wakes first as peer_mention (may_skip=True); fish waits in peer_queue
+            nj = await hub.poll("main", member_id="neko", timeout=0.0)
+            self.assertEqual(len(nj), 1)
+            self.assertEqual(nj[0]["kind"], "peer_mention")
+            self.assertTrue(nj[0]["may_skip"])
+            self.assertEqual(await hub.poll("main", member_id="fish", timeout=0.0), [])
+            # No duplicate regular waiting job queued for neko
+            self.assertEqual(await hub.poll("main", member_id="neko", timeout=0.0), [])
+
+            # neko outputs [[SKIP]] -> serial peer_mention immediately advances to fish
+            n_skip = await hub.submit_reply("main", member_id="neko", job_id=nj[0]["job_id"], text=SKIP_MARKER)
+            self.assertTrue(n_skip["silent"])
+            fj = await hub.poll("main", member_id="fish", timeout=0.0)
+            self.assertEqual(len(fj), 1)
+            self.assertEqual(fj[0]["kind"], "peer_mention")
+            self.assertTrue(fj[0]["may_skip"])
+
+            # fish finishes without @ -> NO forced report job back to lead!
+            await hub.submit_reply("main", member_id="fish", job_id=fj[0]["job_id"], text="我觉得行")
+            self.assertEqual(await hub.poll("main", member_id="dragon", timeout=0.0), [])
+            self.assertEqual(hub.status("main")["peer_hops_used"], 2)
+            hub.shutdown()
+
+        # 3. Full 6-hop 3-bot relay (2 wakeups each), 7th hop pauses -> /continue +3 -> hard cap stops permanently
+        with tempfile.TemporaryDirectory() as td:
+            store = RoomStore(td)
+            hub = RoomHub(
+                store,
+                coalesce_window_ms=0,
+                member_reply_probability=0.0,
+                max_peer_hops=6,
+                max_peer_hops_hard_cap=8,
+                max_peer_mentions_per_member=2,
+            )
+            hub.register("main", member_id="dragon", display_name="Chatgpt", role="lead", group_openid="G_D")
+            hub.register("main", member_id="neko", display_name="Gemini", role="member", group_openid="G_N")
+            hub.register("main", member_id="fish", display_name="Deepseek", role="member", group_openid="G_F")
+
+            hub.ingest("main", member_id="dragon", text="开唠", msg_id="m1", group_openid="G_D", sender_name="Kanna")
+            hub.ingest("main", member_id="neko", text="开唠", msg_id="m2", group_openid="G_N", sender_name="Kanna")
+            hub.ingest("main", member_id="fish", text="开唠", msg_id="m3", group_openid="G_F", sender_name="Kanna")
+
+            # Cycle: dragon -> neko(1) -> fish(2) -> dragon(3) -> neko(4) -> fish(5) -> dragon(6)
+            ring = [
+                ("dragon", "@Gemini 接一下"),
+                ("neko", "@Deepseek 接一下"),
+                ("fish", "@Chatgpt 接一下"),
+                ("dragon", "@Gemini 再接一下"),
+                ("neko", "@Deepseek 再接一下"),
+                ("fish", "@Chatgpt 再接一下"),
+            ]
+            for idx, (speaker, reply_txt) in enumerate(ring):
+                job = (await hub.poll("main", member_id=speaker, timeout=0.0))[0]
+                if idx > 0:
+                    self.assertEqual(job["kind"], "peer_mention")
+                res = await hub.submit_reply("main", member_id=speaker, job_id=job["job_id"], text=reply_txt)
+                self.assertNotIn("/continue", res["send_text"])
+
+            self.assertEqual(hub.status("main")["peer_hops_used"], 6)
+            # Hop 7 exceeds 6-hop budget -> pauses with /continue notice even though 3 bots * 2 == 6
+            dj6 = (await hub.poll("main", member_id="dragon", timeout=0.0))[0]
+            self.assertEqual(dj6["kind"], "peer_mention")
+            res_pause = await hub.submit_reply("main", member_id="dragon", job_id=dj6["job_id"], text="@Gemini 接着聊")
+            self.assertIn("/continue", res_pause["send_text"])
+            self.assertTrue(hub.status("main")["paused_peer_mentions"])
+            self.assertEqual(await hub.poll("main", member_id="neko", timeout=0.0), [])
+
+            # /continue extends budget 6 -> 8 (clamped by hard_cap=8), resets per-member counts, wakes Gemini
+            ctrl = hub.control("main", action="continue", member_id="dragon")
+            self.assertTrue(ctrl["ok"])
+            self.assertEqual(ctrl["mode"], "peer_mention")
+            self.assertEqual(ctrl["new_budget"], 8)
+            nj7 = (await hub.poll("main", member_id="neko", timeout=0.0))[0]
+            self.assertEqual(nj7["kind"], "peer_mention")
+            await hub.submit_reply("main", member_id="neko", job_id=nj7["job_id"], text="@Deepseek 7")
+            fj8 = (await hub.poll("main", member_id="fish", timeout=0.0))[0]
+            self.assertEqual(fj8["kind"], "peer_mention")
+            # Hop 9 hits hard_cap=8 -> permanently stopped
+            res_hard = await hub.submit_reply("main", member_id="fish", job_id=fj8["job_id"], text="@Chatgpt 9")
+            self.assertIn("硬上限", res_hard["send_text"])
+            self.assertFalse(hub.status("main")["paused_peer_mentions"])
+            self.assertFalse(hub.control("main", action="continue")["ok"])
+
+            # Verify per-member ping-pong cap (2) suppresses 2-bot loop BEFORE hop budget runs out
+            hub2 = RoomHub(
+                RoomStore(Path(td) / "s2"),
+                coalesce_window_ms=0,
+                member_reply_probability=0.0,
+                max_peer_hops=6,
+                max_peer_hops_hard_cap=12,
+                max_peer_mentions_per_member=2,
+            )
+            hub2.register("main", member_id="dragon", display_name="Chatgpt", role="lead", group_openid="G_D")
+            hub2.register("main", member_id="neko", display_name="Gemini", role="member", group_openid="G_N")
+            hub2.register("main", member_id="fish", display_name="Deepseek", role="member", group_openid="G_F")
+            hub2.ingest("main", member_id="dragon", text="二人转", msg_id="m1", group_openid="G_D", sender_name="Kanna")
+            hub2.ingest("main", member_id="neko", text="二人转", msg_id="m2", group_openid="G_N", sender_name="Kanna")
+            hub2.ingest("main", member_id="fish", text="二人转", msg_id="m3", group_openid="G_F", sender_name="Kanna")
+
+            # dragon -> neko(1) -> dragon(2) -> neko(3, neko count=2) -> dragon(4, dragon count=2)
+            for speaker, msg in [
+                ("dragon", "@Gemini 1"),
+                ("neko", "@Chatgpt 2"),
+                ("dragon", "@Gemini 3"),
+                ("neko", "@Chatgpt 4"),
+            ]:
+                jb = (await hub2.poll("main", member_id=speaker, timeout=0.0))[0]
+                await hub2.submit_reply("main", member_id=speaker, job_id=jb["job_id"], text=msg)
+            self.assertEqual(hub2.status("main")["peer_hops_used"], 4)
+            # At hop 4 (< budget 6), dragon mentioning neko again is silently suppressed by per-member cap=2
+            jd4 = (await hub2.poll("main", member_id="dragon", timeout=0.0))[0]
+            res_cap = await hub2.submit_reply("main", member_id="dragon", job_id=jd4["job_id"], text="@Gemini 别刷屏")
+            self.assertNotIn("/continue", res_cap["send_text"])
+            self.assertFalse(hub2.status("main")["paused_peer_mentions"])
+            self.assertEqual(await hub2.poll("main", member_id="neko", timeout=0.0), [])
+            hub.shutdown()
+            hub2.shutdown()
+
+        # 4. Single-target user @Gemini turn allows Gemini to casually cue @Chatgpt
+        with tempfile.TemporaryDirectory() as td:
+            hub = RoomHub(RoomStore(td), coalesce_window_ms=0, member_reply_probability=0.0)
+            hub.register("main", member_id="dragon", display_name="Chatgpt", role="lead", group_openid="G_D")
+            hub.register("main", member_id="neko", display_name="Gemini", role="member", group_openid="G_N")
+            hub.ingest(
+                "main",
+                member_id="neko",
+                text="@Gemini 问问 Chatgpt",
+                msg_id="mn",
+                group_openid="G_N",
+                sender_name="Kanna",
+                is_mention_me=True,
+            )
+            nj = (await hub.poll("main", member_id="neko", timeout=0.0))[0]
+            self.assertEqual(await hub.poll("main", member_id="dragon", timeout=0.0), [])
+            await hub.submit_reply("main", member_id="neko", job_id=nj["job_id"], text="@Chatgpt 喊你呢")
+            dj = await hub.poll("main", member_id="dragon", timeout=0.0)
+            self.assertEqual(len(dj), 1)
+            self.assertEqual(dj[0]["kind"], "peer_mention")
+            self.assertTrue(dj[0]["may_skip"])
+            hub.shutdown()
+
+    async def test_user_everyone_mention_wakes_all_online_members_and_dynamic_media_tools(self) -> None:
+        # 1. Pure helper edge cases: real @all / <@all> / scope=all match; code/email/word-prefix do not
+        self.assertTrue(has_everyone_mention("<@all> 开会啦"))
+        self.assertTrue(has_everyone_mention("<@!ALL> 看看"))
+        self.assertTrue(has_everyone_mention("", "@全体成员 报个到"))
+        self.assertTrue(has_everyone_mention("", "@所有人 集合"))
+        self.assertTrue(has_everyone_mention("", "hey @all check this"))
+        self.assertTrue(has_everyone_mention("hello", "hello", [{"scope": "all"}]))
+        self.assertFalse(has_everyone_mention("联系 user@all.com 吧"))
+        self.assertFalse(has_everyone_mention("别乱用 `@all` 和 `@全体成员`"))
+        self.assertFalse(has_everyone_mention("测试 @allocate 变量"))
+
+        # 2. RoomHub: user `<@all>` merges across 3 bots and wakes ALL 3 online bots (even with reply_probability=0.0)
+        with tempfile.TemporaryDirectory() as td:
+            store = RoomStore(td)
+            hub = RoomHub(store, coalesce_window_ms=30, member_reply_probability=0.0)
+            hub.register("main", member_id="dragon", display_name="Chatgpt", role="lead", group_openid="G_D")
+            hub.register("main", member_id="neko", display_name="Gemini", role="member", group_openid="G_N")
+            hub.register("main", member_id="fish", display_name="Deepseek", role="member", group_openid="G_F")
+
+            r1 = hub.ingest("main", member_id="dragon", text="大家好", raw_text="<@all> 大家好", mentions=[{"scope": "all"}], msg_id="m1", group_openid="G_D", sender_name="Kanna")
+            r2 = hub.ingest("main", member_id="neko", text="大家好", raw_text="<@all> 大家好", mentions=[{"scope": "all"}], msg_id="m2", group_openid="G_N", sender_name="Kanna")
+            r3 = hub.ingest("main", member_id="fish", text="大家好", raw_text="<@all> 大家好", mentions=[{"scope": "all"}], msg_id="m3", group_openid="G_F", sender_name="Kanna")
+            self.assertFalse(r1["merged"])
+            self.assertTrue(r2["merged"])
+            self.assertTrue(r3["merged"])
+            await asyncio.sleep(0.06)
+
+            jd = (await hub.poll("main", member_id="dragon", timeout=0.0))[0]
+            jn = (await hub.poll("main", member_id="neko", timeout=0.0))[0]
+            jf = (await hub.poll("main", member_id="fish", timeout=0.0))[0]
+            for jb in (jd, jn, jf):
+                self.assertEqual(jb["kind"], "user")
+                self.assertFalse(jb["may_skip"])
+                self.assertIn("@全体成员", jb["prompt"])
+                self.assertNotIn("<@all>", jb["prompt"])
+
+            # AI writing `@全体成员` in its own reply does NOT wake other bots
+            await hub.submit_reply("main", member_id="neko", job_id=jn["job_id"], text="@全体成员 收到")
+            await hub.submit_reply("main", member_id="fish", job_id=jf["job_id"], text="收到")
+            await hub.submit_reply("main", member_id="dragon", job_id=jd["job_id"], text="@全体成员 散会")
+            self.assertEqual(await hub.poll("main", member_id="neko", timeout=0.0), [])
+            self.assertEqual(await hub.poll("main", member_id="fish", timeout=0.0), [])
+            hub.shutdown()
+
+        # 3. QQOfficialBotClient preserves top-level `mention_everyone: true` into `mentions`
+        received: list[OfficialQQMessage] = []
+
+        async def _on_msg(m: OfficialQQMessage) -> None:
+            received.append(m)
+
+        client = QQOfficialBotClient(
+            QQOfficialConfig(app_id="a", client_secret="s", group_enabled=True, group_require_mention=False),
+            on_message=_on_msg,
+        )
+        await client._handle_group_dispatch(
+            "GROUP_MESSAGE_CREATE",
+            {
+                "id": "m_all_1",
+                "group_openid": "G1",
+                "content": "<@all> 集合",
+                "mention_everyone": True,
+                "author": {"member_openid": "U1", "member_nickname": "Kanna"},
+            },
+            event_id="ev_all_1",
+        )
+        await asyncio.sleep(0.02)
+        self.assertEqual(len(received), 1)
+        self.assertTrue(has_everyone_mention(received[0].raw_text, received[0].text, received[0].mentions))
+
+        # 4. Dynamic qq_send_file / qq_send_image tool descriptions use bot's configured outbox & allow group chat
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            custom_outbox = str(root / "data" / "codex" / "qq_outbox")
+            cfg = AppConfig(
+                qq_official=QQOfficialConfig(
+                    app_id="app_c",
+                    client_secret="sec_c",
+                    inbound_media_dir=str(root / "data" / "codex" / "qq_inbound"),
+                    outbound_media_dir=custom_outbox,
+                ),
+                acp_bridge=AcpBridgeConfig(workdir=str(root), prewarm_on_startup=False, mcp_enabled=False, sessions_file=str(root / "s.json")),
+                arknights=ArknightsConfig(enabled=False, mock_mode=True),
+                runtime=RuntimeConfig(data_dir=str(root / "data" / "codex"), screenshot_dir=str(root / "data" / "codex" / "shots")),
+            )
+            svc = AcpQQBridgeService(config=cfg, repo_dir=root)
+            try:
+                sf = svc.registry._tools.get("qq_send_file")
+                si = svc.registry._tools.get("qq_send_image")
+                assert sf is not None and si is not None
+                self.assertIn(custom_outbox, sf.description)
+                self.assertIn("群聊", sf.description)
+                self.assertIn("群聊", si.description)
+            finally:
+                await svc.stop()
 
 
 if __name__ == "__main__":

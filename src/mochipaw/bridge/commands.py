@@ -799,6 +799,11 @@ class BridgeCommandsMixin:
                 lines.append(
                     f"• 自动分派：第 {st.get('delegation_round', 0)}/{st.get('delegation_budget', rcfg.max_delegation_rounds)} 轮{pause_note}"
                 )
+            if st.get("peer_hops_used") or st.get("paused_peer_mentions"):
+                peer_pause = "（已暂停，发 /continue 续杯）" if st.get("paused_peer_mentions") else ""
+                lines.append(
+                    f"• 互 @ 接龙：第 {st.get('peer_hops_used', 0)}/{st.get('peer_hop_budget', rcfg.max_peer_hops)} 跳{peer_pause}"
+                )
             if st.get("decision_paused"):
                 lines.append("• 决策状态：⏸️ 正在等待你的决定")
             el = st.get("election")
@@ -988,7 +993,7 @@ class BridgeCommandsMixin:
                 f"• /new — 开启全新 {backend_lbl} 对话（清除上下文）\n"
                 + (
                     "• /room [status|tail N|elect|lead 名字] — 共享房间状态、记录、强制选举与任命主控\n"
-                    "• /continue — 为暂停的主控自动分派续杯 +2 轮\n"
+                    "• /continue — 为暂停的主控分派（+2 轮）或群聊互 @ 接龙（+3 跳）续杯\n"
                     if self.config.room.enabled
                     else ""
                 )

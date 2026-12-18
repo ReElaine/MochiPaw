@@ -115,8 +115,8 @@ class QQOfficialConfig:
     allowed_group_admin_openids: list[str] = field(default_factory=list)
     group_require_mention: bool = False
     group_allow_active_fallback: bool = False
-    group_passive_reply_window_seconds: int = 280
-    passive_reply_window_seconds: int = 280
+    group_passive_reply_window_seconds: int = 3500
+    passive_reply_window_seconds: int = 3500
     inbound_media_dir: str = r"data\qq_inbound"
     inbound_max_file_bytes: int = 10 * 1024 * 1024
     inbound_allowed_extensions: list[str] = field(default_factory=list)
@@ -232,11 +232,15 @@ class RoomConfig:
     default_room_id: str = "default"
     group_bindings: dict[str, str] = field(default_factory=dict)  # group_openid -> room_id
     relay_mode: str = "summary"  # "summary" | "relay" | "off"
+    allow_active_fallback: bool = False
     context_max_bytes: int = 12288
     coalesce_window_ms: int = 450
     member_reply_probability: float = 0.5
     max_delegation_rounds: int = 3
     max_delegation_hard_cap: int = 12
+    max_peer_hops: int = 6
+    max_peer_hops_hard_cap: int = 12
+    max_peer_mentions_per_member: int = 2
     election_enabled: bool = False
     election_interval_hours: float = 168.0
     election_allow_self_vote: bool = False
@@ -489,7 +493,7 @@ def load_config(
             plugins_raw[list_key] = [str(x).strip() for x in (plugins_raw[list_key] or []) if str(x).strip()]
 
     room_raw = dict(expanded.get("room") or {})
-    for bool_key in ("enabled", "election_enabled", "election_allow_self_vote"):
+    for bool_key in ("enabled", "allow_active_fallback", "election_enabled", "election_allow_self_vote"):
         if bool_key in room_raw and room_raw[bool_key] is not None:
             room_raw[bool_key] = _parse_bool(room_raw[bool_key])
     for str_key in ("hub_url", "token", "member_id", "display_name", "role", "default_room_id", "relay_mode", "data_dir", "host"):
@@ -521,6 +525,9 @@ def load_config(
         "coalesce_window_ms",
         "max_delegation_rounds",
         "max_delegation_hard_cap",
+        "max_peer_hops",
+        "max_peer_hops_hard_cap",
+        "max_peer_mentions_per_member",
         "port",
     ):
         if int_key in room_raw and room_raw[int_key] is not None:

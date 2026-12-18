@@ -223,16 +223,19 @@ class AcpQQBridgeService(BridgeCommandsMixin):
         return self.acp
 
     def _register_qq_bridge_tools(self) -> None:
+        outbox_dir = str(Path(self.config.qq_official.outbound_media_dir).expanduser())
+        shot_dir = str(Path(self.config.runtime.screenshot_dir).expanduser())
+        sample_file = str(Path(outbox_dir) / "report.pdf")
         self.registry.register(
             ToolSpec(
                 name="qq_send_image",
-                description="将本机已保存的截图或图片文件直接发送到当前用户的 QQ 私聊窗口（适合推送结算截图或当前游戏画面）。",
+                description="将本机已保存的截图或图片文件直接发送到当前 QQ 会话（私聊或群聊均可）。",
                 parameters={
                     "type": "object",
                     "properties": {
                         "image_path": {
                             "type": "string",
-                            "description": "本机图片绝对路径（例如回调给你的结算截图路径 D:\\MochiPaw\\data\\screenshots\\...）。",
+                            "description": f"本机图片绝对路径（例如 {shot_dir}\\...）。",
                         },
                         "caption": {
                             "type": "string",
@@ -249,8 +252,8 @@ class AcpQQBridgeService(BridgeCommandsMixin):
                 name="qq_send_file",
                 description=(
                     "将本机生成的非图片文件（PDF / Markdown / HTML / TXT / CSV / JSON / ZIP 等）以 QQ 文件卡片形式"
-                    "发送到当前用户的 QQ 私聊窗口（支持 >5MB 大文件自动分片上传）。出于安全考虑仅允许发送配置目录内的文件"
-                    "（默认 data 目录，建议先把要发送的文件写入 data\\qq_outbox\\），并拒绝 .env、config.yaml、私钥等敏感文件。"
+                    "发送到当前 QQ 会话（私聊或群聊均可，支持 >5MB 大文件自动分片上传）。出于安全考虑仅允许发送配置目录内的文件"
+                    f"（建议先把要发送的文件写入 {outbox_dir}），并拒绝 .env、config.yaml、私钥等敏感文件。"
                     "发送图片请改用 qq_send_image。"
                 ),
                 parameters={
@@ -258,7 +261,7 @@ class AcpQQBridgeService(BridgeCommandsMixin):
                     "properties": {
                         "file_path": {
                             "type": "string",
-                            "description": "本机文件绝对路径（例如 D:\\MochiPaw\\data\\qq_outbox\\report.pdf）。",
+                            "description": f"本机文件绝对路径（例如 {sample_file}）。",
                         },
                         "filename": {
                             "type": "string",
@@ -370,6 +373,7 @@ class AcpQQBridgeService(BridgeCommandsMixin):
             "relay_mode": self.config.room.relay_mode,
             "group_openid": self._group_openid_for_room(room_id),
             "bot_user_id": bot_uid,
+            "allow_active_fallback": bool(self.config.qq_official.group_allow_active_fallback),
         }
 
     async def _on_qq_ready(self) -> None:
@@ -1090,14 +1094,14 @@ class AcpQQBridgeService(BridgeCommandsMixin):
         if job.kind == "relay":
             relay_text = (job.relay_text or "").strip()
             relay_ok = True
-            if relay_text and target_group and job.reply_msg_id:
+            can_send_relay = bool(job.reply_msg_id) or bool(self.config.qq_official.group_allow_active_fallback)
+            if relay_text and target_group and can_send_relay:
                 try:
                     await self._send_markdown(
                         job.sender_openid,
                         relay_text,
-                        reply_msg_id=job.reply_msg_id,
+                        reply_msg_id=job.reply_msg_id or None,
                         group_openid=target_group,
-                        allow_active_fallback=False,
                     )
                 except GroupPassiveReplyExpiredError as exc:
                     relay_ok = False
@@ -1187,7 +1191,6 @@ class AcpQQBridgeService(BridgeCommandsMixin):
                     send_text,
                     reply_msg_id=send_msg_id,
                     group_openid=send_group,
-                    allow_active_fallback=False,
                 )
             except GroupPassiveReplyExpiredError as exc:
                 logger.warning(
@@ -1210,7 +1213,6 @@ class AcpQQBridgeService(BridgeCommandsMixin):
                         filename=f"screen_{idx + 1}.{ext}",
                         reply_msg_id=send_msg_id,
                         group_openid=send_group,
-                        allow_active_fallback=False,
                     )
                 except Exception as exc:
                     logger.warning("Failed to send queued room image #%d: %s", idx + 1, exc)

@@ -445,8 +445,10 @@ class QQOfficialBotClient:
             try:
                 return await self._post_api(path, payload)
             except httpx.HTTPStatusError as exc:
+                if self._is_markdown_permission_error(exc):
+                    raise
                 if group_openid and not can_fallback:
-                    if self._is_passive_reply_expired_error(exc) and not self._is_markdown_permission_error(exc):
+                    if self._is_passive_reply_expired_error(exc):
                         raise GroupPassiveReplyExpiredError(
                             f"QQ 群被动回复票据已失效（group={group_openid}, msg_id={passive_id}），"
                             f"且未开启主动消息回退：{exc}"
@@ -1185,6 +1187,13 @@ class QQOfficialBotClient:
 
         raw_text = str(data.get("content") or "")
         mentions = [m for m in (data.get("mentions") or []) if isinstance(m, dict)]
+        if data.get("mention_everyone") and not any(
+            str(m.get("scope") or "").strip().lower() == "all"
+            or str(m.get("id") or "").strip().lower() in ("all", "everyone")
+            or bool(m.get("mention_everyone"))
+            for m in mentions
+        ):
+            mentions.append({"scope": "all", "mention_everyone": True})
         is_mention_me = event_type == "GROUP_AT_MESSAGE_CREATE" or self._message_mentions_me(raw_text, mentions)
 
         # Check mention gate before recording msg_id so a subsequent GROUP_AT_MESSAGE_CREATE

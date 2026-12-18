@@ -10,6 +10,7 @@ import time
 import uuid
 from collections import deque
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Callable, Sequence
 from urllib.parse import parse_qs, unquote, urlsplit
 
@@ -36,14 +37,19 @@ from mochipaw.room.models import (
 from mochipaw.room.scheduler import TurnPlan, draw_waiting_order, plan_turn
 from mochipaw.room.store import RoomStore
 from mochipaw.room.valves import (
+    DELEGATE_MARKER,
     NEED_DECISION_MARKER,
     NEED_DECISION_NOTICE,
     SKIP_MARKER,
     extract_mentioned_member_ids,
+    has_delegate_marker,
+    has_everyone_mention,
     has_need_decision_marker,
     is_skip_reply,
     resolve_user_explicit_mentions,
+    strip_delegate_marker,
     strip_need_decision_marker,
+    strip_qq_mention_tags,
 )
 
 logger = logging.getLogger(__name__)
@@ -54,7 +60,17 @@ _ROOM_ROUTE_RE = re.compile(r"^/v1/rooms/([^/]+)/([a-z]+)$")
 
 
 def _normalize_text_fingerprint(text: str) -> str:
-    return re.sub(r"\s+", " ", (text or "").strip())
+    tagless = strip_qq_mention_tags(text, replace_bot_names=False)
+    return re.sub(r"\s+", " ", tagless).strip()
+
+
+def _format_ts_prefix(ts: float | None) -> str:
+    if not ts or ts <= 0:
+        return ""
+    try:
+        return datetime.fromtimestamp(float(ts)).strftime("%m-%d %H:%M")
+    except (OSError, OverflowError, ValueError):
+        return ""
 
 
 def compute_ingest_fingerprint(text: str, attachments: list[dict[str, Any]] | None = None) -> str:
@@ -73,10 +89,12 @@ def compute_ingest_fingerprint(text: str, attachments: list[dict[str, Any]] | No
             size = 0
         if fname or size > 0:
             items.append((fname, max(0, size)))
-    if not items:
-        return ""
-    items.sort()
-    return "a:" + json.dumps(items, ensure_ascii=False, separators=(",", ":"))
+    if items:
+        items.sort()
+        return "a:" + json.dumps(items, ensure_ascii=False, separators=(",", ":"))
+    if "<@" in (text or "") and ">" in (text or ""):
+        return "m:__mention_only__"
+    return ""
 
 
 @dataclass
@@ -99,9 +117,11 @@ class _TurnState:
     sender_name: str
     sender_openid: str
     created_at: float
+    created_wall_ts: float = field(default_factory=time.time)
     tickets: dict[str, TurnTicket] = field(default_factory=dict)
     explicit_mention_ids: set[str] = field(default_factory=set)
     attachment_notes: list[str] = field(default_factory=list)
+    member_attachment_notes: dict[str, list[str]] = field(default_factory=dict)
     meta: dict[str, Any] = field(default_factory=dict)
     coalesce_task: asyncio.Task[None] | None = None
     locked: bool = False
@@ -117,6 +137,12 @@ class _TurnState:
     active_delegation_targets: set[str] = field(default_factory=set)
     active_delegation_results: list[tuple[str, str, str]] = field(default_factory=list)
     paused_delegation: dict[str, Any] | None = None
+    peer_hops_used: int = 0
+    peer_hop_budget: int = 0
+    peer_mention_counts: dict[str, int] = field(default_factory=dict)
+    peer_queue: deque[dict[str, Any]] = field(default_factory=deque)
+    peer_active_target: str | None = None
+    paused_peer_mentions: dict[str, Any] | None = None
     pending_summary_items: list[tuple[str, str]] = field(default_factory=list)
     report_in_flight: bool = False
 
@@ -150,9 +176,13 @@ class RoomHub:
         member_reply_probability: float = 0.5,
         max_delegation_rounds: int = 3,
         max_delegation_hard_cap: int = 12,
-        passive_reply_window_seconds: int = 280,
+        max_peer_hops: int = 6,
+        max_peer_hops_hard_cap: int = 12,
+        max_peer_mentions_per_member: int = 2,
+        passive_reply_window_seconds: int = 3500,
+        allow_active_fallback: bool = False,
         lead_release_timeout_seconds: float = 120.0,
-        lead_release_grace_seconds: float = 0.05,
+        lead_release_grace_seconds: float = 0.8,
         election_enabled: bool = False,
         election_interval_hours: float = 168.0,
         election_allow_self_vote: bool = False,
@@ -168,7 +198,11 @@ class RoomHub:
         self.member_reply_probability = min(1.0, max(0.0, float(member_reply_probability)))
         self.max_delegation_rounds = max(0, int(max_delegation_rounds))
         self.max_delegation_hard_cap = max(self.max_delegation_rounds, int(max_delegation_hard_cap))
+        self.max_peer_hops = max(0, int(max_peer_hops))
+        self.max_peer_hops_hard_cap = max(self.max_peer_hops, int(max_peer_hops_hard_cap))
+        self.max_peer_mentions_per_member = max(1, int(max_peer_mentions_per_member))
         self.passive_reply_window_seconds = max(10, int(passive_reply_window_seconds))
+        self.allow_active_fallback = bool(allow_active_fallback)
         self.lead_release_timeout_seconds = max(0.1, float(lead_release_timeout_seconds))
         self.lead_release_grace_seconds = max(0.0, float(lead_release_grace_seconds))
         self.election_enabled = bool(election_enabled)
@@ -230,6 +264,9 @@ class RoomHub:
                 return m.member_id
         return None
 
+    def _can_send_active(self, member: RoomMember | None) -> bool:
+        return bool(self.allow_active_fallback or (member is not None and member.allow_active_fallback))
+
     def register(
         self,
         room_id: str,
@@ -241,6 +278,7 @@ class RoomHub:
         relay_mode: str = "summary",
         group_openid: str = "",
         bot_user_id: str = "",
+        allow_active_fallback: bool | None = None,
         last_seen_seq: int | None = None,
     ) -> dict[str, Any]:
         rid = validate_room_id(room_id)
@@ -265,6 +303,8 @@ class RoomHub:
                 existing.group_openid = str(group_openid).strip()
             if bot_user_id:
                 existing.bot_user_id = str(bot_user_id).strip()
+            if allow_active_fallback is not None:
+                existing.allow_active_fallback = bool(allow_active_fallback)
             if last_seen_seq is not None:
                 existing.last_seen_seq = max(0, int(last_seen_seq))
             existing.last_heartbeat_at = now
@@ -280,6 +320,7 @@ class RoomHub:
                 relay_mode=clean_relay,
                 group_openid=str(group_openid or "").strip(),
                 bot_user_id=str(bot_user_id or "").strip(),
+                allow_active_fallback=bool(allow_active_fallback) if allow_active_fallback is not None else False,
                 last_seen_seq=initial_seq,
                 registered_at=now,
                 last_heartbeat_at=now,
@@ -310,8 +351,11 @@ class RoomHub:
                     turn.lead_settled = True
                     if turn.lead_done_event is not None:
                         turn.lead_done_event.set()
-                if turn.member_states.get(mid) in ("queued", "dispatched"):
+                if turn.peer_active_target == mid:
+                    turn.peer_active_target = None
+                if turn.member_states.get(mid) in ("queued", "dispatched", "peer_queued"):
                     turn.member_states[mid] = "failed"
+                    self._dispatch_next_peer_mention(state, turn)
                     self._advance_waiting_chain(state, turn)
         self._handle_election_member_offline(state, mid)
         self._notify_member(state, mid)
@@ -389,9 +433,12 @@ class RoomHub:
         clean_group = str(group_openid or "").strip()
         clean_sender_openid = str(sender_openid or "").strip()
         clean_sender_name = str(sender_name or "").strip() or "群成员"
-        clean_text = str(text or "").strip()
         clean_raw = str(raw_text if raw_text is not None else text or "")
-        fp = compute_ingest_fingerprint(clean_text, attachments)
+        clean_text = strip_qq_mention_tags(str(text or ""), mentions, replace_bot_names=True)
+        if has_everyone_mention(clean_raw, clean_text, mentions) and not has_everyone_mention("", clean_text):
+            clean_text = f"@全体成员 {clean_text}".strip()
+        fp = compute_ingest_fingerprint(str(text or ""), attachments)
+        notes = [str(n) for n in (attachment_notes or []) if str(n).strip()]
 
         self._prune_recent_ingests(state, now)
         matched: _IngestRecord | None = None
@@ -426,6 +473,10 @@ class RoomHub:
                     for item in mentions:
                         if isinstance(item, dict) and item not in existing_mentions:
                             existing_mentions.append(dict(item))
+                if notes:
+                    turn.member_attachment_notes[mid] = list(notes)
+                    if not turn.attachment_notes:
+                        turn.attachment_notes = list(notes)
                 if clean_sender_name != "群成员" and turn.sender_name == "群成员":
                     turn.sender_name = clean_sender_name
             return {
@@ -440,7 +491,6 @@ class RoomHub:
         self._cancel_active_turn(state, reason="new_user_message")
 
         turn_id = f"t_{uuid.uuid4().hex[:12]}"
-        notes = [str(n) for n in (attachment_notes or []) if str(n).strip()]
         att_meta = [dict(a) for a in (attachments or []) if isinstance(a, dict)]
         ev = self.store.append(
             rid,
@@ -482,7 +532,9 @@ class RoomHub:
             sender_name=clean_sender_name,
             sender_openid=clean_sender_openid,
             created_at=now,
+            created_wall_ts=ev.ts,
             attachment_notes=notes,
+            member_attachment_notes={mid: list(notes)} if notes else {},
             meta={"raw_mentions": [dict(x) for x in (mentions or []) if isinstance(x, dict)]},
         )
         if ticket is not None:
@@ -511,6 +563,10 @@ class RoomHub:
             if prev is not None:
                 prev.cancelled = True
                 prev.lead_settled = True
+                prev.peer_queue.clear()
+                prev.peer_active_target = None
+                prev.paused_peer_mentions = None
+                prev.paused_delegation = None
                 if prev.lead_done_event is not None:
                     prev.lead_done_event.set()
                 if prev.coalesce_task is not None and not prev.coalesce_task.done():
@@ -546,14 +602,18 @@ class RoomHub:
         turn.coalesce_task = loop.create_task(_coalesce(), name=f"room:coalesce:{state.room_id}:{turn.turn_id}")
 
     def _format_context_line(self, ev: RoomEvent) -> str:
+        ts_str = _format_ts_prefix(ev.ts)
         if ev.kind == "lead_changed":
             new_name = str(ev.meta.get("new_lead_name") or ev.meta.get("new_lead_id") or "").strip()
             text = ev.text.strip() or (f"现任主控已变更为 {new_name}" if new_name else "现任主控已变更")
-            return f"[系统] {text}"
+            tag = f"{ts_str} 系统" if ts_str else "系统"
+            return f"[{tag}] {text}"
         if ev.kind == "system":
-            return f"[系统] {ev.text.strip()}"
+            tag = f"{ts_str} 系统" if ts_str else "系统"
+            return f"[{tag}] {ev.text.strip()}"
         label = ev.speaker_name.strip() or ev.speaker_id
-        return f"[{label}] {ev.text.strip()}"
+        tag = f"{ts_str} {label}" if ts_str else label
+        return f"[{tag}] {ev.text.strip()}"
 
     def build_incremental_context(
         self,
@@ -668,10 +728,15 @@ class RoomHub:
                 body_parts.append(build_inauguration_hint(inaug))
                 job_meta["inauguration_election_id"] = str(inaug.meta.get("election_id") or inaug.event_id or "").strip()
         if kind == "user":
+            ts_str = _format_ts_prefix(turn.created_wall_ts)
+            sender_tag = f"{ts_str} {turn.sender_name}" if ts_str else turn.sender_name
+            member_notes = turn.member_attachment_notes.get(member.member_id) or turn.attachment_notes
             if turn.user_text:
-                body_parts.append(f"[{turn.sender_name}] {turn.user_text}")
-            if turn.attachment_notes:
-                body_parts.extend(turn.attachment_notes)
+                body_parts.append(f"[{sender_tag}] {turn.user_text}")
+            elif member_notes:
+                body_parts.append(f"[{sender_tag}]")
+            if member_notes:
+                body_parts.extend(member_notes)
         if prompt_suffix:
             body_parts.append(prompt_suffix)
         prompt = "\n".join(p for p in body_parts if p).strip()
@@ -724,6 +789,7 @@ class RoomHub:
         )
         turn.plan = plan
         turn.delegation_budget = self.max_delegation_rounds
+        turn.peer_hop_budget = self.max_peer_hops
         if plan.is_public and plan.lead_id:
             turn.lead_done_event = asyncio.Event()
         else:
@@ -766,6 +832,7 @@ class RoomHub:
         delegation_round: int,
         delegation_limit: int,
         source_text: str = "",
+        source_name: str = "",
         summary_items: list[tuple[str, str]] | None = None,
         delegation_results: list[tuple[str, str, str]] | None = None,
         summary_only: bool = False,
@@ -783,6 +850,12 @@ class RoomHub:
             )
             if source_text.strip():
                 lines.append(f"主控分派说明：\n{utf8_truncate(source_text.strip(), 2048)}")
+        elif kind == "peer_mention":
+            who = (source_name or "群友").strip()
+            lines.append(
+                f"群友「{who}」刚才 @ 了你，请结合上面的群聊动态自然接话或回嘴；"
+                f"如果觉得话题已经聊到位没必要硬接，可以只输出 {SKIP_MARKER} 跳过。"
+            )
         elif kind == "report":
             if summary_only:
                 lines.append("部分成员当前缺少 QQ 群被动回复票据，请帮我将她们以下回复简洁汇总发回群聊：")
@@ -798,21 +871,38 @@ class RoomHub:
                 for disp, txt in summary_items:
                     lines.append(f"- 【{disp}】{utf8_truncate(txt, 1500)}")
 
+        peer_planned = turn.peer_hops_used + len(turn.peer_queue)
+        peer_rem = max(0, turn.peer_hop_budget - peer_planned)
+
         if is_lead and kind in ("user", "report") and others and not summary_only:
-            names_str = "、".join(f"「{m.display_name}」" for m in others)
-            if kind == "report" and delegation_round >= delegation_limit:
-                lines.append(f"本次请求的自动分派轮数已达上限（{delegation_limit} 轮），请不要再 @ 成员。")
-            elif delegation_limit > 0:
+            names_str = "、".join(f"@{m.display_name}" for m in others)
+            can_delegate = delegation_limit > 0 and not (kind == "report" and delegation_round >= delegation_limit)
+            if peer_rem > 0:
                 lines.append(
-                    f"如需其他成员协作，可在回复中写 @「名字」 并说明任务（可点名：{names_str}；"
-                    f"代码与链接中的 @ 不生效；当前上限 {delegation_limit} 轮）。不需要分派时不要写 @。"
+                    f"闲聊想 cue 群友接梗或追问，可直接写 @名字（可点名：{names_str}；本轮剩余 {peer_rem} 跳，不用每句都 @）。"
                 )
+            if can_delegate:
+                lines.append(
+                    f"若需要正式分工干活并由你最后整合汇报，请写 @名字 说明分工，并在回复末尾另起一行输出 {DELEGATE_MARKER}"
+                    f"（代码与链接中的 @ 不生效；上限 {delegation_limit} 轮）。"
+                )
+            elif peer_rem == 0:
+                lines.append("本轮互 @ 接龙与分派均已达上限，请自然收尾，不要再 @ 成员。")
+        elif kind in ("user", "peer_mention") and others and not summary_only:
+            names_str = "、".join(f"@{m.display_name}" for m in others)
+            if peer_rem > 0:
+                lines.append(
+                    f"如果确实想 cue 某位群友接梗或追问，可直接写 @名字（可点名：{names_str}；"
+                    f"本轮剩余 {peer_rem} 跳，没必要每句都 @，聊到位了就自然收尾）。"
+                )
+            elif self.max_peer_hops > 0:
+                lines.append("本轮互 @ 接龙已达上限，请自然收尾，不要再 @ 成员。")
 
         if kind != "relay" and not summary_only:
             lines.append(
                 f"如遇需要用户拍板的取舍或高风险操作，请写清选项并在回复末尾另起一行输出 {NEED_DECISION_MARKER}。"
             )
-        if may_skip:
+        if may_skip and kind != "peer_mention":
             lines.append(
                 f"这是一条公开群聊消息。如果看过上面的讨论后没有需要补充的内容，也没有对你明确提出的请求，"
                 f"可以只输出 {SKIP_MARKER} 跳过发言。"
@@ -981,11 +1071,160 @@ class RoomHub:
         )
         return ""
 
+    def _maybe_enqueue_peer_mentions(
+        self,
+        state: _RoomState,
+        turn: _TurnState,
+        speaker_member: RoomMember,
+        reply_text: str,
+        source_seq: int,
+    ) -> str:
+        """Enqueue casual serial `@name` peer-mention followups within the turn's hop budget."""
+        if turn.cancelled or turn.decision_paused or self.max_peer_hops <= 0:
+            return ""
+        online = [m for m in state.members.values() if m.online]
+        requested = extract_mentioned_member_ids(reply_text, online, exclude_member_id=speaker_member.member_id)
+        if not requested:
+            return ""
+
+        queued_peer_ids = {str(item.get("target_id") or "") for item in turn.peer_queue}
+        candidates: list[str] = []
+        for tid in requested:
+            if tid == turn.peer_active_target or tid in queued_peer_ids:
+                continue
+            if turn.member_states.get(tid) == "dispatched":
+                continue
+            candidates.append(tid)
+
+        if not candidates:
+            return ""
+
+        planned = turn.peer_hops_used + len(turn.peer_queue)
+        slots_left = max(0, turn.peer_hop_budget - planned)
+        if slots_left == 0:
+            if turn.peer_hop_budget < self.max_peer_hops_hard_cap:
+                turn.paused_peer_mentions = {
+                    "targets": candidates,
+                    "source_member_id": speaker_member.member_id,
+                    "source_name": speaker_member.display_name,
+                    "source_text": reply_text,
+                    "source_seq": source_seq,
+                }
+                return (
+                    f"⏸️ 本轮互 @ 接龙已达 {turn.peer_hop_budget} 跳上限，发 /continue 可再续 3 跳"
+                    f"（硬上限 {self.max_peer_hops_hard_cap} 跳）。"
+                )
+            return f"⏹️ 本轮互 @ 接龙已达硬上限（{self.max_peer_hops_hard_cap} 跳），未再继续接力。"
+
+        eligible = [
+            tid for tid in candidates if turn.peer_mention_counts.get(tid, 0) < self.max_peer_mentions_per_member
+        ]
+        if not eligible:
+            return ""
+
+        to_enqueue = eligible[:slots_left]
+        overflow = eligible[slots_left:]
+
+        for tid in to_enqueue:
+            if turn.member_states.get(tid) == "queued":
+                turn.member_states[tid] = "peer_queued"
+            turn.peer_queue.append(
+                {
+                    "target_id": tid,
+                    "source_member_id": speaker_member.member_id,
+                    "source_name": speaker_member.display_name,
+                    "source_text": reply_text,
+                    "source_seq": source_seq,
+                }
+            )
+
+        if overflow:
+            if turn.peer_hop_budget < self.max_peer_hops_hard_cap:
+                turn.paused_peer_mentions = {
+                    "targets": overflow,
+                    "source_member_id": speaker_member.member_id,
+                    "source_name": speaker_member.display_name,
+                    "source_text": reply_text,
+                    "source_seq": source_seq,
+                }
+                if not to_enqueue:
+                    return (
+                        f"⏸️ 本轮互 @ 接龙已达 {turn.peer_hop_budget} 跳上限，发 /continue 可再续 3 跳"
+                        f"（硬上限 {self.max_peer_hops_hard_cap} 跳）。"
+                    )
+            elif not to_enqueue:
+                return f"⏹️ 本轮互 @ 接龙已达硬上限（{self.max_peer_hops_hard_cap} 跳），未再继续接力。"
+        return ""
+
+    def _dispatch_next_peer_mention(self, state: _RoomState, turn: _TurnState) -> DispatchJob | None:
+        if (
+            turn.cancelled
+            or turn.decision_paused
+            or not turn.lead_settled
+            or turn.peer_active_target is not None
+            or turn.active_delegation_targets
+            or turn.report_in_flight
+        ):
+            return None
+        lead_id = self.resolve_lead_id(state.room_id)
+        while turn.peer_queue:
+            if turn.peer_hops_used >= turn.peer_hop_budget:
+                break
+            item = turn.peer_queue.popleft()
+            tid = str(item.get("target_id") or "")
+            member = state.members.get(tid)
+            if member is None or not member.online:
+                continue
+            if turn.member_states.get(tid) == "dispatched":
+                continue
+            if turn.peer_mention_counts.get(tid, 0) >= self.max_peer_mentions_per_member:
+                continue
+
+            turn.peer_hops_used += 1
+            turn.peer_mention_counts[tid] = turn.peer_mention_counts.get(tid, 0) + 1
+            turn.peer_active_target = tid
+            turn.member_states[tid] = "dispatched"
+            is_lead = tid == lead_id
+            source_name = str(item.get("source_name") or "")
+            guidance = self._compose_prompt_guidance(
+                state,
+                turn,
+                member,
+                kind="peer_mention",
+                is_lead=is_lead,
+                may_skip=True,
+                delegation_round=turn.delegation_round,
+                delegation_limit=turn.delegation_budget or self.max_delegation_rounds,
+                source_text=str(item.get("source_text") or ""),
+                source_name=source_name,
+            )
+            job = self._build_user_dispatch_job(
+                state,
+                turn,
+                member,
+                is_lead=is_lead,
+                may_skip=True,
+                prompt_suffix=guidance,
+                kind="peer_mention",
+                delegation_round=turn.delegation_round,
+                delegation_limit=turn.delegation_budget or self.max_delegation_rounds,
+                exclude_user_seq=False,
+                meta={
+                    "slot_kind": "peer_mention",
+                    "source_member_id": str(item.get("source_member_id") or ""),
+                    "source_name": source_name,
+                    "peer_hop": turn.peer_hops_used,
+                },
+            )
+            self._enqueue_job(state, job)
+            return job
+        return None
+
     def _has_pending_non_report_work(self, turn: _TurnState) -> bool:
-        if turn.active_delegation_targets:
+        if turn.active_delegation_targets or turn.peer_active_target or turn.peer_queue:
             return True
         for st in turn.member_states.values():
-            if st in ("queued", "dispatched"):
+            if st in ("queued", "dispatched", "peer_queued"):
                 return True
         return False
 
@@ -1040,7 +1279,10 @@ class RoomHub:
             return
         lead_ticket = turn.tickets.get(lead_id)
         lead_group = (lead_ticket.group_openid if lead_ticket and lead_ticket.group_openid else lead_member.group_openid)
-        if lead_ticket is None or not lead_ticket.is_valid() or not lead_group:
+        can_deliver_summary = bool(lead_group) and (
+            (lead_ticket is not None and lead_ticket.is_valid()) or self._can_send_active(lead_member)
+        )
+        if not can_deliver_summary:
             return
         summary_items = list(turn.pending_summary_items)
         turn.pending_summary_items.clear()
@@ -1158,6 +1400,8 @@ class RoomHub:
 
         if job_kind == "report" and turn is not None:
             turn.report_in_flight = False
+        if job_kind == "peer_mention" and turn is not None and turn.peer_active_target == mid:
+            turn.peer_active_target = None
 
         plan = turn.plan if turn is not None else None
         was_public_lead = bool(plan and plan.is_public and mid == plan.lead_id and job_kind == "user")
@@ -1202,6 +1446,7 @@ class RoomHub:
             if _record_delegation_outcome("失败" if not ok else "空回复") and turn is not None:
                 self._maybe_dispatch_report(state, turn)
             if turn is not None:
+                self._dispatch_next_peer_mention(state, turn)
                 self._advance_waiting_chain(state, turn)
                 self._maybe_dispatch_report(state, turn, force_summary_check=True)
             return {
@@ -1231,6 +1476,7 @@ class RoomHub:
                 member.last_seen_seq = ev.seq
             if turn is not None:
                 turn.member_states[mid] = "skipped"
+                self._dispatch_next_peer_mention(state, turn)
                 self._advance_waiting_chain(state, turn)
                 self._maybe_dispatch_report(state, turn, force_summary_check=True)
             return {
@@ -1244,14 +1490,42 @@ class RoomHub:
                 "lead_id": lead_id,
             }
 
+        # Lead-first release gate: hold persistence + QQ delivery for parallel immediate non-lead replies
+        # until lead has settled (or timed out) so both RoomStore history and QQ group order keep lead first,
+        # and cancelled turns never leave ghost replies in history.
+        if (
+            turn is not None
+            and was_public_immediate_non_lead
+            and turn.lead_done_event is not None
+            and not turn.lead_settled
+            and not self._shutdown
+        ):
+            try:
+                await asyncio.wait_for(turn.lead_done_event.wait(), timeout=self.lead_release_timeout_seconds)
+            except asyncio.TimeoutError:
+                logger.warning("Lead-first release gate timed out in room=%s turn=%s; releasing %s.", rid, effective_turn_id, mid)
+            if turn.cancelled:
+                return {"ok": True, "accepted": False, "reason": "turn_cancelled", "should_send": False, "lead_id": lead_id}
+            if self.lead_release_grace_seconds > 0 and not self._shutdown:
+                await asyncio.sleep(self.lead_release_grace_seconds)
+                if turn.cancelled:
+                    return {"ok": True, "accepted": False, "reason": "turn_cancelled", "should_send": False, "lead_id": lead_id}
+
         needs_decision = has_need_decision_marker(clean_text)
-        body_text = strip_need_decision_marker(clean_text) if needs_decision else clean_text
+        wants_delegate = has_delegate_marker(clean_text)
+        body_text = clean_text
+        if needs_decision:
+            body_text = strip_need_decision_marker(body_text)
+        if wants_delegate:
+            body_text = strip_delegate_marker(body_text)
         send_text = body_text
         if needs_decision:
             send_text = f"{body_text}\n\n{NEED_DECISION_NOTICE}".strip() if body_text else NEED_DECISION_NOTICE
             if turn is not None:
                 turn.decision_paused = True
                 turn.paused_delegation = None
+                turn.paused_peer_mentions = None
+                turn.peer_queue.clear()
 
         ev = self.store.append(
             rid,
@@ -1289,44 +1563,54 @@ class RoomHub:
                     },
                 ),
             )
-        if member is not None and ev.seq > member.last_seen_seq:
-            member.last_seen_seq = ev.seq
+        if member is not None:
+            if was_public_immediate_non_lead and job is not None and job.context_upto_seq > 0:
+                # Concurrent immediate non-lead did not see lead's reply (which landed just before ev.seq),
+                # so keep its cursor at context_upto_seq; build_incremental_context skips its own ev.seq.
+                if job.context_upto_seq > member.last_seen_seq:
+                    member.last_seen_seq = job.context_upto_seq
+            elif ev.seq > member.last_seen_seq:
+                member.last_seen_seq = ev.seq
         if turn is not None and job_kind != "report":
             turn.member_states[mid] = "done"
 
-        # Lead-first release gate: parallel immediate non-lead members finish thinking concurrently,
-        # then hold QQ delivery until lead has settled (or timed out) so lead lands first in the group.
+        # Formal task delegation (lead + explicit [[DELEGATE]]) vs casual peer-mention relay (default @name).
         if (
             turn is not None
-            and was_public_immediate_non_lead
-            and turn.lead_done_event is not None
-            and not turn.lead_settled
-            and not self._shutdown
+            and member is not None
+            and mid == lead_id
+            and wants_delegate
+            and job_kind in ("user", "report")
+            and not summary_only
+            and not needs_decision
         ):
-            try:
-                await asyncio.wait_for(turn.lead_done_event.wait(), timeout=self.lead_release_timeout_seconds)
-            except asyncio.TimeoutError:
-                logger.warning("Lead-first release gate timed out in room=%s turn=%s; releasing %s.", rid, effective_turn_id, mid)
-            if turn.cancelled:
-                return {"ok": True, "accepted": False, "reason": "turn_cancelled", "should_send": False, "lead_id": lead_id}
-            if self.lead_release_grace_seconds > 0 and not self._shutdown:
-                await asyncio.sleep(self.lead_release_grace_seconds)
-                if turn.cancelled:
-                    return {"ok": True, "accepted": False, "reason": "turn_cancelled", "should_send": False, "lead_id": lead_id}
-
-        # Lead-only @ delegation (runs BEFORE advancing the waiting chain so queued waiting slots are taken over cleanly).
-        if turn is not None and member is not None and mid == lead_id and not summary_only and not needs_decision:
             delegate_notice = self._maybe_delegate_from_lead(
                 state,
                 turn,
                 member,
-                clean_text,
+                body_text,
                 ev.seq,
                 job_kind=job_kind,
                 is_public_round=bool(plan and plan.is_public),
             )
             if delegate_notice:
                 send_text = f"{send_text}\n\n{delegate_notice}".strip()
+        elif (
+            turn is not None
+            and member is not None
+            and job_kind in ("user", "report", "peer_mention")
+            and not summary_only
+            and not needs_decision
+        ):
+            peer_notice = self._maybe_enqueue_peer_mentions(
+                state,
+                turn,
+                member,
+                body_text,
+                ev.seq,
+            )
+            if peer_notice:
+                send_text = f"{send_text}\n\n{peer_notice}".strip()
 
         _settle_lead_if_needed()
 
@@ -1347,6 +1631,10 @@ class RoomHub:
             reply_msg_id = ticket.msg_id
             should_send = True
             delivery_mode = "direct"
+        elif group_openid and self._can_send_active(member):
+            reply_msg_id = ""
+            should_send = True
+            delivery_mode = "active"
         elif turn is not None and mid != lead_id:
             rmode = (member.relay_mode if member is not None else "summary").strip().lower()
             if rmode == "relay" and lead_id:
@@ -1356,8 +1644,12 @@ class RoomHub:
                     (lead_ticket.group_openid if lead_ticket and lead_ticket.group_openid else "")
                     or (lead_member.group_openid if lead_member else "")
                 )
-                if lead_member is not None and lead_member.online and lead_ticket is not None and lead_ticket.is_valid() and lead_group:
-                    lead_ticket.consume()
+                has_lead_ticket = lead_ticket is not None and lead_ticket.is_valid()
+                if lead_member is not None and lead_member.online and lead_group and (has_lead_ticket or self._can_send_active(lead_member)):
+                    relay_reply_msg_id = ""
+                    if has_lead_ticket and lead_ticket is not None:
+                        lead_ticket.consume()
+                        relay_reply_msg_id = lead_ticket.msg_id
                     relay_job = DispatchJob(
                         job_id=f"j_{uuid.uuid4().hex[:12]}",
                         room_id=rid,
@@ -1367,7 +1659,7 @@ class RoomHub:
                         sender_name=turn.sender_name,
                         sender_openid=turn.sender_openid,
                         group_openid=lead_group,
-                        reply_msg_id=lead_ticket.msg_id,
+                        reply_msg_id=relay_reply_msg_id,
                         is_lead=True,
                         relay_from_name=display_name,
                         relay_text=f"【{display_name}】\n{send_text}",
@@ -1386,6 +1678,7 @@ class RoomHub:
         if _record_delegation_outcome("完成") and turn is not None:
             self._maybe_dispatch_report(state, turn)
         if turn is not None:
+            self._dispatch_next_peer_mention(state, turn)
             self._advance_waiting_chain(state, turn)
             self._maybe_dispatch_report(state, turn, force_summary_check=True)
 
@@ -1727,6 +2020,7 @@ class RoomHub:
                 return (1, -rem)
 
             announcer_order = sorted(eligible_pool, key=_announcer_key)
+            announced = False
             for aid in announcer_order:
                 amem = state.members.get(aid)
                 aticket = el.tickets.get(aid) or state.deposited_tickets.get(aid)
@@ -1757,7 +2051,40 @@ class RoomHub:
                             meta={"election_id": el.election_id, "election_result": True},
                         ),
                     )
+                    announced = True
                     break
+
+            if not announced:
+                active_order = [winner_id] + [cid for cid in eligible_pool if cid != winner_id]
+                for aid in active_order:
+                    amem = state.members.get(aid)
+                    agroup = amem.group_openid if amem is not None else ""
+                    if amem is not None and amem.online and agroup and self._can_send_active(amem):
+                        winner_ticket = el.tickets.get(winner_id) or state.deposited_tickets.get(winner_id)
+                        state.pending_live_inauguration = {
+                            "election_id": el.election_id,
+                            "winner_id": winner_id,
+                            "ticket": winner_ticket,
+                            "dispatched": False,
+                            "job_id": "",
+                        }
+                        self._enqueue_job(
+                            state,
+                            DispatchJob(
+                                job_id=f"jr_{uuid.uuid4().hex[:10]}",
+                                room_id=state.room_id,
+                                turn_id=el.election_id,
+                                member_id=aid,
+                                kind="relay",
+                                sender_openid="",
+                                group_openid=agroup,
+                                reply_msg_id="",
+                                is_lead=(aid == winner_id),
+                                relay_text=f"👑【选举结果】{summary}",
+                                meta={"election_id": el.election_id, "election_result": True},
+                            ),
+                        )
+                        break
 
         el.phase = "done"
         state.active_election = None
@@ -1796,7 +2123,8 @@ class RoomHub:
             return None
         ticket = info.get("ticket") or state.deposited_tickets.get(winner_id)
         group_openid = (ticket.group_openid if (ticket is not None and ticket.group_openid) else winner.group_openid)
-        if ticket is None or not ticket.is_valid() or not group_openid:
+        has_valid_ticket = ticket is not None and ticket.is_valid()
+        if not group_openid or (not has_valid_ticket and not self._can_send_active(winner)):
             state.pending_live_inauguration = None
             return None
         meta = inaug_ev.meta or {}
@@ -1817,9 +2145,9 @@ class RoomHub:
             prompt=prompt,
             context_text="",
             context_upto_seq=self.store.last_seq(state.room_id),
-            sender_openid=ticket.sender_openid,
+            sender_openid=ticket.sender_openid if (has_valid_ticket and ticket is not None) else "",
             group_openid=group_openid,
-            reply_msg_id=ticket.msg_id,
+            reply_msg_id=ticket.msg_id if (has_valid_ticket and ticket is not None) else "",
             may_skip=False,
             is_lead=True,
             meta={"election_id": election_id, "silent_turn": False},
@@ -1876,7 +2204,8 @@ class RoomHub:
             (ticket.group_openid if (ticket is not None and ticket.group_openid) else "")
             or (member.group_openid if member is not None else "")
         )
-        if ticket is None or not ticket.is_valid() or not group_openid:
+        has_valid_ticket = ticket is not None and ticket.is_valid()
+        if not group_openid or (not has_valid_ticket and not self._can_send_active(member)):
             logger.info(
                 "Live inauguration ticket unavailable in room=%s election=%s member=%s; keeping pending fallback.",
                 rid,
@@ -1885,7 +2214,12 @@ class RoomHub:
             )
             return {"ok": True, "accepted": False, "reason": "no_ticket", "should_send": False, "lead_id": lead_id}
 
-        ticket.consume()
+        reply_msg_id = ""
+        delivery_mode = "election_live_active"
+        if has_valid_ticket and ticket is not None:
+            ticket.consume()
+            reply_msg_id = ticket.msg_id
+            delivery_mode = "election_live"
         disp = member.display_name if member is not None else member_id
         ev = self.store.append(
             rid,
@@ -1928,9 +2262,9 @@ class RoomHub:
             "seq": ev.seq,
             "lead_id": lead_id,
             "should_send": True,
-            "delivery_mode": "election_live",
+            "delivery_mode": delivery_mode,
             "send_text": f"{title}\n{clean}",
-            "reply_msg_id": ticket.msg_id,
+            "reply_msg_id": reply_msg_id,
             "group_openid": group_openid,
         }
 
@@ -1972,6 +2306,14 @@ class RoomHub:
                 "delivery_mode": "election_live",
                 "send_text": display_text,
                 "reply_msg_id": ticket.msg_id,
+                "group_openid": group_openid,
+            }
+        if group_openid and self._can_send_active(member):
+            return {
+                "should_send": True,
+                "delivery_mode": "election_live_active",
+                "send_text": display_text,
+                "reply_msg_id": "",
                 "group_openid": group_openid,
             }
         return {"should_send": False, "delivery_mode": "election_archived"}
@@ -2202,42 +2544,87 @@ class RoomHub:
             }
         if act == "continue":
             turn = state.turns.get(state.active_turn_id) if state.active_turn_id else None
-            if turn is None or turn.cancelled or turn.paused_delegation is None:
-                return {"ok": False, "room_id": rid, "action": "continue", "message": "当前没有等待续杯的分派任务。"}
-            if turn.delegation_budget >= self.max_delegation_hard_cap:
+            if turn is None or turn.cancelled or (turn.paused_delegation is None and turn.paused_peer_mentions is None):
+                return {"ok": False, "room_id": rid, "action": "continue", "message": "当前没有等待续杯的分派或接龙任务。"}
+            if turn.paused_delegation is not None:
+                if turn.delegation_budget >= self.max_delegation_hard_cap:
+                    return {
+                        "ok": False,
+                        "room_id": rid,
+                        "action": "continue",
+                        "message": f"⏹️ 已达自动分派硬上限（{self.max_delegation_hard_cap} 轮），无法继续续杯。",
+                    }
+                turn.delegation_budget = min(self.max_delegation_hard_cap, turn.delegation_budget + 2)
+                paused = turn.paused_delegation
+                turn.paused_delegation = None
+                targets = [str(t) for t in (paused.get("targets") or []) if str(t) in state.members and state.members[str(t)].online]
+                takeover_ids = {str(t) for t in (paused.get("takeover_ids") or [])}
+                next_round = int(paused.get("next_round") or (turn.delegation_round + 1))
+                if not targets:
+                    return {"ok": False, "room_id": rid, "action": "continue", "message": "⚠️ 等待续杯的目标成员当前均不在线。"}
+                self._dispatch_delegation_round(
+                    state,
+                    turn,
+                    targets=targets,
+                    next_round=next_round,
+                    source_text=str(paused.get("source_text") or ""),
+                    takeover_ids=takeover_ids,
+                )
+                self._advance_waiting_chain(state, turn)
+                return {
+                    "ok": True,
+                    "room_id": rid,
+                    "action": "continue",
+                    "mode": "delegation",
+                    "new_budget": turn.delegation_budget,
+                    "round": next_round,
+                    "targets": targets,
+                    "message": (
+                        f"▶️ 已续杯 2 轮（当前上限 {turn.delegation_budget}/{self.max_delegation_hard_cap} 轮），"
+                        f"正在继续派发第 {next_round} 轮任务…"
+                    ),
+                }
+
+            if turn.peer_hop_budget >= self.max_peer_hops_hard_cap:
                 return {
                     "ok": False,
                     "room_id": rid,
                     "action": "continue",
-                    "message": f"⏹️ 已达自动分派硬上限（{self.max_delegation_hard_cap} 轮），无法继续续杯。",
+                    "message": f"⏹️ 已达互 @ 接龙硬上限（{self.max_peer_hops_hard_cap} 跳），无法继续续杯。",
                 }
-            turn.delegation_budget = min(self.max_delegation_hard_cap, turn.delegation_budget + 2)
-            paused = turn.paused_delegation
-            turn.paused_delegation = None
-            targets = [str(t) for t in (paused.get("targets") or []) if str(t) in state.members and state.members[str(t)].online]
-            takeover_ids = {str(t) for t in (paused.get("takeover_ids") or [])}
-            next_round = int(paused.get("next_round") or (turn.delegation_round + 1))
+            turn.peer_hop_budget = min(self.max_peer_hops_hard_cap, turn.peer_hop_budget + 3)
+            turn.peer_mention_counts.clear()
+            paused_peer = turn.paused_peer_mentions or {}
+            turn.paused_peer_mentions = None
+            queued_ids = {str(item.get("target_id") or "") for item in turn.peer_queue}
+            targets = [
+                str(t)
+                for t in (paused_peer.get("targets") or [])
+                if str(t) in state.members and state.members[str(t)].online and str(t) not in queued_ids
+            ]
             if not targets:
                 return {"ok": False, "room_id": rid, "action": "continue", "message": "⚠️ 等待续杯的目标成员当前均不在线。"}
-            self._dispatch_delegation_round(
-                state,
-                turn,
-                targets=targets,
-                next_round=next_round,
-                source_text=str(paused.get("source_text") or ""),
-                takeover_ids=takeover_ids,
-            )
-            self._advance_waiting_chain(state, turn)
+            for tid in targets:
+                turn.peer_queue.append(
+                    {
+                        "target_id": tid,
+                        "source_member_id": str(paused_peer.get("source_member_id") or ""),
+                        "source_name": str(paused_peer.get("source_name") or ""),
+                        "source_text": str(paused_peer.get("source_text") or ""),
+                        "source_seq": int(paused_peer.get("source_seq") or 0),
+                    }
+                )
+            self._dispatch_next_peer_mention(state, turn)
             return {
                 "ok": True,
                 "room_id": rid,
                 "action": "continue",
-                "new_budget": turn.delegation_budget,
-                "round": next_round,
+                "mode": "peer_mention",
+                "new_budget": turn.peer_hop_budget,
                 "targets": targets,
                 "message": (
-                    f"▶️ 已续杯 2 轮（当前上限 {turn.delegation_budget}/{self.max_delegation_hard_cap} 轮），"
-                    f"正在继续派发第 {next_round} 轮任务…"
+                    f"▶️ 已续杯 3 跳互 @ 接龙（当前上限 {turn.peer_hop_budget}/{self.max_peer_hops_hard_cap} 跳），"
+                    "正在继续接力…"
                 ),
             }
         raise ValueError(f"Unsupported control action: {action!r}")
@@ -2274,6 +2661,9 @@ class RoomHub:
             "delegation_round": active_turn.delegation_round if active_turn else 0,
             "delegation_budget": active_turn.delegation_budget if active_turn else self.max_delegation_rounds,
             "paused_delegation": bool(active_turn and active_turn.paused_delegation is not None),
+            "peer_hops_used": active_turn.peer_hops_used if active_turn else 0,
+            "peer_hop_budget": active_turn.peer_hop_budget if active_turn else self.max_peer_hops,
+            "paused_peer_mentions": bool(active_turn and active_turn.paused_peer_mentions is not None),
             "decision_paused": bool(active_turn and active_turn.decision_paused),
             "pending_inauguration": self.store.pending_inauguration(rid) is not None,
             "election": state.active_election.to_status_dict() if (state and state.active_election and state.active_election.phase in ("speech", "vote")) else None,
@@ -2456,6 +2846,11 @@ class RoomHTTPServer:
                     relay_mode=str(body_obj.get("relay_mode") or "summary"),
                     group_openid=str(body_obj.get("group_openid") or ""),
                     bot_user_id=str(body_obj.get("bot_user_id") or ""),
+                    allow_active_fallback=(
+                        bool(body_obj.get("allow_active_fallback"))
+                        if body_obj.get("allow_active_fallback") is not None
+                        else None
+                    ),
                     last_seen_seq=body_obj.get("last_seen_seq"),
                 )
                 await self._send_json(writer, 200, "OK", res)

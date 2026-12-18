@@ -86,6 +86,7 @@ class RoomMember:
     relay_mode: str = "summary"  # "summary" | "relay" | "off"
     group_openid: str = ""
     bot_user_id: str = ""
+    allow_active_fallback: bool = False
     last_seen_seq: int = 0
     registered_at: float = field(default_factory=time.time)
     last_heartbeat_at: float = field(default_factory=time.time)
