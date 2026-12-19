@@ -38,16 +38,19 @@ from mochipaw.room.scheduler import TurnPlan, draw_waiting_order, plan_turn
 from mochipaw.room.store import RoomStore
 from mochipaw.room.valves import (
     DELEGATE_MARKER,
+    DISCUSS_MARKER,
     NEED_DECISION_MARKER,
     NEED_DECISION_NOTICE,
     SKIP_MARKER,
     extract_mentioned_member_ids,
     has_delegate_marker,
+    has_discuss_marker,
     has_everyone_mention,
     has_need_decision_marker,
     is_skip_reply,
     resolve_user_explicit_mentions,
     strip_delegate_marker,
+    strip_discuss_marker,
     strip_need_decision_marker,
     strip_qq_mention_tags,
 )
@@ -143,6 +146,14 @@ class _TurnState:
     peer_queue: deque[dict[str, Any]] = field(default_factory=deque)
     peer_active_target: str | None = None
     paused_peer_mentions: dict[str, Any] | None = None
+    discussion_round: int = 0
+    discussion_budget: int = 0
+    active_discussion_targets: set[str] = field(default_factory=set)
+    active_discussion_results: list[tuple[str, str, str]] = field(default_factory=list)
+    paused_discussion: dict[str, Any] | None = None
+    discussion_timeout_task: asyncio.Task[None] | None = None
+    discussion_report_dispatched_round: int = 0
+    discussion_report_in_flight: bool = False
     pending_summary_items: list[tuple[str, str]] = field(default_factory=list)
     report_in_flight: bool = False
 
@@ -176,6 +187,9 @@ class RoomHub:
         member_reply_probability: float = 0.5,
         max_delegation_rounds: int = 3,
         max_delegation_hard_cap: int = 12,
+        max_discussion_rounds: int = 8,
+        max_discussion_hard_cap: int = 16,
+        discussion_member_timeout_seconds: float = 180.0,
         max_peer_hops: int = 6,
         max_peer_hops_hard_cap: int = 12,
         max_peer_mentions_per_member: int = 2,
@@ -198,6 +212,9 @@ class RoomHub:
         self.member_reply_probability = min(1.0, max(0.0, float(member_reply_probability)))
         self.max_delegation_rounds = max(0, int(max_delegation_rounds))
         self.max_delegation_hard_cap = max(self.max_delegation_rounds, int(max_delegation_hard_cap))
+        self.max_discussion_rounds = max(0, int(max_discussion_rounds))
+        self.max_discussion_hard_cap = max(self.max_discussion_rounds, int(max_discussion_hard_cap))
+        self.discussion_member_timeout_seconds = max(0.0, float(discussion_member_timeout_seconds))
         self.max_peer_hops = max(0, int(max_peer_hops))
         self.max_peer_hops_hard_cap = max(self.max_peer_hops, int(max_peer_hops_hard_cap))
         self.max_peer_mentions_per_member = max(1, int(max_peer_mentions_per_member))
@@ -223,6 +240,8 @@ class RoomHub:
             for turn in state.turns.values():
                 if turn.coalesce_task is not None and not turn.coalesce_task.done():
                     turn.coalesce_task.cancel()
+                if turn.discussion_timeout_task is not None and not turn.discussion_timeout_task.done():
+                    turn.discussion_timeout_task.cancel()
                 if turn.lead_done_event is not None:
                     turn.lead_done_event.set()
             for waiters in state.poll_waiters.values():
@@ -353,6 +372,11 @@ class RoomHub:
                         turn.lead_done_event.set()
                 if turn.peer_active_target == mid:
                     turn.peer_active_target = None
+                if mid in turn.active_discussion_targets:
+                    turn.active_discussion_targets.discard(mid)
+                    disp = member.display_name if member is not None else mid
+                    turn.active_discussion_results.append((mid, disp, "离线缺席"))
+                    self._maybe_dispatch_discuss_report(state, turn)
                 if turn.member_states.get(mid) in ("queued", "dispatched", "peer_queued"):
                     turn.member_states[mid] = "failed"
                     self._dispatch_next_peer_mention(state, turn)
@@ -567,6 +591,11 @@ class RoomHub:
                 prev.peer_active_target = None
                 prev.paused_peer_mentions = None
                 prev.paused_delegation = None
+                prev.paused_discussion = None
+                prev.active_discussion_targets.clear()
+                prev.discussion_report_in_flight = False
+                if prev.discussion_timeout_task is not None and not prev.discussion_timeout_task.done():
+                    prev.discussion_timeout_task.cancel()
                 if prev.lead_done_event is not None:
                     prev.lead_done_event.set()
                 if prev.coalesce_task is not None and not prev.coalesce_task.done():
@@ -789,6 +818,7 @@ class RoomHub:
         )
         turn.plan = plan
         turn.delegation_budget = self.max_delegation_rounds
+        turn.discussion_budget = self.max_discussion_rounds
         turn.peer_hop_budget = self.max_peer_hops
         if plan.is_public and plan.lead_id:
             turn.lead_done_event = asyncio.Event()
@@ -850,6 +880,31 @@ class RoomHub:
             )
             if source_text.strip():
                 lines.append(f"主控分派说明：\n{utf8_truncate(source_text.strip(), 2048)}")
+        elif kind == "discuss":
+            disc_round = int(delegation_round or turn.discussion_round or 1)
+            disc_limit = int(delegation_limit or turn.discussion_budget or self.max_discussion_rounds)
+            lines.append(
+                f"主持人「{lead_name}」发起第 {disc_round}/{disc_limit} 轮公开讨论："
+                "请直接发表你的观点、补充或反对理由（如完全认同且无补充，简洁回复「同意，无补充」即可）；"
+                "发言后无需手动 @ 主持人，全员表态后宿主会自动回调主持人。"
+            )
+            if source_text.strip():
+                lines.append(f"本轮讨论议题：\n{utf8_truncate(source_text.strip(), 2048)}")
+        elif kind == "discuss_report":
+            disc_round = int(delegation_round or turn.discussion_round or 1)
+            disc_limit = int(delegation_limit or turn.discussion_budget or self.max_discussion_rounds)
+            res_parts = [f"{disp}({st})" for _mid, disp, st in (delegation_results or [])]
+            res_note = f"（{'、'.join(res_parts)}）" if res_parts else ""
+            lines.append(
+                f"第 {disc_round}/{disc_limit} 轮公开讨论已全部表态{res_note}。"
+                "请忠实归纳本轮结论（保留重要分歧，绝不替缺席者做决定）。"
+                f"如需推进下一轮公开讨论，请 @ 成员并在末尾另起一行输出 {DISCUSS_MARKER}；"
+                f"若本议题可收尾或等待用户拍板，直接正常回复（不带 {DISCUSS_MARKER}）讨论即自动结束。"
+            )
+            if summary_items:
+                lines.append("未直发成员的完整回复（请一并汇总给用户）：")
+                for disp, txt in summary_items:
+                    lines.append(f"- 【{disp}】{utf8_truncate(txt, 1500)}")
         elif kind == "peer_mention":
             who = (source_name or "群友").strip()
             lines.append(
@@ -874,19 +929,27 @@ class RoomHub:
         peer_planned = turn.peer_hops_used + len(turn.peer_queue)
         peer_rem = max(0, turn.peer_hop_budget - peer_planned)
 
-        if is_lead and kind in ("user", "report") and others and not summary_only:
+        if is_lead and kind in ("user", "report", "discuss_report") and others and not summary_only:
             names_str = "、".join(f"@{m.display_name}" for m in others)
             can_delegate = delegation_limit > 0 and not (kind == "report" and delegation_round >= delegation_limit)
+            can_discuss = turn.discussion_budget > 0 and not (
+                kind == "discuss_report" and turn.discussion_round >= turn.discussion_budget
+            )
             if peer_rem > 0:
                 lines.append(
                     f"闲聊想 cue 群友接梗或追问，可直接写 @名字（可点名：{names_str}；本轮剩余 {peer_rem} 跳，不用每句都 @）。"
+                )
+            if can_discuss:
+                lines.append(
+                    f"若需要发起公开多人讨论/评审并等全员表态后自动回调你，请写 @名字 说明议题，并在回复末尾另起一行输出 {DISCUSS_MARKER}"
+                    f"（上限 {turn.discussion_budget} 轮，不消耗闲聊跳数；不带标记即自动结案）。"
                 )
             if can_delegate:
                 lines.append(
                     f"若需要正式分工干活并由你最后整合汇报，请写 @名字 说明分工，并在回复末尾另起一行输出 {DELEGATE_MARKER}"
                     f"（代码与链接中的 @ 不生效；上限 {delegation_limit} 轮）。"
                 )
-            elif peer_rem == 0:
+            elif not can_discuss and peer_rem == 0:
                 lines.append("本轮互 @ 接龙与分派均已达上限，请自然收尾，不要再 @ 成员。")
         elif kind in ("user", "peer_mention") and others and not summary_only:
             names_str = "、".join(f"@{m.display_name}" for m in others)
@@ -1071,6 +1134,207 @@ class RoomHub:
         )
         return ""
 
+    def _schedule_discussion_timeout(self, state: _RoomState, turn: _TurnState, disc_round: int) -> None:
+        if turn.discussion_timeout_task is not None and not turn.discussion_timeout_task.done():
+            turn.discussion_timeout_task.cancel()
+        turn.discussion_timeout_task = None
+        if self.discussion_member_timeout_seconds <= 0.0:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        delay = float(self.discussion_member_timeout_seconds)
+
+        async def _watch() -> None:
+            try:
+                await asyncio.sleep(delay)
+            except asyncio.CancelledError:
+                return
+            if (
+                self._shutdown
+                or turn.cancelled
+                or turn.decision_paused
+                or state.active_turn_id != turn.turn_id
+                or turn.discussion_round != disc_round
+                or not turn.active_discussion_targets
+            ):
+                return
+            absent_ids = sorted(turn.active_discussion_targets)
+            turn.active_discussion_targets.clear()
+            names: list[str] = []
+            for aid in absent_ids:
+                mem = state.members.get(aid)
+                disp = mem.display_name if mem is not None else aid
+                names.append(disp)
+                turn.active_discussion_results.append((aid, disp, "超时缺席"))
+                if turn.member_states.get(aid) in ("queued", "dispatched"):
+                    turn.member_states[aid] = "failed"
+                # Drop any unpolled discuss job for the timed-out member
+                q = state.pending_jobs.get(aid)
+                if q:
+                    kept = deque(j for j in q if not (j.turn_id == turn.turn_id and j.kind == "discuss"))
+                    q.clear()
+                    q.extend(kept)
+            self.store.append(
+                state.room_id,
+                RoomEvent(
+                    room_id=state.room_id,
+                    turn_id=turn.turn_id,
+                    kind="notice",
+                    speaker_id="system",
+                    speaker_name="系统",
+                    role="system",
+                    text=f"公开讨论第 {disc_round} 轮成员 {'、'.join(names)} 超时缺席，已自动继续回调主持人。",
+                    meta={"discussion_round": disc_round, "absent_ids": absent_ids, "internal": True},
+                ),
+            )
+            self._maybe_dispatch_discuss_report(state, turn)
+
+        turn.discussion_timeout_task = loop.create_task(
+            _watch(),
+            name=f"room:discuss_timeout:{state.room_id}:{turn.turn_id}:{disc_round}",
+        )
+
+    def _dispatch_discussion_round(
+        self,
+        state: _RoomState,
+        turn: _TurnState,
+        *,
+        targets: list[str],
+        next_round: int,
+        source_text: str,
+        takeover_ids: set[str] | None = None,
+    ) -> None:
+        takeover = takeover_ids or set()
+        turn.discussion_round = next_round
+        turn.active_discussion_targets = set(targets)
+        turn.active_discussion_results = []
+        for tid in targets:
+            turn.slot_jobs[tid] = {
+                "kind": "discuss",
+                "may_skip": False,
+                "delegation_round": next_round,
+                "delegation_limit": turn.discussion_budget,
+                "source_text": source_text,
+            }
+            if tid in takeover and turn.member_states.get(tid) == "queued":
+                continue
+            self._dispatch_slot(state, turn, tid)
+        self._schedule_discussion_timeout(state, turn, next_round)
+
+    def _maybe_discuss_from_lead(
+        self,
+        state: _RoomState,
+        turn: _TurnState,
+        lead_member: RoomMember,
+        raw_reply_text: str,
+        source_seq: int,
+        *,
+        job_kind: str,
+        is_public_round: bool,
+    ) -> str:
+        """Start or continue a moderator-driven public discussion round (`[[DISCUSS]]`)."""
+        if turn.cancelled or turn.decision_paused or job_kind not in ("user", "report", "discuss_report"):
+            return ""
+        online = [m for m in state.members.values() if m.online]
+        requested = extract_mentioned_member_ids(raw_reply_text, online, exclude_member_id=lead_member.member_id)
+        if not requested and has_everyone_mention("", raw_reply_text):
+            requested = [m.member_id for m in online if m.member_id != lead_member.member_id]
+        if not requested:
+            return ""
+
+        eligible: list[str] = []
+        takeover_ids: set[str] = set()
+        for tid in requested:
+            st = turn.member_states.get(tid)
+            if st == "queued":
+                takeover_ids.add(tid)
+            eligible.append(tid)
+
+        if not eligible:
+            return ""
+
+        next_round = turn.discussion_round + 1
+        if next_round > turn.discussion_budget:
+            if next_round <= self.max_discussion_hard_cap:
+                turn.paused_discussion = {
+                    "targets": eligible,
+                    "takeover_ids": list(takeover_ids),
+                    "next_round": next_round,
+                    "source_text": raw_reply_text,
+                    "source_seq": source_seq,
+                }
+                return (
+                    f"⏸️ 本轮公开讨论已达 {turn.discussion_budget} 轮上限，发 /continue 可再续 4 轮"
+                    f"（硬上限 {self.max_discussion_hard_cap} 轮）。"
+                )
+            return f"⏹️ 本轮公开讨论已达硬上限（{self.max_discussion_hard_cap} 轮），未再继续推进。"
+
+        self._dispatch_discussion_round(
+            state,
+            turn,
+            targets=eligible,
+            next_round=next_round,
+            source_text=raw_reply_text,
+            takeover_ids=takeover_ids,
+        )
+        return ""
+
+    def _maybe_dispatch_discuss_report(self, state: _RoomState, turn: _TurnState) -> None:
+        if (
+            turn.cancelled
+            or turn.decision_paused
+            or turn.discussion_report_in_flight
+            or turn.active_discussion_targets
+            or not turn.active_discussion_results
+        ):
+            return
+        if turn.discussion_report_dispatched_round >= turn.discussion_round:
+            return
+        lead_id = self.resolve_lead_id(state.room_id)
+        if not lead_id:
+            return
+        lead_member = state.members.get(lead_id)
+        if lead_member is None or not lead_member.online:
+            return
+        if turn.discussion_timeout_task is not None and not turn.discussion_timeout_task.done():
+            turn.discussion_timeout_task.cancel()
+        turn.discussion_timeout_task = None
+        turn.discussion_report_dispatched_round = turn.discussion_round
+        summary_items = list(turn.pending_summary_items)
+        turn.pending_summary_items.clear()
+        results = list(turn.active_discussion_results)
+        turn.active_discussion_results.clear()
+        guidance = self._compose_prompt_guidance(
+            state,
+            turn,
+            lead_member,
+            kind="discuss_report",
+            is_lead=True,
+            may_skip=False,
+            delegation_round=turn.discussion_round,
+            delegation_limit=turn.discussion_budget,
+            summary_items=summary_items,
+            delegation_results=results,
+            summary_only=False,
+        )
+        job = self._build_user_dispatch_job(
+            state,
+            turn,
+            lead_member,
+            is_lead=True,
+            may_skip=False,
+            prompt_suffix=guidance,
+            kind="discuss_report",
+            delegation_round=turn.discussion_round,
+            delegation_limit=turn.discussion_budget,
+            exclude_user_seq=True,
+            meta={"summary_only": False, "discussion_round": turn.discussion_round},
+        )
+        turn.discussion_report_in_flight = True
+        self._enqueue_job(state, job)
+
     def _maybe_enqueue_peer_mentions(
         self,
         state: _RoomState,
@@ -1164,6 +1428,8 @@ class RoomHub:
             or turn.peer_active_target is not None
             or turn.active_delegation_targets
             or turn.report_in_flight
+            or turn.active_discussion_targets
+            or turn.discussion_report_in_flight
         ):
             return None
         lead_id = self.resolve_lead_id(state.room_id)
@@ -1221,7 +1487,12 @@ class RoomHub:
         return None
 
     def _has_pending_non_report_work(self, turn: _TurnState) -> bool:
-        if turn.active_delegation_targets or turn.peer_active_target or turn.peer_queue:
+        if (
+            turn.active_delegation_targets
+            or turn.active_discussion_targets
+            or turn.peer_active_target
+            or turn.peer_queue
+        ):
             return True
         for st in turn.member_states.values():
             if st in ("queued", "dispatched", "peer_queued"):
@@ -1400,6 +1671,8 @@ class RoomHub:
 
         if job_kind == "report" and turn is not None:
             turn.report_in_flight = False
+        if job_kind == "discuss_report" and turn is not None:
+            turn.discussion_report_in_flight = False
         if job_kind == "peer_mention" and turn is not None and turn.peer_active_target == mid:
             turn.peer_active_target = None
 
@@ -1424,9 +1697,19 @@ class RoomHub:
                 return True
             return False
 
+        def _record_discussion_outcome(label: str) -> bool:
+            if turn is not None and job_kind == "discuss" and mid in turn.active_discussion_targets:
+                j_round = int(job.delegation_round or 0) if job is not None else 0
+                if j_round and j_round != turn.discussion_round:
+                    return False
+                turn.active_discussion_targets.discard(mid)
+                turn.active_discussion_results.append((mid, display_name, label))
+                return True
+            return False
+
         if not ok or not clean_text:
             if turn is not None:
-                if job_kind != "report":
+                if job_kind not in ("report", "discuss_report"):
                     turn.member_states[mid] = "failed" if not ok else "done"
             if not ok and (clean_text or error):
                 self.store.append(
@@ -1445,6 +1728,8 @@ class RoomHub:
             _settle_lead_if_needed()
             if _record_delegation_outcome("失败" if not ok else "空回复") and turn is not None:
                 self._maybe_dispatch_report(state, turn)
+            if _record_discussion_outcome("失败" if not ok else "空回复") and turn is not None:
+                self._maybe_dispatch_discuss_report(state, turn)
             if turn is not None:
                 self._dispatch_next_peer_mention(state, turn)
                 self._advance_waiting_chain(state, turn)
@@ -1513,17 +1798,24 @@ class RoomHub:
 
         needs_decision = has_need_decision_marker(clean_text)
         wants_delegate = has_delegate_marker(clean_text)
+        wants_discuss = has_discuss_marker(clean_text)
         body_text = clean_text
         if needs_decision:
             body_text = strip_need_decision_marker(body_text)
         if wants_delegate:
             body_text = strip_delegate_marker(body_text)
+        if wants_discuss:
+            body_text = strip_discuss_marker(body_text)
         send_text = body_text
         if needs_decision:
             send_text = f"{body_text}\n\n{NEED_DECISION_NOTICE}".strip() if body_text else NEED_DECISION_NOTICE
             if turn is not None:
                 turn.decision_paused = True
                 turn.paused_delegation = None
+                turn.paused_discussion = None
+                turn.active_discussion_targets.clear()
+                if turn.discussion_timeout_task is not None and not turn.discussion_timeout_task.done():
+                    turn.discussion_timeout_task.cancel()
                 turn.paused_peer_mentions = None
                 turn.peer_queue.clear()
 
@@ -1571,16 +1863,36 @@ class RoomHub:
                     member.last_seen_seq = job.context_upto_seq
             elif ev.seq > member.last_seen_seq:
                 member.last_seen_seq = ev.seq
-        if turn is not None and job_kind != "report":
+        if turn is not None and job_kind not in ("report", "discuss_report"):
             turn.member_states[mid] = "done"
 
-        # Formal task delegation (lead + explicit [[DELEGATE]]) vs casual peer-mention relay (default @name).
+        # Moderator-driven public discussion (`[[DISCUSS]]`) vs formal delegation (`[[DELEGATE]]`) vs casual `@name`.
         if (
             turn is not None
             and member is not None
             and mid == lead_id
+            and wants_discuss
+            and job_kind in ("user", "report", "discuss_report")
+            and not summary_only
+            and not needs_decision
+        ):
+            discuss_notice = self._maybe_discuss_from_lead(
+                state,
+                turn,
+                member,
+                body_text,
+                ev.seq,
+                job_kind=job_kind,
+                is_public_round=bool(plan and plan.is_public),
+            )
+            if discuss_notice:
+                send_text = f"{send_text}\n\n{discuss_notice}".strip()
+        elif (
+            turn is not None
+            and member is not None
+            and mid == lead_id
             and wants_delegate
-            and job_kind in ("user", "report")
+            and job_kind in ("user", "report", "discuss_report")
             and not summary_only
             and not needs_decision
         ):
@@ -1590,7 +1902,7 @@ class RoomHub:
                 member,
                 body_text,
                 ev.seq,
-                job_kind=job_kind,
+                job_kind="report" if job_kind == "discuss_report" else job_kind,
                 is_public_round=bool(plan and plan.is_public),
             )
             if delegate_notice:
@@ -1598,7 +1910,7 @@ class RoomHub:
         elif (
             turn is not None
             and member is not None
-            and job_kind in ("user", "report", "peer_mention")
+            and job_kind in ("user", "report", "discuss_report", "peer_mention")
             and not summary_only
             and not needs_decision
         ):
@@ -1677,6 +1989,8 @@ class RoomHub:
 
         if _record_delegation_outcome("完成") and turn is not None:
             self._maybe_dispatch_report(state, turn)
+        if _record_discussion_outcome("完成") and turn is not None:
+            self._maybe_dispatch_discuss_report(state, turn)
         if turn is not None:
             self._dispatch_next_peer_mention(state, turn)
             self._advance_waiting_chain(state, turn)
@@ -2544,8 +2858,16 @@ class RoomHub:
             }
         if act == "continue":
             turn = state.turns.get(state.active_turn_id) if state.active_turn_id else None
-            if turn is None or turn.cancelled or (turn.paused_delegation is None and turn.paused_peer_mentions is None):
-                return {"ok": False, "room_id": rid, "action": "continue", "message": "当前没有等待续杯的分派或接龙任务。"}
+            if (
+                turn is None
+                or turn.cancelled
+                or (
+                    turn.paused_delegation is None
+                    and turn.paused_discussion is None
+                    and turn.paused_peer_mentions is None
+                )
+            ):
+                return {"ok": False, "room_id": rid, "action": "continue", "message": "当前没有等待续杯的分派、讨论或接龙任务。"}
             if turn.paused_delegation is not None:
                 if turn.delegation_budget >= self.max_delegation_hard_cap:
                     return {
@@ -2582,6 +2904,49 @@ class RoomHub:
                     "message": (
                         f"▶️ 已续杯 2 轮（当前上限 {turn.delegation_budget}/{self.max_delegation_hard_cap} 轮），"
                         f"正在继续派发第 {next_round} 轮任务…"
+                    ),
+                }
+
+            if turn.paused_discussion is not None:
+                if turn.discussion_budget >= self.max_discussion_hard_cap:
+                    return {
+                        "ok": False,
+                        "room_id": rid,
+                        "action": "continue",
+                        "message": f"⏹️ 已达公开讨论硬上限（{self.max_discussion_hard_cap} 轮），无法继续续杯。",
+                    }
+                turn.discussion_budget = min(self.max_discussion_hard_cap, turn.discussion_budget + 4)
+                paused_disc = turn.paused_discussion
+                turn.paused_discussion = None
+                targets = [
+                    str(t)
+                    for t in (paused_disc.get("targets") or [])
+                    if str(t) in state.members and state.members[str(t)].online
+                ]
+                takeover_ids = {str(t) for t in (paused_disc.get("takeover_ids") or [])}
+                next_round = int(paused_disc.get("next_round") or (turn.discussion_round + 1))
+                if not targets:
+                    return {"ok": False, "room_id": rid, "action": "continue", "message": "⚠️ 等待续杯的讨论成员当前均不在线。"}
+                self._dispatch_discussion_round(
+                    state,
+                    turn,
+                    targets=targets,
+                    next_round=next_round,
+                    source_text=str(paused_disc.get("source_text") or ""),
+                    takeover_ids=takeover_ids,
+                )
+                self._advance_waiting_chain(state, turn)
+                return {
+                    "ok": True,
+                    "room_id": rid,
+                    "action": "continue",
+                    "mode": "discussion",
+                    "new_budget": turn.discussion_budget,
+                    "round": next_round,
+                    "targets": targets,
+                    "message": (
+                        f"▶️ 已续杯 4 轮公开讨论（当前上限 {turn.discussion_budget}/{self.max_discussion_hard_cap} 轮），"
+                        f"正在继续推进第 {next_round} 轮讨论…"
                     ),
                 }
 
@@ -2661,6 +3026,9 @@ class RoomHub:
             "delegation_round": active_turn.delegation_round if active_turn else 0,
             "delegation_budget": active_turn.delegation_budget if active_turn else self.max_delegation_rounds,
             "paused_delegation": bool(active_turn and active_turn.paused_delegation is not None),
+            "discussion_round": active_turn.discussion_round if active_turn else 0,
+            "discussion_budget": active_turn.discussion_budget if active_turn else self.max_discussion_rounds,
+            "paused_discussion": bool(active_turn and active_turn.paused_discussion is not None),
             "peer_hops_used": active_turn.peer_hops_used if active_turn else 0,
             "peer_hop_budget": active_turn.peer_hop_budget if active_turn else self.max_peer_hops,
             "paused_peer_mentions": bool(active_turn and active_turn.paused_peer_mentions is not None),

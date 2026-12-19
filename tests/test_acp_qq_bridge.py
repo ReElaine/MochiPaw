@@ -1337,7 +1337,9 @@ for raw in sys.stdin:
                         if len(platform.sent_messages) >= 1:
                             break
                         await asyncio.sleep(0.05)
-                    self.assertIn("AGY_REPLY:agy-sess-1:你好AGY", _msg_txt(platform.sent_messages[-1]))
+                    first_reply = _msg_txt(platform.sent_messages[-1])
+                    self.assertIn("AGY_REPLY:agy-sess-1:", first_reply)
+                    self.assertIn("你好AGY", first_reply)
 
                     cnt = len(platform.sent_messages)
                     await platform.push_c2c_event("h2", "OPENID_HOT", "/backend", seq=2)
@@ -1386,7 +1388,8 @@ for raw in sys.stdin:
                             break
                         await asyncio.sleep(0.05)
                     dsh_reply = _msg_txt(platform.sent_messages[-1])
-                    self.assertIn("DSH_REPLY:dsh-sess-1:你好DSH", dsh_reply)
+                    self.assertIn("DSH_REPLY:dsh-sess-1:", dsh_reply)
+                    self.assertIn("你好DSH", dsh_reply)
                     self.assertIn(f"mcp=http://127.0.0.1:{mcp_port_before}/mcp", dsh_reply)
 
                     cnt = len(platform.sent_messages)
@@ -1425,7 +1428,9 @@ for raw in sys.stdin:
                         if len(platform.sent_messages) > cnt:
                             break
                         await asyncio.sleep(0.05)
-                    self.assertIn("AGY_REPLY:agy-sess-1:回来了", _msg_txt(platform.sent_messages[-1]))
+                    back_reply = _msg_txt(platform.sent_messages[-1])
+                    self.assertIn("AGY_REPLY:agy-sess-1:", back_reply)
+                    self.assertIn("回来了", back_reply)
 
                     svc.acp._command_overrides_by_backend["dsh"] = [sys.executable, "-c", "import sys; sys.exit(2)"]
                     cnt = len(platform.sent_messages)

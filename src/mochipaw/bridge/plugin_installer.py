@@ -179,6 +179,14 @@ def install_agy_plugin(
         desired.append(f"read_file({_norm_perm_path(data_dir_abs)})")
         if not inbound_dir_abs.is_relative_to(data_dir_abs):
             desired.append(f"read_file({_norm_perm_path(inbound_dir_abs)})")
+        shared_raw = (config.runtime.shared_dir or "").strip()
+        if shared_raw:
+            shared_abs = Path(shared_raw)
+            if not shared_abs.is_absolute():
+                shared_abs = Path(config_path).resolve().parent / shared_abs
+            shared_abs = shared_abs.resolve()
+            if not shared_abs.is_relative_to(data_dir_abs):
+                desired.append(f"read_file({_norm_perm_path(shared_abs)})")
         added: list[str] = []
         for rule in desired:
             if rule not in allow:

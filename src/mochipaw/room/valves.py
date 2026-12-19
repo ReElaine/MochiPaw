@@ -7,6 +7,7 @@ from mochipaw.room.models import RoomMember
 
 SKIP_MARKER = "[[SKIP]]"
 DELEGATE_MARKER = "[[DELEGATE]]"
+DISCUSS_MARKER = "[[DISCUSS]]"
 NEED_DECISION_MARKER = "[[NEED_USER_DECISION]]"
 NEED_DECISION_NOTICE = "⏸️ 等待你的决定"
 
@@ -137,6 +138,18 @@ def has_delegate_marker(text: str) -> bool:
 def strip_delegate_marker(text: str) -> str:
     """Remove `[[DELEGATE]]` from prose only (preserving occurrences inside code/links)."""
     return _strip_prose_marker(text, DELEGATE_MARKER)
+
+
+def has_discuss_marker(text: str) -> bool:
+    """Return True if `[[DISCUSS]]` appears in Markdown prose (outside code/links)."""
+    if DISCUSS_MARKER not in (text or ""):
+        return False
+    return DISCUSS_MARKER in mask_markdown_non_prose(text)
+
+
+def strip_discuss_marker(text: str) -> str:
+    """Remove `[[DISCUSS]]` from prose only (preserving occurrences inside code/links)."""
+    return _strip_prose_marker(text, DISCUSS_MARKER)
 
 
 def has_need_decision_marker(text: str) -> bool:

@@ -63,10 +63,23 @@ plugins:
 runtime:
   data_dir: "data"
   screenshot_dir: "data\\screenshots"
+  # 可选：宿主私有运行态元数据目录（存放 managed_pids.json / restart_notice.json；留空默认复用 data_dir）
+  state_dir: ""
+  # 可选：跨 Bot 轻量共享文件交接目录（例如 data\\shared，自动纳入 qq_send_file 允许外发目录）
+  shared_dir: ""
   log_level: "INFO"
   # 按需看图（include_image=True）与外发截图压缩尺寸和 JPEG 质量
   vision_max_width: 1280
   vision_jpeg_quality: 75
+  # 临时文件定时滚动清理（仅扫 qq_inbound / screenshots / 轮转旧日志，跳过活日志，绝不碰长期文件）
+  cleanup_enabled: true
+  inbound_retention_days: 30
+  inbound_max_mb: 1024
+  screenshot_retention_days: 3
+  screenshot_failure_retention_days: 14
+  screenshot_max_mb: 512
+  log_retention_days: 14
+  log_max_mb: 200
 
 # 官方 QQ 机器人（WebSocket 私聊 C2C 模式，配合 mochipaw acp-qq 使用）
 qq_official:
@@ -77,6 +90,9 @@ qq_official:
   sandbox: false
   # 允许控制机器人的 user_openid 白名单；首次留空启动后给机器人发消息会在控制台打印你的 openid，复制填入即可锁死白名单
   allowed_openids: []
+  # 可选：私聊用户称呼映射（user_openid -> 称呼，仅作对话称呼展示、不作为鉴权依据，默认不向模型暴露原始 openid）
+  user_names: {}
+    # "YOUR_C2C_USER_OPENID": "Kanna"
   # --- QQ 官方群聊（默认关闭，开启前请先在 QQ 群机器人设置中开启「获取群内全部消息」以支持免 @） ---
   group_enabled: false
   # 允许响应的群 group_openid 白名单（留空表示不限群；首次在群内发消息时日志会打印 group_openid 与 member_openid）
@@ -229,6 +245,10 @@ room:
   # 主控显式带 [[DELEGATE]] 触发的正式任务分派轮次上限（默认 3 轮暂停，发 /continue 每次 +2 轮，硬上限 12 轮）
   max_delegation_rounds: 3
   max_delegation_hard_cap: 12
+  # 主控显式带 [[DISCUSS]] 触发的群聊公开讨论自动接棒上限（默认 8 轮暂停，发 /continue 每次 +4 轮，硬上限 16 轮；成员单轮超时 180s 自动记缺席放行）
+  max_discussion_rounds: 8
+  max_discussion_hard_cap: 16
+  discussion_member_timeout_seconds: 180
   # 全体成员（含主控）日常互 @ 闲聊接龙跳数上限（默认 6 跳，发 /continue 每次 +3 跳，硬上限 12 跳；单轮每人最多被互 @ 唤醒 2 次）
   max_peer_hops: 6
   max_peer_hops_hard_cap: 12

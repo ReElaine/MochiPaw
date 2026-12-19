@@ -109,6 +109,7 @@ class QQOfficialConfig:
     client_secret: str = ""
     sandbox: bool = False
     allowed_openids: list[str] = field(default_factory=list)
+    user_names: dict[str, str] = field(default_factory=dict)  # user_openid -> configured display name for C2C/direct chat
     group_enabled: bool = False
     allowed_group_openids: list[str] = field(default_factory=list)
     allowed_group_member_openids: list[str] = field(default_factory=list)
@@ -208,10 +209,24 @@ AgyBridgeConfig = AcpBridgeConfig
 @dataclass
 class RuntimeConfig:
     data_dir: str = "data"
+    state_dir: str = ""  # optional host-private runtime metadata dir (managed_pids, restart_notice); defaults to data_dir
+    shared_dir: str = ""  # optional shared handoff directory across bots (e.g. data\shared)
     screenshot_dir: str = r"data\screenshots"
     log_level: str = "INFO"
     vision_max_width: int = 1280
     vision_jpeg_quality: int = 75
+    cleanup_enabled: bool = True
+    inbound_retention_days: int = 30
+    inbound_max_mb: int = 1024
+    screenshot_retention_days: int = 3
+    screenshot_failure_retention_days: int = 14
+    screenshot_max_mb: int = 512
+    log_retention_days: int = 14
+    log_max_mb: int = 200
+
+    def effective_state_dir(self) -> Path:
+        raw = (self.state_dir or "").strip()
+        return Path(raw) if raw else Path(self.data_dir)
 
 
 @dataclass
@@ -238,6 +253,9 @@ class RoomConfig:
     member_reply_probability: float = 0.5
     max_delegation_rounds: int = 3
     max_delegation_hard_cap: int = 12
+    max_discussion_rounds: int = 8
+    max_discussion_hard_cap: int = 16
+    discussion_member_timeout_seconds: float = 180.0
     max_peer_hops: int = 6
     max_peer_hops_hard_cap: int = 12
     max_peer_mentions_per_member: int = 2
@@ -294,6 +312,10 @@ class AppConfig:
 
     def ensure_directories(self) -> None:
         Path(self.runtime.data_dir).mkdir(parents=True, exist_ok=True)
+        if (self.runtime.state_dir or "").strip():
+            Path(self.runtime.state_dir).mkdir(parents=True, exist_ok=True)
+        if (self.runtime.shared_dir or "").strip():
+            Path(self.runtime.shared_dir).mkdir(parents=True, exist_ok=True)
         Path(self.runtime.screenshot_dir).mkdir(parents=True, exist_ok=True)
         disabled = {n.strip().lower() for n in (self.plugins.disabled or []) if str(n).strip()}
         if self.arknights.enabled and "arknights" not in disabled:
@@ -354,6 +376,18 @@ def load_config(
         qq_raw["app_id"] = str(qq_raw["app_id"]).strip()
     if "client_secret" in qq_raw and qq_raw["client_secret"] is not None:
         qq_raw["client_secret"] = str(qq_raw["client_secret"]).strip()
+    raw_c2c_alias = qq_raw.pop("c2c_user_names", None)
+    raw_user_names = qq_raw.get("user_names")
+    merged_user_names: dict[str, str] = {}
+    for src_map in (raw_c2c_alias, raw_user_names):
+        if isinstance(src_map, dict):
+            for k, v in src_map.items():
+                sk = str(k).strip()
+                sv = str(v).strip()
+                if sk and sv:
+                    merged_user_names[sk] = sv
+    if merged_user_names or "user_names" in qq_raw or raw_c2c_alias is not None:
+        qq_raw["user_names"] = merged_user_names
 
     legacy_agy = expanded.get("agy_bridge")
     modern_acp = expanded.get("acp_bridge")
@@ -480,6 +514,24 @@ def load_config(
             ark_raw[secret_key] = str(ark_raw[secret_key]).strip()
 
     runtime_raw = dict(expanded.get("runtime") or {})
+    for str_key in ("data_dir", "state_dir", "shared_dir", "screenshot_dir", "log_level"):
+        if str_key in runtime_raw and runtime_raw[str_key] is not None:
+            runtime_raw[str_key] = str(runtime_raw[str_key]).strip()
+    if "cleanup_enabled" in runtime_raw and runtime_raw["cleanup_enabled"] is not None:
+        runtime_raw["cleanup_enabled"] = _parse_bool(runtime_raw["cleanup_enabled"])
+    for int_key in (
+        "vision_max_width",
+        "vision_jpeg_quality",
+        "inbound_retention_days",
+        "inbound_max_mb",
+        "screenshot_retention_days",
+        "screenshot_failure_retention_days",
+        "screenshot_max_mb",
+        "log_retention_days",
+        "log_max_mb",
+    ):
+        if int_key in runtime_raw and runtime_raw[int_key] is not None:
+            runtime_raw[int_key] = int(runtime_raw[int_key])
     legacy_llm_raw = expanded.get("llm")
     if isinstance(legacy_llm_raw, dict):
         if "vision_max_width" not in runtime_raw and legacy_llm_raw.get("vision_max_width") is not None:
@@ -525,6 +577,8 @@ def load_config(
         "coalesce_window_ms",
         "max_delegation_rounds",
         "max_delegation_hard_cap",
+        "max_discussion_rounds",
+        "max_discussion_hard_cap",
         "max_peer_hops",
         "max_peer_hops_hard_cap",
         "max_peer_mentions_per_member",
@@ -542,6 +596,11 @@ def load_config(
         if hrs < 0.0:
             raise ValueError(f"room.election_interval_hours must be >= 0, got {hrs!r}.")
         room_raw["election_interval_hours"] = hrs
+    if "discussion_member_timeout_seconds" in room_raw and room_raw["discussion_member_timeout_seconds"] is not None:
+        d_to = float(room_raw["discussion_member_timeout_seconds"])
+        if d_to < 0.0:
+            raise ValueError(f"room.discussion_member_timeout_seconds must be >= 0, got {d_to!r}.")
+        room_raw["discussion_member_timeout_seconds"] = d_to
 
     cfg = AppConfig(
         qq_official=_construct(QQOfficialConfig, qq_raw),

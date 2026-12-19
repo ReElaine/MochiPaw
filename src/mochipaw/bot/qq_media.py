@@ -26,6 +26,8 @@ _SENSITIVE_FILE_NAMES: frozenset[str] = frozenset({
     "config.yml",
     "acp_sessions.json",
     "agy_sessions.json",
+    "managed_pids.json",
+    "restart_notice.json",
     "known_hosts",
     "authorized_keys",
     "administrators_authorized_keys",
@@ -188,6 +190,23 @@ def sanitize_inbound_filename(raw_name: str, *, fallback_stem: str = "") -> tupl
     if stem and stem.upper() in _WINDOWS_RESERVED_STEMS:
         stem = f"_{stem}"
     return stem, ext
+
+
+def detect_image_magic(data: bytes) -> tuple[str, str] | None:
+    """Detect real image `(extension, content_type)` from leading magic bytes, or None if unrecognized."""
+    if not data:
+        return None
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png", "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return ".jpg", "image/jpeg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return ".gif", "image/gif"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return ".webp", "image/webp"
+    if len(data) >= 14 and data[:2] == b"BM":
+        return ".bmp", "image/bmp"
+    return None
 
 
 def classify_inbound_attachment(

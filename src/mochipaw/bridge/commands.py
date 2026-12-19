@@ -208,7 +208,7 @@ class BridgeCommandsMixin:
 
             prev_commit, _ = get_git_head_info(self._repo_dir)
             save_restart_notice(
-                self.config.runtime.data_dir,
+                self.config.runtime.effective_state_dir(),
                 RestartNotice(
                     trigger="restart",
                     openid=msg.user_openid,
@@ -449,7 +449,7 @@ class BridgeCommandsMixin:
                     deps_note = f"依赖清单有变更，自动同步失败：{exc}"
 
             save_restart_notice(
-                self.config.runtime.data_dir,
+                self.config.runtime.effective_state_dir(),
                 RestartNotice(
                     trigger="update",
                     openid=msg.user_openid,
@@ -799,6 +799,11 @@ class BridgeCommandsMixin:
                 lines.append(
                     f"• 自动分派：第 {st.get('delegation_round', 0)}/{st.get('delegation_budget', rcfg.max_delegation_rounds)} 轮{pause_note}"
                 )
+            if st.get("discussion_round") or st.get("paused_discussion"):
+                disc_pause = "（已暂停，发 /continue 续杯）" if st.get("paused_discussion") else ""
+                lines.append(
+                    f"• 公开讨论：第 {st.get('discussion_round', 0)}/{st.get('discussion_budget', rcfg.max_discussion_rounds)} 轮{disc_pause}"
+                )
             if st.get("peer_hops_used") or st.get("paused_peer_mentions"):
                 peer_pause = "（已暂停，发 /continue 续杯）" if st.get("paused_peer_mentions") else ""
                 lines.append(
@@ -993,7 +998,7 @@ class BridgeCommandsMixin:
                 f"• /new — 开启全新 {backend_lbl} 对话（清除上下文）\n"
                 + (
                     "• /room [status|tail N|elect|lead 名字] — 共享房间状态、记录、强制选举与任命主控\n"
-                    "• /continue — 为暂停的主控分派（+2 轮）或群聊互 @ 接龙（+3 跳）续杯\n"
+                    "• /continue — 为暂停的主控分派（+2 轮）、公开讨论（+4 轮）或互 @ 接龙（+3 跳）续杯\n"
                     if self.config.room.enabled
                     else ""
                 )

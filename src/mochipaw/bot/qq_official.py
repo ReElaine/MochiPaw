@@ -6,6 +6,7 @@ import hashlib
 import inspect
 import json
 import logging
+import os
 import re
 import time
 import uuid
@@ -45,6 +46,7 @@ from mochipaw.bot.qq_media import (
     _is_loopback_url,
     _split_text_chunks,
     classify_inbound_attachment,
+    detect_image_magic,
     extract_content_disposition_filename,
     format_file_size,
     is_sensitive_outbound_path,
@@ -1020,23 +1022,78 @@ class QQOfficialBotClient:
                         skipped.append(reason)
                         continue
 
+                raw_bytes = bytes(buf)
+                effective_ctype = ctype if ctype not in _GENERIC_CONTENT_TYPES else (resp_ctype or ctype)
+                if kind == "image":
+                    magic = detect_image_magic(raw_bytes[:16])
+                    if magic is not None:
+                        magic_ext, magic_ctype = magic
+                        equiv_jpg = {magic_ext, resolved_ext} <= {".jpg", ".jpeg"}
+                        if magic_ext != resolved_ext and not equiv_jpg:
+                            logger.info(
+                                "Corrected QQ inbound image format by magic bytes: %s -> %s (%s)",
+                                resolved_ext or "unknown",
+                                magic_ext,
+                                display_label,
+                            )
+                            resolved_ext = magic_ext
+                            effective_ctype = magic_ctype
+
                 safe_stem = stem or ("image" if kind == "image" else "file")
                 display_filename = f"{safe_stem}{resolved_ext}"
-                ts_tag = f"qq_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
-                disk_name = f"{ts_tag}_{safe_stem}{resolved_ext}" if stem else f"{ts_tag}{resolved_ext}"
-                out_path = (save_dir_resolved / disk_name).resolve()
-                # Defense-in-depth: guarantee final write stays strictly inside inbound_media_dir
-                out_path.relative_to(save_dir_resolved)
-                out_path.write_bytes(bytes(buf))
 
-                effective_ctype = ctype if ctype not in _GENERIC_CONTENT_TYPES else (resp_ctype or ctype)
+                # Same-directory SHA-256 content dedup (refreshes mtime on hit to avoid premature expiry)
+                sha256_hex = hashlib.sha256(raw_bytes).hexdigest()
+                short_hash = sha256_hex[:12]
+                out_path: Path | None = None
+                try:
+                    existing_candidates = sorted(
+                        save_dir_resolved.glob(f"*_{short_hash}*{resolved_ext}"),
+                        key=lambda p: p.stat().st_mtime if p.is_file() else 0.0,
+                        reverse=True,
+                    )
+                    if not existing_candidates:
+                        # Fallback scan for pre-existing files with matching ext & exact size (capped)
+                        checked = 0
+                        for cand in save_dir_resolved.iterdir():
+                            if checked >= 200:
+                                break
+                            if cand.is_symlink() or not cand.is_file():
+                                continue
+                            if cand.suffix.lower() != resolved_ext:
+                                continue
+                            checked += 1
+                            if cand.stat().st_size == len(raw_bytes):
+                                existing_candidates.append(cand)
+                    for cand in existing_candidates:
+                        if cand.is_symlink() or not cand.is_file():
+                            continue
+                        if cand.stat().st_size != len(raw_bytes):
+                            continue
+                        if hashlib.sha256(cand.read_bytes()).hexdigest() == sha256_hex:
+                            os.utime(cand, None)
+                            out_path = cand.resolve()
+                            logger.debug("Reused deduplicated QQ inbound attachment: %s", out_path.name)
+                            break
+                except OSError as exc:
+                    logger.debug("Inbound attachment dedup scan skipped: %s", exc)
+                    out_path = None
+
+                if out_path is None:
+                    ts_tag = f"qq_{time.strftime('%Y%m%d_%H%M%S')}_{short_hash}"
+                    disk_name = f"{ts_tag}_{safe_stem}{resolved_ext}" if stem else f"{ts_tag}{resolved_ext}"
+                    out_path = (save_dir_resolved / disk_name).resolve()
+                    # Defense-in-depth: guarantee final write stays strictly inside inbound_media_dir
+                    out_path.relative_to(save_dir_resolved)
+                    out_path.write_bytes(raw_bytes)
+
                 saved.append(
                     InboundAttachment(
                         path=str(out_path),
                         kind=kind,
                         filename=display_filename,
                         content_type=effective_ctype,
-                        size_bytes=len(buf),
+                        size_bytes=len(raw_bytes),
                     )
                 )
             except Exception as exc:
@@ -1138,6 +1195,7 @@ class QQOfficialBotClient:
             text=text,
             event_id=event_id or msg_id,
             chat_type="c2c",
+            sender_name=str(author.get("username") or author.get("nickname") or author.get("nick") or "").strip(),
             timestamp=str(data.get("timestamp") or "").strip(),
             raw_text=raw_text,
             attachment_paths=[a.path for a in downloaded_atts],
