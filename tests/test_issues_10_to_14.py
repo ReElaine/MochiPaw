@@ -577,13 +577,14 @@ class Issues10To14Tests(unittest.IsolatedAsyncioTestCase):
             # fish answers, neko has NOT polled yet (still queued!)
             await hub.submit_reply("room_a", member_id="fish", job_id=fj1[0]["job_id"], text="建议先做迟到拒收")
 
-            # 2. User interrupts with an unrelated message -> cancels immediately + saves snapshot in room_a only
-            hub.ingest("room_a", member_id="dragon", text="先等一下，晚饭吃啥", msg_id="a2", group_openid="GA", sender_openid="U1", sender_name="Kanna")
+            # 2. Explicit /stop interrupts discussion -> cancels immediately + saves snapshot in room_a only
+            hub.control("room_a", action="stop")
             self.assertTrue(hub.status("room_a")["has_discussion_snapshot"])
             self.assertFalse(hub.status("room_b")["has_discussion_snapshot"])
             # Unpolled old discuss job for neko MUST be dropped!
             self.assertEqual(await hub.poll("room_a", member_id="neko", timeout=0.05), [])
-            # Clear the dinner turn
+            # Unrelated dinner turn afterwards does NOT erase the saved discussion snapshot
+            hub.ingest("room_a", member_id="dragon", text="晚饭吃啥", msg_id="a2", group_openid="GA", sender_openid="U1", sender_name="Kanna")
             dj_dinner = await hub.poll("room_a", member_id="dragon", timeout=0.2)
             await hub.submit_reply("room_a", member_id="dragon", job_id=dj_dinner[0]["job_id"], text="吃面吧")
 

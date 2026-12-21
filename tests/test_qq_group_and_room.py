@@ -637,10 +637,11 @@ class RoomStageB2Tests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(r_dup["merged"])
             self.assertEqual(store.count("r1"), 1)
 
-            # Same member_id + DIFFERENT msg_id -> MUST NOT merge
+            # Same member_id + DIFFERENT msg_id -> MUST NOT soft-dedup merge (records distinct event #2)
             r_again = hub.ingest("r1", member_id="neko", text="今晚 吃火锅", msg_id="mn2", now_monotonic=102.5)
             self.assertFalse(r_again["merged"])
-            self.assertNotEqual(r_again["turn_id"], r1["turn_id"])
+            self.assertNotEqual(r_again["seq"], r1["seq"])
+            self.assertTrue(r_again.get("supplemented"))
             self.assertEqual(store.count("r1"), 2)
 
             # Attachment-only fingerprint dedup across distinct bots
@@ -2105,11 +2106,11 @@ class RoomStageB4Tests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("鱼先想好了豆浆油条", fj2["context_text"])
             self.assertTrue(_re.search(r"\[\d{2}-\d{2} \d{2}:\d{2} Chatgpt\] 主控先说煎饼果子", fj2["context_text"]))
 
-            # Cancelled while waiting at gate -> zero ghost record in RoomStore
+            # Explicitly cancelled via /stop while waiting at gate -> zero ghost record in RoomStore
             f_ghost = asyncio.create_task(hub.submit_reply("main", member_id="fish", job_id=fj2["job_id"], text="GHOST_SHOULD_NOT_PERSIST"))
             await asyncio.sleep(0.03)
             self.assertFalse(f_ghost.done())
-            hub.ingest("main", member_id="dragon", text="打断一下", msg_id="md3", group_openid="G_D", sender_name="Kanna")
+            hub.control("main", action="stop")
             res_ghost = await f_ghost
             self.assertFalse(res_ghost["accepted"])
             self.assertFalse(res_ghost["should_send"])

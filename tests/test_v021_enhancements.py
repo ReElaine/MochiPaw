@@ -317,9 +317,10 @@ class V021EnhancementsTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(rep[0]["kind"], "discuss_report")
             self.assertIn("Deepseek(超时缺席)", rep[0]["prompt"])
 
-            # Start another round, then Kanna interrupts -> discussion immediately cancelled
+            # Start another round, then explicit /stop interrupts discussion immediately and drops queued jobs
             await hub.submit_reply("main", member_id="dragon", job_id=rep[0]["job_id"], text=f"@Gemini @Deepseek 下一轮\n{DISCUSS_MARKER}")
-            hub.ingest("main", member_id="dragon", text="太复杂了，先停", msg_id="m_stop", group_openid="G_D", sender_name="Kanna")
+            hub.control("main", action="stop")
+            hub.ingest("main", member_id="dragon", text="换个话题聊聊", msg_id="m_stop", group_openid="G_D", sender_name="Kanna")
             await asyncio.sleep(0.10)
             # Only the new user message job exists for lead; old discuss jobs dropped
             dj_new = await hub.poll("main", member_id="dragon", timeout=0.0)

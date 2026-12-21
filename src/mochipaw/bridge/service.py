@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass, field
 from datetime import datetime
 import json
 import logging
@@ -60,6 +61,19 @@ from mochipaw.room.client import RoomClient
 from mochipaw.room.models import DispatchJob
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class _ActiveRoomJobState:
+    room_id: str
+    turn_id: str
+    job_id: str
+    session_key: str
+    supports_steering: bool
+    seen_supplement_seq: int = 0
+    pending_supplements: list[tuple[int, str]] = field(default_factory=list)
+    supplement_event: asyncio.Event = field(default_factory=asyncio.Event)
+    cancelled: bool = False
 
 
 def format_inbound_attachment_notes(msg: OfficialQQMessage) -> list[str]:
@@ -196,6 +210,7 @@ class AcpQQBridgeService(BridgeCommandsMixin):
         self._auto_compact_running: set[str] = set()
         self.room_client: RoomClient | None = room_client
         self._room_poll_tasks: list[asyncio.Task[None]] = []
+        self._active_room_jobs: dict[str, _ActiveRoomJobState] = {}
         self._temp_cleanup_task: asyncio.Task[None] | None = None
         self._cached_room_lead_ids: dict[str, str | None] = {}
 
@@ -1142,6 +1157,7 @@ class AcpQQBridgeService(BridgeCommandsMixin):
                     if not self._is_room_lead_candidate(room_id):
                         if head == "/stop":
                             self.cancel_pending_auto_compact(session_key)
+                            self._cancel_local_active_room_job(room_id)
                             await self.acp.abort(session_key)
                         elif head == "/room" and self._is_admin_for_message(msg):
                             toks = stripped.split()
@@ -1320,6 +1336,17 @@ class AcpQQBridgeService(BridgeCommandsMixin):
             sections.append(f"[{job.sender_name or '群成员'}] {job.user_text.strip()}")
         return "\n\n".join(sections).strip()
 
+    def _cancel_local_active_room_job(self, room_id: str | None) -> bool:
+        if not room_id:
+            return False
+        act = self._active_room_jobs.get(room_id)
+        if act is None or act.cancelled:
+            return False
+        act.cancelled = True
+        act.pending_supplements.clear()
+        act.supplement_event.set()
+        return True
+
     async def _handle_room_job(self, job: DispatchJob) -> None:
         client = self._ensure_room_client()
         if client is None:
@@ -1330,6 +1357,31 @@ class AcpQQBridgeService(BridgeCommandsMixin):
 
         if job.is_lead:
             self._cached_room_lead_ids[job.room_id] = my_mid
+
+        # Explicit stop/abort control signal for an actively running room job (Issue #15).
+        if job.kind == "abort":
+            target_tid = str(job.meta.get("target_turn_id") or job.turn_id or "").strip()
+            act = self._active_room_jobs.get(job.room_id)
+            if act is not None and (not target_tid or act.turn_id == target_tid):
+                act.cancelled = True
+                act.pending_supplements.clear()
+                act.supplement_event.set()
+                try:
+                    await self.acp.abort(session_key)
+                except Exception as exc:
+                    logger.debug("Room abort ACP failed room=%s turn=%s: %s", job.room_id, target_tid, exc)
+            return
+
+        # Live supplement arriving while a room job is already executing (Issue #15).
+        if job.kind == "supplement":
+            target_jid = str(job.meta.get("target_job_id") or "").strip()
+            supp_seq = int(job.meta.get("supplement_seq") or 0)
+            supp_text = (job.prompt or job.user_text or "").strip()
+            act = self._active_room_jobs.get(job.room_id)
+            if act is not None and not act.cancelled and supp_text and (not target_jid or act.job_id == target_jid):
+                act.pending_supplements.append((supp_seq, supp_text))
+                act.supplement_event.set()
+            return
 
         # Direct relay delivery job (Stage B3 relay_mode="relay") skips ACP execution entirely.
         if job.kind == "relay":
@@ -1372,7 +1424,38 @@ class AcpQQBridgeService(BridgeCommandsMixin):
         self._auto_callback_counts[session_key] = 0
         self.cancel_pending_auto_compact(session_key)
 
+        supports_steer = bool(self.acp.supports_steering_for(session_key)) and not is_silent_election
+        initial_supp_seq = int(job.meta.get("supplement_seq") or 0)
+        act_state = _ActiveRoomJobState(
+            room_id=job.room_id,
+            turn_id=job.turn_id,
+            job_id=job.job_id,
+            session_key=session_key,
+            supports_steering=supports_steer,
+            seen_supplement_seq=initial_supp_seq,
+        )
+
+        def _format_supplement_prompt(items: list[str], *, live_steer: bool) -> str:
+            joined = "\n".join(x for x in items if x).strip()
+            if live_steer:
+                return (
+                    "[任务执行期间收到用户实时补充要求，请结合你当前已查到的进度与上下文直接调整并给出合并后的完整答复；"
+                    "已完成且仍有效的查询或有副作用的操作请勿重复执行]\n"
+                    f"{joined}"
+                )
+            return (
+                "[任务执行期间收到用户补充要求，请结合你刚才已查询/完成的上下文结果一并整合，直接给出完整最终答复；"
+                "已完成且仍有效的查询或有副作用的操作请勿重复执行]\n"
+                f"{joined}"
+            )
+
         lock = self._lock_for(session_key)
+        queued_images: list[ImageAttachment] = []
+        resp: dict[str, Any] | None = None
+        reply_text = ""
+        ok = False
+        err_text = ""
+
         async with lock:
             self._active_turn_token += 1
             my_token = self._active_turn_token
@@ -1381,11 +1464,129 @@ class AcpQQBridgeService(BridgeCommandsMixin):
             self._active_turn_group_openid = target_group
             self._turn_user_images = []
             self._turn_explicit_image_sent = False
+            self._active_room_jobs[job.room_id] = act_state
+            superseded_tasks: list[asyncio.Task[Any]] = []
             try:
-                result = await self.acp.ask(session_key, full_prompt, allow_steer=False)
-                ok = bool(result.ok) and not result.cancelled and not result.superseded
-                reply_text = (result.response or "").strip()
-                err_text = result.error or ("" if ok else f"status={result.status}")
+                if supports_steer:
+                    ask_task: asyncio.Task[Any] = asyncio.create_task(
+                        self.acp.ask(session_key, full_prompt, allow_steer=True),
+                        name=f"room:ask:{job.room_id}:{job.job_id[:8]}",
+                    )
+                    while True:
+                        if act_state.cancelled:
+                            break
+                        if act_state.pending_supplements:
+                            drained = list(act_state.pending_supplements)
+                            act_state.pending_supplements.clear()
+                            act_state.supplement_event.clear()
+                            act_state.seen_supplement_seq = max(
+                                act_state.seen_supplement_seq,
+                                *(s for s, _ in drained),
+                            )
+                            steer_prompt = _format_supplement_prompt([t for _, t in drained], live_steer=True)
+                            superseded_tasks.append(ask_task)
+                            ask_task = asyncio.create_task(
+                                self.acp.ask(session_key, steer_prompt, allow_steer=True),
+                                name=f"room:steer:{job.room_id}:{job.job_id[:8]}",
+                            )
+                            continue
+                        wait_ev = asyncio.create_task(act_state.supplement_event.wait())
+                        try:
+                            done, _ = await asyncio.wait({ask_task, wait_ev}, return_when=asyncio.FIRST_COMPLETED)
+                        finally:
+                            if not wait_ev.done():
+                                wait_ev.cancel()
+                                try:
+                                    await wait_ev
+                                except (asyncio.CancelledError, Exception):
+                                    pass
+                        if ask_task in done:
+                            if act_state.pending_supplements and not act_state.cancelled:
+                                # Consume supplements that arrived right as ask_task completed
+                                drained = list(act_state.pending_supplements)
+                                act_state.pending_supplements.clear()
+                                act_state.supplement_event.clear()
+                                act_state.seen_supplement_seq = max(
+                                    act_state.seen_supplement_seq,
+                                    *(s for s, _ in drained),
+                                )
+                                merge_prompt = _format_supplement_prompt([t for _, t in drained], live_steer=False)
+                                superseded_tasks.append(ask_task)
+                                ask_task = asyncio.create_task(
+                                    self.acp.ask(session_key, merge_prompt, allow_steer=True),
+                                    name=f"room:merge:{job.room_id}:{job.job_id[:8]}",
+                                )
+                                continue
+                            break
+                    if act_state.cancelled:
+                        if not ask_task.done():
+                            superseded_tasks.append(ask_task)
+                        ok = False
+                        reply_text = ""
+                        err_text = "aborted"
+                    else:
+                        result = await ask_task
+                        ok = bool(result.ok) and not result.cancelled and not result.superseded
+                        reply_text = (result.response or "").strip()
+                        err_text = result.error or ("" if ok else f"status={result.status}")
+                else:
+                    result = await self.acp.ask(session_key, full_prompt, allow_steer=False)
+                    ok = bool(result.ok) and not result.cancelled and not result.superseded
+                    reply_text = (result.response or "").strip()
+                    err_text = result.error or ("" if ok else f"status={result.status}")
+                    # Non-steering engine (e.g. DSH): drain accumulated supplements in order before replying.
+                    merge_rounds = 0
+                    while ok and act_state.pending_supplements and not act_state.cancelled and merge_rounds < 4:
+                        merge_rounds += 1
+                        drained = list(act_state.pending_supplements)
+                        act_state.pending_supplements.clear()
+                        act_state.supplement_event.clear()
+                        act_state.seen_supplement_seq = max(
+                            act_state.seen_supplement_seq,
+                            *(s for s, _ in drained),
+                        )
+                        merge_prompt = _format_supplement_prompt([t for _, t in drained], live_steer=False)
+                        result = await self.acp.ask(session_key, merge_prompt, allow_steer=False)
+                        ok = bool(result.ok) and not result.cancelled and not result.superseded
+                        reply_text = (result.response or "").strip()
+                        err_text = result.error or ("" if ok else f"status={result.status}")
+
+                # Submit reply with race check for late-arriving supplements before final delivery.
+                for _attempt in range(4):
+                    if act_state.cancelled:
+                        return
+                    try:
+                        resp = await client.reply(
+                            job.room_id,
+                            {
+                                "member_id": my_mid,
+                                "job_id": job.job_id,
+                                "turn_id": job.turn_id,
+                                "ok": ok,
+                                "text": reply_text,
+                                "error": err_text,
+                                "seen_supplement_seq": act_state.seen_supplement_seq,
+                            },
+                        )
+                    except Exception as exc:
+                        logger.warning("Failed to submit room reply for job=%s room=%s: %s", job.job_id, job.room_id, exc)
+                        return
+                    if resp.get("needs_followup_merge") and not act_state.cancelled:
+                        missed = [str(x) for x in (resp.get("pending_supplements") or []) if str(x).strip()]
+                        act_state.seen_supplement_seq = max(
+                            act_state.seen_supplement_seq,
+                            int(resp.get("latest_supplement_seq") or 0),
+                        )
+                        act_state.pending_supplements.clear()
+                        act_state.supplement_event.clear()
+                        if missed:
+                            merge_prompt = _format_supplement_prompt(missed, live_steer=False)
+                            result = await self.acp.ask(session_key, merge_prompt, allow_steer=False)
+                            ok = bool(result.ok) and not result.cancelled and not result.superseded
+                            reply_text = (result.response or "").strip()
+                            err_text = result.error or ("" if ok else f"status={result.status}")
+                            continue
+                    break
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -1393,7 +1594,32 @@ class AcpQQBridgeService(BridgeCommandsMixin):
                 ok = False
                 reply_text = ""
                 err_text = f"{type(exc).__name__}: {exc}"
+                if not act_state.cancelled and resp is None:
+                    try:
+                        resp = await client.reply(
+                            job.room_id,
+                            {
+                                "member_id": my_mid,
+                                "job_id": job.job_id,
+                                "turn_id": job.turn_id,
+                                "ok": False,
+                                "text": "",
+                                "error": err_text,
+                                "seen_supplement_seq": act_state.seen_supplement_seq,
+                            },
+                        )
+                    except Exception:
+                        pass
             finally:
+                for st in superseded_tasks:
+                    if not st.done():
+                        st.cancel()
+                    try:
+                        await st
+                    except (asyncio.CancelledError, Exception):
+                        pass
+                if self._active_room_jobs.get(job.room_id) is act_state:
+                    self._active_room_jobs.pop(job.room_id, None)
                 if self._active_turn_token == my_token:
                     queued_images = list(self._turn_user_images)
                     self._turn_user_images = []
@@ -1402,20 +1628,7 @@ class AcpQQBridgeService(BridgeCommandsMixin):
                 else:
                     queued_images = []
 
-        try:
-            resp = await client.reply(
-                job.room_id,
-                {
-                    "member_id": my_mid,
-                    "job_id": job.job_id,
-                    "turn_id": job.turn_id,
-                    "ok": ok,
-                    "text": reply_text,
-                    "error": err_text,
-                },
-            )
-        except Exception as exc:
-            logger.warning("Failed to submit room reply for job=%s room=%s: %s", job.job_id, job.room_id, exc)
+        if resp is None or act_state.cancelled:
             return
 
         new_lead = resp.get("lead_id")

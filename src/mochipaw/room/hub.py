@@ -247,6 +247,10 @@ class _TurnState:
     explicit_mention_ids: set[str] = field(default_factory=set)
     explicit_mention_labels: list[str] = field(default_factory=list)
     quote: dict[str, str] | None = None
+    followups: list[dict[str, Any]] = field(default_factory=list)
+    supplement_seq: int = 0
+    discussion_supplements: list[dict[str, Any]] = field(default_factory=list)
+    is_independent: bool = False
     attachment_notes: list[str] = field(default_factory=list)
     member_attachment_notes: dict[str, list[str]] = field(default_factory=dict)
     meta: dict[str, Any] = field(default_factory=dict)
@@ -299,6 +303,7 @@ class _RoomState:
     pending_jobs: dict[str, deque[DispatchJob]] = field(default_factory=dict)
     poll_waiters: dict[str, list[asyncio.Event]] = field(default_factory=dict)
     active_turn_id: str | None = None
+    independent_turn_ids: set[str] = field(default_factory=set)
     active_jobs: dict[str, DispatchJob] = field(default_factory=dict)  # job_id -> DispatchJob
     expired_job_ids: OrderedDict[str, str] = field(default_factory=OrderedDict)  # job_id -> reason
     qq_msg_index: OrderedDict[str, dict[str, Any]] = field(default_factory=OrderedDict)  # id:/idx: -> event ref
@@ -455,10 +460,99 @@ class RoomHub:
             }
         return None
 
+    def _is_turn_live(self, state: _RoomState, turn: _TurnState | None) -> bool:
+        if turn is None or turn.cancelled:
+            return False
+        return state.active_turn_id == turn.turn_id or turn.turn_id in state.independent_turn_ids
+
+    def _is_turn_busy(self, state: _RoomState, turn: _TurnState | None) -> bool:
+        if turn is None or turn.cancelled or turn.decision_paused:
+            return False
+        if not turn.locked:
+            return True
+        tid = turn.turn_id
+        if any(j.turn_id == tid for j in state.active_jobs.values()):
+            return True
+        if any(j.turn_id == tid for q in state.pending_jobs.values() for j in q):
+            return True
+        if (
+            turn.active_discussion_targets
+            or turn.discussion_report_in_flight
+            or turn.active_delegation_targets
+            or turn.report_in_flight
+            or turn.peer_queue
+            or turn.peer_active_target is not None
+        ):
+            return True
+        if any(st in ("queued", "dispatched", "peer_queued") for st in turn.member_states.values()):
+            return True
+        return False
+
+    def _busy_member_ids_for_turn(self, state: _RoomState, turn: _TurnState) -> set[str]:
+        tid = turn.turn_id
+        busy: set[str] = set()
+        for j in state.active_jobs.values():
+            if j.turn_id == tid:
+                busy.add(j.member_id)
+        for mid, q in state.pending_jobs.items():
+            if any(j.turn_id == tid for j in q):
+                busy.add(mid)
+        busy.update(turn.active_discussion_targets)
+        busy.update(turn.active_delegation_targets)
+        if turn.peer_active_target:
+            busy.add(turn.peer_active_target)
+        for item in turn.peer_queue:
+            target_id = str(item.get("target_id") or "")
+            if target_id:
+                busy.add(target_id)
+        for mid, st in turn.member_states.items():
+            if st in ("queued", "dispatched", "peer_queued"):
+                busy.add(mid)
+        if turn.discussion_report_in_flight or turn.report_in_flight:
+            lead_id = self.resolve_lead_id(state.room_id)
+            if lead_id:
+                busy.add(lead_id)
+        if not turn.locked:
+            busy.update(turn.explicit_mention_ids)
+        return busy
+
+    @staticmethod
+    def _format_followup_block(entry: dict[str, Any], member_id: str) -> str:
+        lines: list[str] = []
+        ts_str = _format_ts_prefix(entry.get("ts"))
+        sender_name = str(entry.get("sender_name") or "群成员").strip() or "群成员"
+        sender_tag = f"{ts_str} {sender_name}" if ts_str else sender_name
+        mention_labels = [str(x) for x in (entry.get("explicit_mention_labels") or []) if str(x)]
+        if mention_labels:
+            sender_tag = f"{sender_tag} -> {', '.join(mention_labels)}"
+        quote = entry.get("quote")
+        if isinstance(quote, dict) and str(quote.get("text") or "").strip():
+            q_author = str(quote.get("author") or "").strip()
+            q_text = str(quote.get("text") or "").strip()
+            lines.append(f'[引用 {q_author}: "{q_text}"]' if q_author else f'[引用: "{q_text}"]')
+        text = str(entry.get("text") or "").strip()
+        per_member = entry.get("member_attachment_notes") or {}
+        notes = list(per_member.get(member_id) or entry.get("attachment_notes") or [])
+        if text:
+            lines.append(f"[{sender_tag}] {text}")
+        elif notes:
+            lines.append(f"[{sender_tag}]")
+        if notes:
+            lines.extend(notes)
+        return "\n".join(lines).strip()
+
     def _is_job_still_valid(self, state: _RoomState, job: DispatchJob) -> tuple[bool, str]:
         if job.job_id in state.expired_job_ids:
             return False, state.expired_job_ids[job.job_id]
-        if job.kind == "relay":
+        if job.kind in ("relay", "abort"):
+            return True, ""
+        if job.kind == "supplement":
+            target_jid = str(job.meta.get("target_job_id") or "").strip()
+            if target_jid and target_jid not in state.active_jobs:
+                return False, "supplement_target_finished"
+            turn = state.turns.get(job.turn_id)
+            if not self._is_turn_live(state, turn):
+                return False, "turn_cancelled"
             return True, ""
         if job.kind in ("election_speech", "election_vote"):
             el = state.active_election
@@ -468,8 +562,9 @@ class RoomHub:
         if job.kind == "election_inauguration":
             return True, ""
         turn = state.turns.get(job.turn_id)
-        if turn is None or turn.cancelled or state.active_turn_id != job.turn_id:
+        if not self._is_turn_live(state, turn):
             return False, "turn_cancelled"
+        assert turn is not None
         if job.kind == "discuss":
             j_round = int(job.delegation_round or 0)
             if j_round != turn.discussion_round:
@@ -734,7 +829,7 @@ class RoomHub:
         state.turn_order.append(turn.turn_id)
         while len(state.turn_order) > 64:
             old_id = state.turn_order.popleft()
-            if old_id != state.active_turn_id:
+            if old_id != state.active_turn_id and old_id not in state.independent_turn_ids:
                 state.turns.pop(old_id, None)
 
     def _make_ticket(
@@ -846,9 +941,16 @@ class RoomHub:
                         if isinstance(item, dict) and item not in existing_mentions:
                             existing_mentions.append(dict(item))
                 if notes:
-                    turn.member_attachment_notes[mid] = list(notes)
-                    if not turn.attachment_notes:
-                        turn.attachment_notes = list(notes)
+                    # If this ingest merged into a follow-up supplement event, attach per-member notes there too.
+                    matched_fu = next((fu for fu in reversed(turn.followups) if fu.get("seq") == matched.seq), None)
+                    if matched_fu is not None:
+                        matched_fu.setdefault("member_attachment_notes", {})[mid] = list(notes)
+                        if not matched_fu.get("attachment_notes"):
+                            matched_fu["attachment_notes"] = list(notes)
+                    else:
+                        turn.member_attachment_notes[mid] = list(notes)
+                        if not turn.attachment_notes:
+                            turn.attachment_notes = list(notes)
                 if clean_sender_name != "群成员" and turn.sender_name == "群成员":
                     turn.sender_name = clean_sender_name
                 if clean_msg_id or clean_msg_idx:
@@ -878,15 +980,6 @@ class RoomHub:
                 "seq": matched.seq,
             }
 
-        # Brand-new user message -> clear any superseded in-memory pending queue for this room
-        # (and save a lightweight snapshot if interrupting an active public discussion).
-        self._cancel_active_turn(state, reason="new_user_message")
-
-        resumed_snap: dict[str, Any] | None = None
-        if state.discussion_snapshot is not None and is_resume_discussion_request(clean_text):
-            resumed_snap = state.discussion_snapshot
-            state.discussion_snapshot = None
-
         resolved_quote = self._resolve_quote_context(
             state,
             ref_msg_id=clean_ref_msg_id,
@@ -895,9 +988,268 @@ class RoomHub:
             ref_author=clean_ref_author,
         )
 
+        # Evaluate how a new user message interacts with an active busy turn (Issue #15):
+        # 1. Explicit @mention of ONLY idle member(s) disjoint from the active task -> independent parallel turn.
+        # 2. Default -> supplement the active busy turn (merge if unstarted/queued, steer/defer if executing,
+        #    and feed into ongoing public discussion without dropping progress).
+        # Hard interruption is performed exclusively via explicit `/stop` control (`control(action="stop")`).
+        active_turn = state.turns.get(state.active_turn_id) if state.active_turn_id else None
+        active_busy = self._is_turn_busy(state, active_turn)
+
+        online_members = [m for m in state.members.values() if m.online]
+        new_explicit_ids = resolve_user_explicit_mentions(
+            clean_raw,
+            clean_text,
+            mentions or [],
+            ({mid} if is_mention_me else set()),
+            online_members,
+        )
+        new_has_everyone = has_everyone_mention(clean_raw, clean_text, mentions or [])
+        if new_has_everyone:
+            new_mention_labels = ["@全体成员"]
+        else:
+            new_mention_labels = [
+                f"@{state.members[emid].display_name}" for emid in new_explicit_ids if emid in state.members
+            ]
+
+        if active_busy and active_turn is not None:
+            busy_members = self._busy_member_ids_for_turn(state, active_turn)
+            is_disjoint_independent = (
+                active_turn.locked
+                and bool(new_explicit_ids)
+                and not new_has_everyone
+                and set(new_explicit_ids).isdisjoint(busy_members)
+            )
+            if is_disjoint_independent:
+                # Spawn an independent secondary turn without cancelling the active task.
+                turn_id = f"t_{uuid.uuid4().hex[:12]}"
+                att_meta = [dict(a) for a in (attachments or []) if isinstance(a, dict)]
+                ev_meta: dict[str, Any] = {
+                    "reporter_member_id": mid,
+                    "msg_id": clean_msg_id,
+                    "msg_idx": clean_msg_idx,
+                    "ref_msg_id": clean_ref_msg_id,
+                    "ref_msg_idx": clean_ref_msg_idx,
+                    "raw_text": clean_raw,
+                    "attachments": att_meta,
+                    "attachment_notes": notes,
+                    "mentions": [dict(x) for x in (mentions or []) if isinstance(x, dict)],
+                    "independent_turn": True,
+                }
+                if resolved_quote is not None:
+                    ev_meta["quote"] = dict(resolved_quote)
+                ev = self.store.append(
+                    rid,
+                    RoomEvent(
+                        room_id=rid,
+                        turn_id=turn_id,
+                        kind="user",
+                        speaker_id=clean_sender_openid or f"user:{mid}",
+                        speaker_name=clean_sender_name,
+                        role="user",
+                        text=clean_text or (" ".join(notes) if notes else ""),
+                        meta=ev_meta,
+                    ),
+                )
+                if clean_msg_id or clean_msg_idx:
+                    self._index_qq_message(
+                        state,
+                        seq=ev.seq,
+                        author=clean_sender_name,
+                        text=ev.text,
+                        msg_id=clean_msg_id,
+                        msg_idx=clean_msg_idx,
+                    )
+                if fp:
+                    state.recent_ingests.append(
+                        _IngestRecord(
+                            fingerprint=fp,
+                            turn_id=turn_id,
+                            seq=ev.seq,
+                            ts=now,
+                            reporter_member_ids={mid},
+                            reporter_msg_ids={mid: clean_msg_id} if clean_msg_id else {},
+                        )
+                    )
+                ind_turn = _TurnState(
+                    turn_id=turn_id,
+                    room_id=rid,
+                    user_seq=ev.seq,
+                    user_text=clean_text,
+                    raw_text=clean_raw,
+                    sender_name=clean_sender_name,
+                    sender_openid=clean_sender_openid,
+                    created_at=now,
+                    created_wall_ts=ev.ts,
+                    quote=resolved_quote,
+                    is_independent=True,
+                    attachment_notes=notes,
+                    member_attachment_notes={mid: list(notes)} if notes else {},
+                    meta={"raw_mentions": [dict(x) for x in (mentions or []) if isinstance(x, dict)]},
+                )
+                if ticket is not None:
+                    ind_turn.tickets[mid] = ticket
+                if is_mention_me:
+                    ind_turn.explicit_mention_ids.add(mid)
+                for emid in new_explicit_ids:
+                    ind_turn.explicit_mention_ids.add(emid)
+                self._remember_turn(state, ind_turn)
+                state.independent_turn_ids.add(turn_id)
+                self._on_new_turn(state, ind_turn)
+                return {
+                    "ok": True,
+                    "merged": False,
+                    "independent": True,
+                    "room_id": rid,
+                    "turn_id": turn_id,
+                    "seq": ev.seq,
+                }
+
+            # Default: supplement the busy active_turn in place without cancelling it.
+            att_meta = [dict(a) for a in (attachments or []) if isinstance(a, dict)]
+            ev_meta = {
+                "reporter_member_id": mid,
+                "msg_id": clean_msg_id,
+                "msg_idx": clean_msg_idx,
+                "ref_msg_id": clean_ref_msg_id,
+                "ref_msg_idx": clean_ref_msg_idx,
+                "raw_text": clean_raw,
+                "attachments": att_meta,
+                "attachment_notes": notes,
+                "mentions": [dict(x) for x in (mentions or []) if isinstance(x, dict)],
+                "supplement": True,
+            }
+            if resolved_quote is not None:
+                ev_meta["quote"] = dict(resolved_quote)
+            ev = self.store.append(
+                rid,
+                RoomEvent(
+                    room_id=rid,
+                    turn_id=active_turn.turn_id,
+                    kind="user",
+                    speaker_id=clean_sender_openid or f"user:{mid}",
+                    speaker_name=clean_sender_name,
+                    role="user",
+                    text=clean_text or (" ".join(notes) if notes else ""),
+                    meta=ev_meta,
+                ),
+            )
+            if clean_msg_id or clean_msg_idx:
+                self._index_qq_message(
+                    state,
+                    seq=ev.seq,
+                    author=clean_sender_name,
+                    text=ev.text,
+                    msg_id=clean_msg_id,
+                    msg_idx=clean_msg_idx,
+                )
+            if fp:
+                state.recent_ingests.append(
+                    _IngestRecord(
+                        fingerprint=fp,
+                        turn_id=active_turn.turn_id,
+                        seq=ev.seq,
+                        ts=now,
+                        reporter_member_ids={mid},
+                        reporter_msg_ids={mid: clean_msg_id} if clean_msg_id else {},
+                    )
+                )
+            if ticket is not None:
+                active_turn.tickets[mid] = ticket
+            if is_mention_me and not active_turn.locked:
+                active_turn.explicit_mention_ids.add(mid)
+            if mentions and not active_turn.locked:
+                existing_mentions = active_turn.meta.setdefault("raw_mentions", [])
+                for item in mentions:
+                    if isinstance(item, dict) and item not in existing_mentions:
+                        existing_mentions.append(dict(item))
+
+            active_turn.supplement_seq += 1
+            supp_seq = active_turn.supplement_seq
+            supp_entry: dict[str, Any] = {
+                "supplement_seq": supp_seq,
+                "seq": ev.seq,
+                "ts": ev.ts,
+                "sender_name": clean_sender_name,
+                "sender_openid": clean_sender_openid,
+                "text": clean_text,
+                "quote": resolved_quote,
+                "attachment_notes": list(notes),
+                "member_attachment_notes": {mid: list(notes)} if notes else {},
+                "explicit_mention_labels": list(new_mention_labels),
+            }
+            active_turn.followups.append(supp_entry)
+
+            # Track discussion supplements if a public discussion is underway
+            if active_turn.discussion_round > 0 and (
+                active_turn.active_discussion_targets
+                or active_turn.discussion_report_in_flight
+                or active_turn.paused_discussion is not None
+            ):
+                active_turn.discussion_supplements.append(supp_entry)
+
+            # Merge into unpolled pending jobs for this active turn
+            for target_mid, q in state.pending_jobs.items():
+                for pj in q:
+                    if pj.turn_id == active_turn.turn_id and pj.kind in ("user", "assign", "discuss", "discuss_report", "peer_mention", "report"):
+                        block = self._format_followup_block(supp_entry, target_mid)
+                        if block:
+                            pj.prompt = f"{pj.prompt}\n[用户追加补充]\n{block}".strip()
+                            pj.context_upto_seq = max(pj.context_upto_seq, ev.seq)
+                            pj.meta["supplement_seq"] = supp_seq
+
+            # Push live supplement jobs to workers actively executing this turn
+            for aj in list(state.active_jobs.values()):
+                if aj.turn_id != active_turn.turn_id:
+                    continue
+                if aj.kind not in ("user", "assign", "discuss", "discuss_report", "peer_mention", "report"):
+                    continue
+                block = self._format_followup_block(supp_entry, aj.member_id)
+                if not block:
+                    continue
+                supp_job = DispatchJob(
+                    job_id=f"j_{uuid.uuid4().hex[:12]}",
+                    room_id=rid,
+                    turn_id=active_turn.turn_id,
+                    member_id=aj.member_id,
+                    kind="supplement",
+                    prompt=block,
+                    user_text=clean_text,
+                    sender_name=clean_sender_name,
+                    sender_openid=clean_sender_openid,
+                    context_upto_seq=ev.seq,
+                    group_openid=aj.group_openid,
+                    reply_msg_id=clean_msg_id,
+                    is_lead=aj.is_lead,
+                    meta={
+                        "target_job_id": aj.job_id,
+                        "target_kind": aj.kind,
+                        "supplement_seq": supp_seq,
+                    },
+                )
+                self._enqueue_job(state, supp_job)
+
+            return {
+                "ok": True,
+                "merged": False,
+                "supplemented": True,
+                "supplement_seq": supp_seq,
+                "room_id": rid,
+                "turn_id": active_turn.turn_id,
+                "seq": ev.seq,
+            }
+
+        # Previous turn is idle/finished: clean any residual turn state and start a fresh turn.
+        self._cancel_active_turn(state, reason="new_user_message")
+
+        resumed_snap: dict[str, Any] | None = None
+        if state.discussion_snapshot is not None and is_resume_discussion_request(clean_text):
+            resumed_snap = state.discussion_snapshot
+            state.discussion_snapshot = None
+
         turn_id = f"t_{uuid.uuid4().hex[:12]}"
         att_meta = [dict(a) for a in (attachments or []) if isinstance(a, dict)]
-        ev_meta: dict[str, Any] = {
+        ev_meta = {
             "reporter_member_id": mid,
             "msg_id": clean_msg_id,
             "msg_idx": clean_msg_idx,
@@ -984,54 +1336,111 @@ class RoomHub:
             "resumed_discussion": resumed_snap is not None,
         }
 
-    def _cancel_active_turn(self, state: _RoomState, *, reason: str = "stop") -> int:
+    def _cancel_active_turn(
+        self,
+        state: _RoomState,
+        *,
+        reason: str = "stop",
+        notify_active_abort: bool = False,
+        cancel_independent: bool = False,
+    ) -> int:
         cleared = 0
-        for q in state.pending_jobs.values():
-            for pj in q:
-                exp_reason = (
-                    "stale_election_job"
-                    if (pj.turn_id.startswith("el_") or pj.kind in ("election_speech", "election_vote", "election_inauguration"))
-                    else f"turn_cancelled:{reason}"
-                )
-                self._mark_job_expired(state, pj.job_id, exp_reason)
-            cleared += len(q)
-            q.clear()
+        abort_targets: list[tuple[str, str]] = []  # (member_id, turn_id)
+        cancel_tids: set[str] = set()
         if state.active_turn_id:
-            prev = state.turns.get(state.active_turn_id)
-            if prev is not None:
-                if reason == "new_user_message":
-                    self._save_discussion_snapshot(state, prev, reason="user_interrupted")
-                prev.cancelled = True
-                prev.lead_settled = True
-                prev.peer_queue.clear()
-                prev.peer_active_target = None
-                prev.paused_peer_mentions = None
-                prev.paused_delegation = None
-                prev.paused_discussion = None
-                prev.active_discussion_targets.clear()
-                for stale_jid in prev.active_discussion_jobs.values():
-                    self._mark_job_expired(state, stale_jid, f"turn_cancelled:{reason}")
-                prev.active_discussion_jobs.clear()
-                if prev.active_discuss_report_job_id:
-                    self._mark_job_expired(state, prev.active_discuss_report_job_id, f"turn_cancelled:{reason}")
-                    prev.active_discuss_report_job_id = ""
-                prev.discussion_report_in_flight = False
-                prev.last_discuss_report_payload = None
-                self._cancel_discussion_timeout(prev)
-                if prev.lead_done_event is not None:
-                    prev.lead_done_event.set()
-                if prev.coalesce_task is not None and not prev.coalesce_task.done():
-                    prev.coalesce_task.cancel()
+            cancel_tids.add(state.active_turn_id)
+        if cancel_independent:
+            cancel_tids.update(state.independent_turn_ids)
+
+        for q in state.pending_jobs.values():
+            if cancel_independent or not state.independent_turn_ids:
+                for pj in q:
+                    exp_reason = (
+                        "stale_election_job"
+                        if (pj.turn_id.startswith("el_") or pj.kind in ("election_speech", "election_vote", "election_inauguration"))
+                        else f"turn_cancelled:{reason}"
+                    )
+                    self._mark_job_expired(state, pj.job_id, exp_reason)
+                cleared += len(q)
+                q.clear()
+            else:
+                kept: deque[DispatchJob] = deque()
+                for pj in q:
+                    if pj.turn_id in state.independent_turn_ids:
+                        kept.append(pj)
+                    else:
+                        exp_reason = (
+                            "stale_election_job"
+                            if (pj.turn_id.startswith("el_") or pj.kind in ("election_speech", "election_vote", "election_inauguration"))
+                            else f"turn_cancelled:{reason}"
+                        )
+                        self._mark_job_expired(state, pj.job_id, exp_reason)
+                        cleared += 1
+                q.clear()
+                q.extend(kept)
+
+        for tid in list(cancel_tids):
+            prev = state.turns.get(tid)
+            if prev is None:
+                continue
+            if reason in ("new_user_message", "control:stop", "control:cancel") and tid == state.active_turn_id:
+                self._save_discussion_snapshot(state, prev, reason="user_interrupted")
+            prev.cancelled = True
+            prev.lead_settled = True
+            prev.peer_queue.clear()
+            prev.peer_active_target = None
+            prev.paused_peer_mentions = None
+            prev.paused_delegation = None
+            prev.paused_discussion = None
+            prev.active_discussion_targets.clear()
+            for stale_jid in prev.active_discussion_jobs.values():
+                self._mark_job_expired(state, stale_jid, f"turn_cancelled:{reason}")
+            prev.active_discussion_jobs.clear()
+            if prev.active_discuss_report_job_id:
+                self._mark_job_expired(state, prev.active_discuss_report_job_id, f"turn_cancelled:{reason}")
+                prev.active_discuss_report_job_id = ""
+            prev.discussion_report_in_flight = False
+            prev.last_discuss_report_payload = None
+            self._cancel_discussion_timeout(prev)
+            if prev.lead_done_event is not None:
+                prev.lead_done_event.set()
+            if prev.coalesce_task is not None and not prev.coalesce_task.done():
+                prev.coalesce_task.cancel()
+
         for jid, aj in list(state.active_jobs.items()):
+            if not cancel_independent and aj.turn_id in state.independent_turn_ids:
+                continue
             exp_reason = (
                 "stale_election_job"
                 if (aj.turn_id.startswith("el_") or aj.kind in ("election_speech", "election_vote", "election_inauguration"))
                 else f"turn_cancelled:{reason}"
             )
             self._mark_job_expired(state, jid, exp_reason)
+            state.active_jobs.pop(jid, None)
+            if notify_active_abort and aj.kind not in ("relay", "abort", "supplement"):
+                abort_targets.append((aj.member_id, aj.turn_id))
+
         state.active_turn_id = None
-        state.active_jobs.clear()
+        if cancel_independent:
+            state.independent_turn_ids.clear()
         state.pending_live_inauguration = None
+
+        if notify_active_abort and abort_targets:
+            seen_abort: set[tuple[str, str]] = set()
+            for target_mid, target_tid in abort_targets:
+                if (target_mid, target_tid) in seen_abort:
+                    continue
+                seen_abort.add((target_mid, target_tid))
+                abort_job = DispatchJob(
+                    job_id=f"j_{uuid.uuid4().hex[:12]}",
+                    room_id=state.room_id,
+                    turn_id=target_tid,
+                    member_id=target_mid,
+                    kind="abort",
+                    meta={"target_turn_id": target_tid, "reason": reason},
+                )
+                self._enqueue_job(state, abort_job)
+
         logger.debug("Cleared room=%s active turn (reason=%s, dropped_jobs=%d).", state.room_id, reason, cleared)
         return cleared
 
@@ -1053,7 +1462,7 @@ class RoomHub:
                 await asyncio.sleep(delay_s)
             except asyncio.CancelledError:
                 return
-            if self._shutdown or turn.cancelled or turn.locked or state.active_turn_id != turn.turn_id:
+            if self._shutdown or turn.cancelled or turn.locked or not self._is_turn_live(state, turn):
                 return
             self._lock_and_start_turn(state, turn)
 
@@ -1087,6 +1496,7 @@ class RoomHub:
         *,
         upto_seq: int | None = None,
         exclude_seq: int | None = None,
+        exclude_seqs: set[int] | None = None,
         max_bytes: int | None = None,
     ) -> tuple[str, int]:
         """Build public-only incremental context since `member.last_seen_seq` within UTF-8 byte budget."""
@@ -1100,12 +1510,15 @@ class RoomHub:
         events = self.store.since(rid, after_seq)
         max_seen = after_seq
         raw_lines: list[str] = []
+        skip_seqs: set[int] = set(exclude_seqs or ())
+        if exclude_seq is not None:
+            skip_seqs.add(exclude_seq)
         for ev in events:
             if upto_seq is not None and ev.seq > upto_seq:
                 break
             if ev.seq > max_seen:
                 max_seen = ev.seq
-            if exclude_seq is not None and ev.seq == exclude_seq:
+            if ev.seq in skip_seqs:
                 continue
             if ev.kind not in _PUBLIC_CONTEXT_KINDS:
                 continue
@@ -1173,13 +1586,23 @@ class RoomHub:
         exclude_user_seq: bool = True,
         meta: dict[str, Any] | None = None,
     ) -> DispatchJob:
+        exclude_set: set[int] | None = None
+        if exclude_user_seq:
+            exclude_set = {turn.user_seq}
+            if kind == "user" and turn.followups:
+                for fu in turn.followups:
+                    fseq = int(fu.get("seq") or 0)
+                    if fseq > 0:
+                        exclude_set.add(fseq)
         ctx_text, upto_seq = self.build_incremental_context(
             state.room_id,
             member.member_id,
             upto_seq=self.store.last_seq(state.room_id),
-            exclude_seq=turn.user_seq if exclude_user_seq else None,
+            exclude_seqs=exclude_set,
         )
         upto_seq = max(upto_seq, turn.user_seq)
+        for fu in turn.followups:
+            upto_seq = max(upto_seq, int(fu.get("seq") or 0))
         ticket = turn.tickets.get(member.member_id)
         reply_msg_id = ticket.msg_id if (ticket is not None and ticket.is_valid()) else ""
         reply_event_id = ticket.event_id if (ticket is not None and ticket.is_valid()) else ""
@@ -1187,6 +1610,7 @@ class RoomHub:
 
         body_parts: list[str] = []
         job_meta = dict(meta or {})
+        job_meta.setdefault("supplement_seq", turn.supplement_seq)
         live_lead_id = self.resolve_lead_id(state.room_id)
         if kind != "relay":
             body_parts.append(self._format_room_state_header(state, member, lead_id=live_lead_id))
@@ -1214,6 +1638,10 @@ class RoomHub:
                 body_parts.append(f"[{sender_tag}]")
             if member_notes:
                 body_parts.extend(member_notes)
+            for fu in turn.followups:
+                fu_block = self._format_followup_block(fu, member.member_id)
+                if fu_block:
+                    body_parts.append(fu_block)
         if prompt_suffix:
             body_parts.append(prompt_suffix)
         prompt = "\n".join(p for p in body_parts if p).strip()
@@ -1380,6 +1808,11 @@ class RoomHub:
             )
             if source_text.strip():
                 lines.append(f"本轮讨论议题：\n{utf8_truncate(source_text.strip(), 2048)}")
+            if turn.discussion_supplements:
+                supp_lines = [self._format_followup_block(s, member.member_id) for s in turn.discussion_supplements[-6:]]
+                supp_lines = [x for x in supp_lines if x]
+                if supp_lines:
+                    lines.append("[讨论期间用户补充要求（请纳入本轮回应）]\n" + "\n".join(supp_lines))
         elif kind == "discuss_report":
             disc_round = int(delegation_round or turn.discussion_round or 1)
             disc_limit = int(delegation_limit or turn.discussion_budget or self.max_discussion_rounds)
@@ -1391,6 +1824,11 @@ class RoomHub:
                 f"如需推进下一轮公开讨论，请 @ 成员并在末尾另起一行输出 {DISCUSS_MARKER}；"
                 f"若本议题可收尾或等待用户拍板，直接正常回复（不带 {DISCUSS_MARKER}）讨论即自动结束。"
             )
+            if turn.discussion_supplements:
+                supp_lines = [self._format_followup_block(s, member.member_id) for s in turn.discussion_supplements[-6:]]
+                supp_lines = [x for x in supp_lines if x]
+                if supp_lines:
+                    lines.append("[讨论期间用户补充要求（请一并纳入汇总与后续轮次）]\n" + "\n".join(supp_lines))
             if summary_items:
                 lines.append("未直发成员的完整回复（请一并汇总给用户）：")
                 for disp, txt in summary_items:
@@ -2156,7 +2594,8 @@ class RoomHub:
                 if not valid:
                     self._mark_job_expired(state, job.job_id, reason or "stale_job")
                     continue
-                state.active_jobs[job.job_id] = job
+                if job.kind not in ("supplement", "abort"):
+                    state.active_jobs[job.job_id] = job
                 return [job.to_dict()]
             remaining = deadline - time.monotonic()
             if remaining <= 0.0:
@@ -2185,6 +2624,7 @@ class RoomHub:
         ok: bool = True,
         text: str = "",
         error: str = "",
+        seen_supplement_seq: int | None = None,
     ) -> dict[str, Any]:
         rid = validate_room_id(room_id)
         mid = validate_member_id(member_id)
@@ -2249,8 +2689,8 @@ class RoomHub:
             j_round = int(job.delegation_round or 0) if job is not None else 0
             expected_jid = turn.active_discussion_jobs.get(mid, "") if turn is not None else ""
             if (
-                turn is None
-                or state.active_turn_id != turn.turn_id
+                not self._is_turn_live(state, turn)
+                or turn is None
                 or j_round != turn.discussion_round
                 or mid not in turn.active_discussion_targets
                 or (expected_jid and expected_jid != clean_job_id)
@@ -2267,8 +2707,8 @@ class RoomHub:
         if job_kind == "discuss_report":
             j_round = int(job.delegation_round or 0) if job is not None else 0
             if (
-                turn is None
-                or state.active_turn_id != turn.turn_id
+                not self._is_turn_live(state, turn)
+                or turn is None
                 or j_round != turn.discussion_round
                 or (turn.active_discuss_report_job_id and turn.active_discuss_report_job_id != clean_job_id)
             ):
@@ -2280,6 +2720,37 @@ class RoomHub:
                     "should_send": False,
                     "lead_id": lead_id,
                 }
+
+        # Guard against delivering a stale/partial reply when new user supplements arrived right before reply.
+        if (
+            seen_supplement_seq is not None
+            and ok
+            and (text or "").strip()
+            and job is not None
+            and turn is not None
+            and self._is_turn_live(state, turn)
+            and job_kind in ("user", "assign", "discuss", "discuss_report", "peer_mention")
+        ):
+            effective_seen = max(int(job.meta.get("supplement_seq") or 0), int(seen_supplement_seq))
+            if turn.supplement_seq > effective_seen:
+                missed = [
+                    self._format_followup_block(fu, mid)
+                    for fu in turn.followups
+                    if int(fu.get("supplement_seq") or 0) > effective_seen
+                ]
+                missed = [m for m in missed if m]
+                if missed:
+                    state.active_jobs[job.job_id] = job
+                    return {
+                        "ok": True,
+                        "accepted": False,
+                        "reason": "unhandled_supplements",
+                        "needs_followup_merge": True,
+                        "latest_supplement_seq": turn.supplement_seq,
+                        "pending_supplements": missed,
+                        "should_send": False,
+                        "lead_id": lead_id,
+                    }
 
         if member is not None and job is not None and job.context_upto_seq > member.last_seen_seq:
             member.last_seen_seq = job.context_upto_seq
@@ -2709,6 +3180,8 @@ class RoomHub:
             self._dispatch_next_peer_mention(state, turn)
             self._advance_waiting_chain(state, turn)
             self._maybe_dispatch_report(state, turn, force_summary_check=True)
+            if turn.is_independent and not self._is_turn_busy(state, turn):
+                state.independent_turn_ids.discard(turn.turn_id)
 
         return {
             "ok": True,
@@ -3505,15 +3978,28 @@ class RoomHub:
         state = self._state(rid)
         act = (action or "").strip().lower()
         if act in ("stop", "clear", "cancel"):
-            state.discussion_snapshot = None
-            dropped = self._cancel_active_turn(state, reason=f"control:{act}")
+            if act == "clear":
+                state.discussion_snapshot = None
+            aborted_active = sum(
+                1
+                for aj in state.active_jobs.values()
+                if aj.kind not in ("relay", "abort", "supplement")
+            )
+            dropped = self._cancel_active_turn(
+                state,
+                reason=f"control:{act}",
+                notify_active_abort=True,
+                cancel_independent=True,
+            )
             cancelled_el = self._cancel_active_election(state, reason="stop")
             return {
                 "ok": True,
                 "room_id": rid,
                 "action": "stop",
                 "dropped_jobs": dropped,
+                "aborted_jobs": aborted_active,
                 "election_cancelled": cancelled_el,
+                "has_discussion_snapshot": state.discussion_snapshot is not None,
             }
         if act == "record_sent_msg":
             clean_qid = str(qq_msg_id or msg_id or "").strip()
@@ -4029,6 +4515,8 @@ class RoomHTTPServer:
                 if method != "POST":
                     await self._send_json(writer, 405, "Method Not Allowed", {"error": "use POST"})
                     return
+                raw_seen_supp = body_obj.get("seen_supplement_seq")
+                seen_supp_val = int(raw_seen_supp) if raw_seen_supp is not None else None
                 res = await self.hub.submit_reply(
                     room_id,
                     member_id=str(body_obj.get("member_id") or ""),
@@ -4037,6 +4525,7 @@ class RoomHTTPServer:
                     ok=bool(body_obj.get("ok", True)),
                     text=str(body_obj.get("text") or ""),
                     error=str(body_obj.get("error") or ""),
+                    seen_supplement_seq=seen_supp_val,
                 )
                 await self._send_json(writer, 200, "OK", res)
                 return

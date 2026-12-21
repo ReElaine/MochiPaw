@@ -1103,28 +1103,33 @@ class BridgeCommandsMixin:
             return "\n".join(lines)
         if head in ("/stop", "停止"):
             self.cancel_pending_auto_compact(sk)
+            rid = self._room_id_for_group(msg.group_openid) if is_group else None  # type: ignore[attr-defined]
+            if rid:
+                self._cancel_local_active_room_job(rid)  # type: ignore[attr-defined]
             aborted_acp = await self.acp.abort(sk)
             stopped_task, task_msg = await self.task_manager.cancel_task()
             self._auto_callback_counts[sk] = 0
             room_dropped = 0
+            room_aborted = 0
             room_election_cancelled = False
-            if is_group:
-                rid = self._room_id_for_group(msg.group_openid)  # type: ignore[attr-defined]
-                if rid:
-                    client = self._ensure_room_client()  # type: ignore[attr-defined]
-                    if client is not None:
-                        try:
-                            ctrl = await client.control(rid, "stop", member_id=self._room_member_id())  # type: ignore[attr-defined]
-                            room_dropped = int(ctrl.get("dropped_jobs") or 0)
-                            if ctrl.get("election_cancelled"):
-                                room_election_cancelled = True
-                        except Exception:
-                            pass
+            if is_group and rid:
+                client = self._ensure_room_client()  # type: ignore[attr-defined]
+                if client is not None:
+                    try:
+                        ctrl = await client.control(rid, "stop", member_id=self._room_member_id())  # type: ignore[attr-defined]
+                        room_dropped = int(ctrl.get("dropped_jobs") or 0)
+                        room_aborted = int(ctrl.get("aborted_jobs") or 0)
+                        if ctrl.get("election_cancelled"):
+                            room_election_cancelled = True
+                    except Exception:
+                        pass
             parts_msg = []
             if stopped_task:
                 parts_msg.append(task_msg)
             if aborted_acp:
                 parts_msg.append("已中止当前运行中的对话轮次。")
+            if room_aborted > 0 and (not aborted_acp or room_aborted > 1):
+                parts_msg.append(f"已中止共享房间 {room_aborted} 个进行中任务。")
             if room_dropped > 0:
                 parts_msg.append(f"已清空共享房间 {room_dropped} 条待派发任务。")
             if room_election_cancelled:
