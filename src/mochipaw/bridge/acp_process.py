@@ -24,6 +24,7 @@ class AcpTurnResult:
     tool_names: list[str] = field(default_factory=list)
     superseded: bool = False
     cancelled: bool = False
+    stop_reason: str = ""
 
     @property
     def ok(self) -> bool:

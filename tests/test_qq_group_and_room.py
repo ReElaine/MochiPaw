@@ -2042,7 +2042,7 @@ class RoomStageB4Tests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await hub.poll("main", member_id="neko", timeout=0.0), [])
             fj = await hub.poll("main", member_id="fish", timeout=0.0)
             self.assertEqual(len(fj), 1)
-            self.assertRegex(fj[0]["prompt"], r"\[\d{2}-\d{2} \d{2}:\d{2} Kanna\] 你为什么要保护一个菜比 @Deepseek")
+            self.assertRegex(fj[0]["prompt"], r"\[\d{2}-\d{2} \d{2}:\d{2} Kanna -> @Deepseek\] 你为什么要保护一个菜比 @Deepseek")
 
             # Explicit human mention whose username happens to match a bot name must NOT become @Gemini
             hub.ingest(

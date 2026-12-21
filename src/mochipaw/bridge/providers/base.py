@@ -733,7 +733,7 @@ class BaseAcpProvider(AgentProvider, ABC):
             )
 
         res = resp.get("result") or {}
-        stop_reason = str(res.get("stopReason") or "end_turn").lower()
+        stop_reason = str(res.get("stopReason") or "end_turn").strip().lower() or "end_turn"
         final_text = "".join(turn.text_parts).strip()
 
         if stop_reason == "cancelled":
@@ -746,6 +746,53 @@ class BaseAcpProvider(AgentProvider, ABC):
                 duration_seconds=duration,
                 tool_names=list(turn.tool_names),
                 cancelled=True,
+                stop_reason=stop_reason,
+            )
+
+        res_error = str(res.get("error") or "").strip() if isinstance(res, dict) else ""
+        needs_verify = bool(
+            isinstance(res, dict) and (res.get("verificationRequired") or res.get("requiresVerification"))
+        )
+        non_success_reasons = {
+            "refusal",
+            "error",
+            "failed",
+            "interrupted",
+            "aborted",
+            "rejected",
+            "permission_required",
+            "verification_required",
+            "auth_required",
+        }
+        if stop_reason in non_success_reasons or needs_verify or res_error:
+            if is_current:
+                runner._schedule_idle_close(session_key, live)
+            err_detail = res_error or (
+                "verification_required" if needs_verify else f"ACP turn stopped with stopReason={stop_reason}"
+            )
+            logger.warning(
+                "%s ACP turn ended without normal completion (session=%s, stopReason=%s, detail=%s).",
+                self.display_name,
+                session_key,
+                stop_reason,
+                err_detail,
+            )
+            return AcpTurnResult(
+                conversation_id=live.conversation_id,
+                status="ERROR",
+                response=final_text,
+                error=err_detail,
+                duration_seconds=duration,
+                tool_names=list(turn.tool_names),
+                stop_reason=stop_reason,
+            )
+
+        if stop_reason not in ("end_turn", "max_tokens", "max_turn_requests"):
+            logger.info(
+                "%s ACP turn completed with non-standard stopReason=%s (session=%s).",
+                self.display_name,
+                stop_reason,
+                session_key,
             )
 
         if is_current:
@@ -758,6 +805,7 @@ class BaseAcpProvider(AgentProvider, ABC):
             duration_seconds=duration,
             num_turns=1,
             tool_names=list(turn.tool_names),
+            stop_reason=stop_reason,
         )
 
     async def compact(

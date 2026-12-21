@@ -8,7 +8,7 @@ import re
 import secrets
 import time
 import uuid
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -62,6 +62,23 @@ _MAX_HTTP_BODY_BYTES = 2 * 1024 * 1024
 _PUBLIC_CONTEXT_KINDS = frozenset({"user", "reply", "lead_changed"})
 _ROOM_ROUTE_RE = re.compile(r"^/v1/rooms/([^/]+)/([a-z]+)$")
 _INBOUND_ATT_NOTE_RE = re.compile(r"\[用户附带(图片|普通)文件:\s*([^\]]+)\]")
+_RESUME_DISCUSSION_RE = re.compile(
+    r"^(?:(?:请|麻烦|帮忙|咱们|我们)\s*)?(?:继续|接着|恢复)(?:刚才|刚刚|之前|上次|前面)?(?:的)?(?:那场|那个|这轮|这个)?(?:公开)?讨论[\s。！!？?～~,.，]*$"
+)
+
+
+def is_resume_discussion_request(text: str) -> bool:
+    """Return True when the user explicitly asks to resume an interrupted public discussion."""
+    clean = strip_qq_mention_tags(text or "", replace_bot_names=False)
+    clean = re.sub(r"^(?:@\S+\s+)+", "", clean).strip()
+    if not clean or clean.startswith("/"):
+        return False
+    return bool(_RESUME_DISCUSSION_RE.fullmatch(clean))
+
+
+def _collapse_single_line(text: str, max_bytes: int = 180) -> str:
+    flat = " ".join((text or "").replace("\r", " ").replace("\n", " ").split())
+    return utf8_truncate(flat, max_bytes)
 
 
 def _format_bytes_short(size_bytes: int) -> str:
@@ -228,6 +245,8 @@ class _TurnState:
     created_wall_ts: float = field(default_factory=time.time)
     tickets: dict[str, TurnTicket] = field(default_factory=dict)
     explicit_mention_ids: set[str] = field(default_factory=set)
+    explicit_mention_labels: list[str] = field(default_factory=list)
+    quote: dict[str, str] | None = None
     attachment_notes: list[str] = field(default_factory=list)
     member_attachment_notes: dict[str, list[str]] = field(default_factory=dict)
     meta: dict[str, Any] = field(default_factory=dict)
@@ -253,12 +272,19 @@ class _TurnState:
     paused_peer_mentions: dict[str, Any] | None = None
     discussion_round: int = 0
     discussion_budget: int = 0
+    discussion_topic: str = ""
     active_discussion_targets: set[str] = field(default_factory=set)
+    active_discussion_jobs: dict[str, str] = field(default_factory=dict)
     active_discussion_results: list[tuple[str, str, str]] = field(default_factory=list)
+    discussion_round_statements: list[dict[str, Any]] = field(default_factory=list)
     paused_discussion: dict[str, Any] | None = None
     discussion_timeout_task: asyncio.Task[None] | None = None
     discussion_report_dispatched_round: int = 0
     discussion_report_in_flight: bool = False
+    active_discuss_report_job_id: str = ""
+    discuss_report_retry_count: int = 0
+    last_discuss_report_payload: dict[str, Any] | None = None
+    resumed_discussion_snapshot: dict[str, Any] | None = None
     pending_summary_items: list[tuple[str, str]] = field(default_factory=list)
     report_in_flight: bool = False
 
@@ -274,6 +300,9 @@ class _RoomState:
     poll_waiters: dict[str, list[asyncio.Event]] = field(default_factory=dict)
     active_turn_id: str | None = None
     active_jobs: dict[str, DispatchJob] = field(default_factory=dict)  # job_id -> DispatchJob
+    expired_job_ids: OrderedDict[str, str] = field(default_factory=OrderedDict)  # job_id -> reason
+    qq_msg_index: OrderedDict[str, dict[str, Any]] = field(default_factory=OrderedDict)  # id:/idx: -> event ref
+    discussion_snapshot: dict[str, Any] | None = None
     active_election: ElectionState | None = None
     deposited_tickets: dict[str, TurnTicket] = field(default_factory=dict)  # member_id -> recent command ticket
     pending_live_inauguration: dict[str, Any] | None = None
@@ -338,6 +367,200 @@ class RoomHub:
         self._rooms: dict[str, _RoomState] = {}
         self._shutdown = False
 
+    @staticmethod
+    def _cancel_discussion_timeout(turn: _TurnState) -> None:
+        if turn.discussion_timeout_task is not None and not turn.discussion_timeout_task.done():
+            turn.discussion_timeout_task.cancel()
+        turn.discussion_timeout_task = None
+
+    @staticmethod
+    def _mark_job_expired(state: _RoomState, job_id: str, reason: str) -> None:
+        jid = str(job_id or "").strip()
+        if not jid:
+            return
+        state.expired_job_ids[jid] = reason
+        state.expired_job_ids.move_to_end(jid)
+        while len(state.expired_job_ids) > 256:
+            state.expired_job_ids.popitem(last=False)
+
+    @staticmethod
+    def _index_qq_message(
+        state: _RoomState,
+        *,
+        seq: int,
+        author: str,
+        text: str,
+        msg_id: str = "",
+        msg_idx: str = "",
+    ) -> None:
+        clean_author = str(author or "").strip()
+        clean_text = _collapse_single_line(text, 200)
+        if not clean_text:
+            return
+        entry = {"seq": int(seq or 0), "author": clean_author, "text": clean_text}
+        for prefix, raw_val in (("id:", msg_id), ("idx:", msg_idx)):
+            val = str(raw_val or "").strip()
+            if not val:
+                continue
+            key = f"{prefix}{val}"
+            state.qq_msg_index[key] = entry
+            state.qq_msg_index.move_to_end(key)
+        while len(state.qq_msg_index) > 512:
+            state.qq_msg_index.popitem(last=False)
+
+    def _resolve_quote_context(
+        self,
+        state: _RoomState,
+        *,
+        ref_msg_id: str = "",
+        ref_msg_idx: str = "",
+        ref_content: str = "",
+        ref_author: str = "",
+    ) -> dict[str, str] | None:
+        clean_rid = str(ref_msg_id or "").strip()
+        clean_ridx = str(ref_msg_idx or "").strip()
+        if clean_rid:
+            hit = state.qq_msg_index.get(f"id:{clean_rid}")
+            if hit:
+                return {"author": str(hit.get("author") or ""), "text": str(hit.get("text") or ""), "source": "room_index"}
+        if clean_ridx:
+            hit = state.qq_msg_index.get(f"idx:{clean_ridx}")
+            if hit:
+                return {"author": str(hit.get("author") or ""), "text": str(hit.get("text") or ""), "source": "room_index"}
+        if clean_rid or clean_ridx:
+            for ev in reversed(self.store.tail(state.room_id, limit=200)):
+                meta = ev.meta if isinstance(ev.meta, dict) else {}
+                ev_ids = {str(meta.get("msg_id") or "").strip()} | {
+                    str(x or "").strip() for x in (meta.get("qq_msg_ids") or [])
+                }
+                ev_idxs = {str(meta.get("msg_idx") or "").strip()} | {
+                    str(x or "").strip() for x in (meta.get("qq_msg_idxs") or [])
+                }
+                ev_ids.discard("")
+                ev_idxs.discard("")
+                if (clean_rid and clean_rid in ev_ids) or (clean_ridx and clean_ridx in ev_idxs):
+                    snippet = _collapse_single_line(ev.text, 180)
+                    if snippet:
+                        return {
+                            "author": str(ev.speaker_name or ev.speaker_id or "").strip(),
+                            "text": snippet,
+                            "source": "room_store",
+                        }
+        clean_content = _collapse_single_line(ref_content, 180)
+        if clean_content:
+            return {
+                "author": str(ref_author or "").strip(),
+                "text": clean_content,
+                "source": "event_payload",
+            }
+        return None
+
+    def _is_job_still_valid(self, state: _RoomState, job: DispatchJob) -> tuple[bool, str]:
+        if job.job_id in state.expired_job_ids:
+            return False, state.expired_job_ids[job.job_id]
+        if job.kind == "relay":
+            return True, ""
+        if job.kind in ("election_speech", "election_vote"):
+            el = state.active_election
+            if el is None or el.election_id != str(job.meta.get("election_id") or ""):
+                return False, "stale_election_job"
+            return True, ""
+        if job.kind == "election_inauguration":
+            return True, ""
+        turn = state.turns.get(job.turn_id)
+        if turn is None or turn.cancelled or state.active_turn_id != job.turn_id:
+            return False, "turn_cancelled"
+        if job.kind == "discuss":
+            j_round = int(job.delegation_round or 0)
+            if j_round != turn.discussion_round:
+                return False, "stale_discussion_job"
+            if job.member_id not in turn.active_discussion_targets:
+                return False, "stale_discussion_job"
+            expected_jid = turn.active_discussion_jobs.get(job.member_id, "")
+            if expected_jid and expected_jid != job.job_id:
+                return False, "stale_discussion_job"
+        elif job.kind == "discuss_report":
+            j_round = int(job.delegation_round or 0)
+            if j_round != turn.discussion_round:
+                return False, "stale_discuss_report"
+            if turn.active_discuss_report_job_id and turn.active_discuss_report_job_id != job.job_id:
+                return False, "stale_discuss_report"
+        return True, ""
+
+    def _prune_member_stale_jobs(self, state: _RoomState, member_id: str) -> int:
+        q = state.pending_jobs.get(member_id)
+        if not q:
+            return 0
+        kept: deque[DispatchJob] = deque()
+        dropped = 0
+        for j in q:
+            valid, reason = self._is_job_still_valid(state, j)
+            if valid:
+                kept.append(j)
+            else:
+                self._mark_job_expired(state, j.job_id, reason or "stale_job")
+                dropped += 1
+        if dropped:
+            q.clear()
+            q.extend(kept)
+        return dropped
+
+    def _save_discussion_snapshot(self, state: _RoomState, turn: _TurnState, *, reason: str) -> dict[str, Any] | None:
+        has_active_discussion = turn.discussion_round > 0 and (
+            bool(turn.active_discussion_targets)
+            or turn.discussion_report_in_flight
+            or turn.paused_discussion is not None
+            or bool(turn.active_discussion_results)
+            or bool(turn.discussion_round_statements)
+            or bool(turn.discussion_topic)
+        )
+        if not has_active_discussion:
+            return None
+        pending_members: list[dict[str, str]] = []
+        for mid in sorted(turn.active_discussion_targets):
+            mem = state.members.get(mid)
+            pending_members.append({"member_id": mid, "name": mem.display_name if mem else mid})
+        snap: dict[str, Any] = {
+            "room_id": state.room_id,
+            "source_turn_id": turn.turn_id,
+            "topic": _collapse_single_line(turn.discussion_topic or turn.user_text, 400),
+            "round": int(turn.discussion_round),
+            "budget": int(turn.discussion_budget or self.max_discussion_rounds),
+            "statements": list(turn.discussion_round_statements[-12:]),
+            "pending_members": pending_members,
+            "reason": reason,
+            "interrupted_at": time.time(),
+        }
+        state.discussion_snapshot = snap
+        self.store.append(
+            state.room_id,
+            RoomEvent(
+                room_id=state.room_id,
+                turn_id=turn.turn_id,
+                kind="notice",
+                speaker_id="system",
+                speaker_name="系统",
+                role="system",
+                text=f"公开讨论第 {snap['round']}/{snap['budget']} 轮已中断并保存快照（未发言：{len(pending_members)} 人）。",
+                meta={"internal": True, "context_exclude": True, "discussion_snapshot_saved": True, "reason": reason},
+            ),
+        )
+        return snap
+
+    def _format_room_state_header(self, state: _RoomState, member: RoomMember, *, lead_id: str | None) -> str:
+        online = [m for m in state.members.values() if m.online]
+        lead_member = state.members.get(lead_id) if lead_id else None
+        lead_name = lead_member.display_name if lead_member is not None else (lead_id or "无")
+        self_role = "主控" if (lead_id and member.member_id == lead_id) else "成员"
+        roster_parts: list[str] = []
+        for m in online:
+            if lead_id and m.member_id == lead_id:
+                roster_parts.append(f"{m.display_name}(主控)")
+            else:
+                roster_parts.append(m.display_name)
+        roster_str = ", ".join(roster_parts) if roster_parts else member.display_name
+        return f"[房间状态: 主控={lead_name} | 你={member.display_name}({self_role}) | 在线={roster_str}]"
+
     def shutdown(self) -> None:
         """Mark hub shutting down, cancel pending timers, and wake all blocked long-poll waiters."""
         self._shutdown = True
@@ -345,8 +568,7 @@ class RoomHub:
             for turn in state.turns.values():
                 if turn.coalesce_task is not None and not turn.coalesce_task.done():
                     turn.coalesce_task.cancel()
-                if turn.discussion_timeout_task is not None and not turn.discussion_timeout_task.done():
-                    turn.discussion_timeout_task.cancel()
+                self._cancel_discussion_timeout(turn)
                 if turn.lead_done_event is not None:
                     turn.lead_done_event.set()
             for waiters in state.poll_waiters.values():
@@ -434,6 +656,7 @@ class RoomHub:
             existing.last_heartbeat_at = now
             existing.online = True
             member = existing
+            self._prune_member_stale_jobs(state, mid)
         else:
             initial_seq = self.store.last_seq(rid) if last_seen_seq is None else max(0, int(last_seen_seq))
             member = RoomMember(
@@ -467,7 +690,14 @@ class RoomHub:
         member = state.members.get(mid)
         if member is not None:
             member.online = False
-        state.pending_jobs.pop(mid, None)
+        dropped_q = state.pending_jobs.pop(mid, None)
+        if dropped_q:
+            for dj in dropped_q:
+                self._mark_job_expired(state, dj.job_id, "member_offline")
+        for jid, active_j in list(state.active_jobs.items()):
+            if active_j.member_id == mid:
+                state.active_jobs.pop(jid, None)
+                self._mark_job_expired(state, jid, "member_offline")
         if state.active_turn_id:
             turn = state.turns.get(state.active_turn_id)
             if turn is not None and not turn.cancelled and turn.plan is not None:
@@ -479,6 +709,9 @@ class RoomHub:
                     turn.peer_active_target = None
                 if mid in turn.active_discussion_targets:
                     turn.active_discussion_targets.discard(mid)
+                    stale_jid = turn.active_discussion_jobs.pop(mid, "")
+                    if stale_jid:
+                        self._mark_job_expired(state, stale_jid, "member_offline")
                     disp = member.display_name if member is not None else mid
                     turn.active_discussion_results.append((mid, disp, "离线缺席"))
                     self._maybe_dispatch_discuss_report(state, turn)
@@ -534,6 +767,11 @@ class RoomHub:
         text: str = "",
         raw_text: str = "",
         msg_id: str = "",
+        msg_idx: str = "",
+        ref_msg_id: str = "",
+        ref_msg_idx: str = "",
+        ref_content: str = "",
+        ref_author: str = "",
         event_id: str = "",
         group_openid: str = "",
         sender_openid: str = "",
@@ -559,6 +797,11 @@ class RoomHub:
                 m.group_openid = str(group_openid).strip()
 
         clean_msg_id = str(msg_id or "").strip()
+        clean_msg_idx = str(msg_idx or "").strip()
+        clean_ref_msg_id = str(ref_msg_id or "").strip()
+        clean_ref_msg_idx = str(ref_msg_idx or "").strip()
+        clean_ref_content = str(ref_content or "").strip()
+        clean_ref_author = str(ref_author or "").strip()
         clean_group = str(group_openid or "").strip()
         clean_sender_openid = str(sender_openid or "").strip()
         clean_sender_name = str(sender_name or "").strip() or "群成员"
@@ -608,6 +851,25 @@ class RoomHub:
                         turn.attachment_notes = list(notes)
                 if clean_sender_name != "群成员" and turn.sender_name == "群成员":
                     turn.sender_name = clean_sender_name
+                if clean_msg_id or clean_msg_idx:
+                    self._index_qq_message(
+                        state,
+                        seq=matched.seq,
+                        author=turn.sender_name,
+                        text=turn.user_text,
+                        msg_id=clean_msg_id,
+                        msg_idx=clean_msg_idx,
+                    )
+                if turn.quote is None and (clean_ref_msg_id or clean_ref_msg_idx or clean_ref_content):
+                    resolved_q = self._resolve_quote_context(
+                        state,
+                        ref_msg_id=clean_ref_msg_id,
+                        ref_msg_idx=clean_ref_msg_idx,
+                        ref_content=clean_ref_content,
+                        ref_author=clean_ref_author,
+                    )
+                    if resolved_q is not None:
+                        turn.quote = resolved_q
             return {
                 "ok": True,
                 "merged": True,
@@ -617,10 +879,37 @@ class RoomHub:
             }
 
         # Brand-new user message -> clear any superseded in-memory pending queue for this room
+        # (and save a lightweight snapshot if interrupting an active public discussion).
         self._cancel_active_turn(state, reason="new_user_message")
+
+        resumed_snap: dict[str, Any] | None = None
+        if state.discussion_snapshot is not None and is_resume_discussion_request(clean_text):
+            resumed_snap = state.discussion_snapshot
+            state.discussion_snapshot = None
+
+        resolved_quote = self._resolve_quote_context(
+            state,
+            ref_msg_id=clean_ref_msg_id,
+            ref_msg_idx=clean_ref_msg_idx,
+            ref_content=clean_ref_content,
+            ref_author=clean_ref_author,
+        )
 
         turn_id = f"t_{uuid.uuid4().hex[:12]}"
         att_meta = [dict(a) for a in (attachments or []) if isinstance(a, dict)]
+        ev_meta: dict[str, Any] = {
+            "reporter_member_id": mid,
+            "msg_id": clean_msg_id,
+            "msg_idx": clean_msg_idx,
+            "ref_msg_id": clean_ref_msg_id,
+            "ref_msg_idx": clean_ref_msg_idx,
+            "raw_text": clean_raw,
+            "attachments": att_meta,
+            "attachment_notes": notes,
+            "mentions": [dict(x) for x in (mentions or []) if isinstance(x, dict)],
+        }
+        if resolved_quote is not None:
+            ev_meta["quote"] = dict(resolved_quote)
         ev = self.store.append(
             rid,
             RoomEvent(
@@ -631,16 +920,18 @@ class RoomHub:
                 speaker_name=clean_sender_name,
                 role="user",
                 text=clean_text or (" ".join(notes) if notes else ""),
-                meta={
-                    "reporter_member_id": mid,
-                    "msg_id": clean_msg_id,
-                    "raw_text": clean_raw,
-                    "attachments": att_meta,
-                    "attachment_notes": notes,
-                    "mentions": [dict(x) for x in (mentions or []) if isinstance(x, dict)],
-                },
+                meta=ev_meta,
             ),
         )
+        if clean_msg_id or clean_msg_idx:
+            self._index_qq_message(
+                state,
+                seq=ev.seq,
+                author=clean_sender_name,
+                text=ev.text,
+                msg_id=clean_msg_id,
+                msg_idx=clean_msg_idx,
+            )
         if fp:
             rec = _IngestRecord(
                 fingerprint=fp,
@@ -662,10 +953,20 @@ class RoomHub:
             sender_openid=clean_sender_openid,
             created_at=now,
             created_wall_ts=ev.ts,
+            quote=resolved_quote,
             attachment_notes=notes,
             member_attachment_notes={mid: list(notes)} if notes else {},
             meta={"raw_mentions": [dict(x) for x in (mentions or []) if isinstance(x, dict)]},
+            resumed_discussion_snapshot=resumed_snap,
         )
+        if resumed_snap is not None:
+            turn.discussion_round = int(resumed_snap.get("round") or 0)
+            turn.discussion_budget = max(
+                int(resumed_snap.get("budget") or self.max_discussion_rounds),
+                turn.discussion_round,
+            )
+            turn.discussion_topic = str(resumed_snap.get("topic") or "")
+            turn.discussion_round_statements = list(resumed_snap.get("statements") or [])
         if ticket is not None:
             turn.tickets[mid] = ticket
         if is_mention_me:
@@ -680,16 +981,26 @@ class RoomHub:
             "room_id": rid,
             "turn_id": turn_id,
             "seq": ev.seq,
+            "resumed_discussion": resumed_snap is not None,
         }
 
     def _cancel_active_turn(self, state: _RoomState, *, reason: str = "stop") -> int:
         cleared = 0
         for q in state.pending_jobs.values():
+            for pj in q:
+                exp_reason = (
+                    "stale_election_job"
+                    if (pj.turn_id.startswith("el_") or pj.kind in ("election_speech", "election_vote", "election_inauguration"))
+                    else f"turn_cancelled:{reason}"
+                )
+                self._mark_job_expired(state, pj.job_id, exp_reason)
             cleared += len(q)
             q.clear()
         if state.active_turn_id:
             prev = state.turns.get(state.active_turn_id)
             if prev is not None:
+                if reason == "new_user_message":
+                    self._save_discussion_snapshot(state, prev, reason="user_interrupted")
                 prev.cancelled = True
                 prev.lead_settled = True
                 prev.peer_queue.clear()
@@ -698,13 +1009,26 @@ class RoomHub:
                 prev.paused_delegation = None
                 prev.paused_discussion = None
                 prev.active_discussion_targets.clear()
+                for stale_jid in prev.active_discussion_jobs.values():
+                    self._mark_job_expired(state, stale_jid, f"turn_cancelled:{reason}")
+                prev.active_discussion_jobs.clear()
+                if prev.active_discuss_report_job_id:
+                    self._mark_job_expired(state, prev.active_discuss_report_job_id, f"turn_cancelled:{reason}")
+                    prev.active_discuss_report_job_id = ""
                 prev.discussion_report_in_flight = False
-                if prev.discussion_timeout_task is not None and not prev.discussion_timeout_task.done():
-                    prev.discussion_timeout_task.cancel()
+                prev.last_discuss_report_payload = None
+                self._cancel_discussion_timeout(prev)
                 if prev.lead_done_event is not None:
                     prev.lead_done_event.set()
                 if prev.coalesce_task is not None and not prev.coalesce_task.done():
                     prev.coalesce_task.cancel()
+        for jid, aj in list(state.active_jobs.items()):
+            exp_reason = (
+                "stale_election_job"
+                if (aj.turn_id.startswith("el_") or aj.kind in ("election_speech", "election_vote", "election_inauguration"))
+                else f"turn_cancelled:{reason}"
+            )
+            self._mark_job_expired(state, jid, exp_reason)
         state.active_turn_id = None
         state.active_jobs.clear()
         state.pending_live_inauguration = None
@@ -748,6 +1072,12 @@ class RoomHub:
         label = ev.speaker_name.strip() or ev.speaker_id
         tag = f"{ts_str} {label}" if ts_str else label
         body = _replace_expired_attachment_refs(ev.text, ev.meta) if ev.kind == "user" else ev.text.strip()
+        quote = ev.meta.get("quote") if isinstance(ev.meta, dict) else None
+        if isinstance(quote, dict) and str(quote.get("text") or "").strip():
+            q_author = str(quote.get("author") or "").strip()
+            q_text = str(quote.get("text") or "").strip()
+            q_prefix = f'[引用 {q_author}: "{q_text}"]' if q_author else f'[引用: "{q_text}"]'
+            body = f"{q_prefix} {body}".strip()
         return f"[{tag}] {body}"
 
     def build_incremental_context(
@@ -857,6 +1187,9 @@ class RoomHub:
 
         body_parts: list[str] = []
         job_meta = dict(meta or {})
+        live_lead_id = self.resolve_lead_id(state.room_id)
+        if kind != "relay":
+            body_parts.append(self._format_room_state_header(state, member, lead_id=live_lead_id))
         if kind == "user" and is_lead:
             inaug = self.store.pending_inauguration(state.room_id)
             if inaug is not None and str(inaug.meta.get("new_lead_id") or "").strip() == member.member_id:
@@ -865,6 +1198,15 @@ class RoomHub:
         if kind == "user":
             ts_str = _format_ts_prefix(turn.created_wall_ts)
             sender_tag = f"{ts_str} {turn.sender_name}" if ts_str else turn.sender_name
+            if turn.explicit_mention_labels:
+                sender_tag = f"{sender_tag} -> {', '.join(turn.explicit_mention_labels)}"
+            if isinstance(turn.quote, dict) and str(turn.quote.get("text") or "").strip():
+                q_author = str(turn.quote.get("author") or "").strip()
+                q_text = str(turn.quote.get("text") or "").strip()
+                if q_author:
+                    body_parts.append(f'[引用 {q_author}: "{q_text}"]')
+                else:
+                    body_parts.append(f'[引用: "{q_text}"]')
             member_notes = turn.member_attachment_notes.get(member.member_id) or turn.attachment_notes
             if turn.user_text:
                 body_parts.append(f"[{sender_tag}] {turn.user_text}")
@@ -913,10 +1255,25 @@ class RoomHub:
             turn.explicit_mention_ids,
             online,
         )
+        if has_everyone_mention(turn.raw_text, turn.user_text, turn.meta.get("raw_mentions") or []):
+            turn.explicit_mention_labels = ["@全体成员"]
+        else:
+            turn.explicit_mention_labels = [
+                f"@{state.members[mid].display_name}" for mid in explicit if mid in state.members
+            ]
+        # Explicit resume-discussion request routes directly to the live moderator to kick off from snapshot.
+        plan_explicit = list(explicit)
+        if (
+            turn.resumed_discussion_snapshot is not None
+            and not plan_explicit
+            and lead_id
+            and any(m.member_id == lead_id for m in online)
+        ):
+            plan_explicit = [lead_id]
         plan = plan_turn(
             [m.member_id for m in online],
             lead_id=lead_id,
-            explicit_mention_ids=explicit,
+            explicit_mention_ids=plan_explicit,
             reply_probability=self.member_reply_probability,
             coin_flip=self._coin_flip,
             draw_order=self._draw_order,
@@ -924,7 +1281,10 @@ class RoomHub:
         )
         turn.plan = plan
         turn.delegation_budget = self.max_delegation_rounds
-        turn.discussion_budget = self.max_discussion_rounds
+        if turn.resumed_discussion_snapshot is None:
+            turn.discussion_budget = self.max_discussion_rounds
+        elif turn.discussion_budget <= 0:
+            turn.discussion_budget = self.max_discussion_rounds
         turn.peer_hop_budget = self.max_peer_hops
         if plan.is_public and plan.lead_id:
             turn.lead_done_event = asyncio.Event()
@@ -978,6 +1338,30 @@ class RoomHub:
         lead_id = self.resolve_lead_id(state.room_id)
         lead_member = state.members.get(lead_id) if lead_id else None
         lead_name = lead_member.display_name if lead_member else (lead_id or "主控")
+
+        if kind == "user" and is_lead and turn.resumed_discussion_snapshot is not None:
+            snap = turn.resumed_discussion_snapshot
+            snap_lines = [
+                "[待续接的公开讨论快照]",
+                f"- 原议题：{snap.get('topic') or '（未记录）'}",
+                f"- 中断前进度：第 {snap.get('round', 0)}/{snap.get('budget', self.max_discussion_rounds)} 轮",
+            ]
+            stmts = snap.get("statements") or []
+            if stmts:
+                snap_lines.append("- 已表态摘要：")
+                for st in stmts[-8:]:
+                    snap_lines.append(
+                        f"  • {st.get('name') or st.get('member_id')}（第 {st.get('round', '?')} 轮）：{st.get('summary') or ''}"
+                    )
+            pend = snap.get("pending_members") or []
+            if pend:
+                pend_names = "、".join(str(p.get("name") or p.get("member_id") or "") for p in pend if p)
+                snap_lines.append(f"- 中断前未发言成员：{pend_names}")
+            snap_lines.append(
+                f"请作为主持人基于以上快照发起新一轮推进，不重复已完成操作；"
+                f"如需点名成员进入下一轮讨论，请写 @名字 并在末尾另起一行输出 {DISCUSS_MARKER}（仍受轮次上限与 /continue 约束）。"
+            )
+            lines.append("\n".join(snap_lines))
 
         if kind == "assign":
             lines.append(
@@ -1067,6 +1451,13 @@ class RoomHub:
             elif self.max_peer_hops > 0:
                 lines.append("本轮互 @ 接龙已达上限，请自然收尾，不要再 @ 成员。")
 
+        if kind in ("user", "peer_mention") and not summary_only:
+            lines.append(
+                "结合当前主控和自己的身份判断任务归属。用户已指定执行人时，把任务留给对方。"
+                "没有指定时由主控接手（目标不清时由主控澄清）。"
+                "闲聊可以自然接梗，别人已经答清的问题只补充新信息。"
+                f"允许跳过且没有新内容时，只输出 {SKIP_MARKER}，不要专门发“收到”“我不参与”或“我不会重复操作”。"
+            )
         if kind != "relay" and not summary_only:
             lines.append(
                 f"如遇需要用户拍板的取舍或高风险操作，请写清选项并在回复末尾另起一行输出 {NEED_DECISION_MARKER}。"
@@ -1117,6 +1508,8 @@ class RoomHub:
             meta={"slot_kind": kind},
         )
         turn.member_states[member_id] = "dispatched"
+        if kind == "discuss":
+            turn.active_discussion_jobs[member_id] = job.job_id
         self._enqueue_job(state, job)
         return job
 
@@ -1241,9 +1634,7 @@ class RoomHub:
         return ""
 
     def _schedule_discussion_timeout(self, state: _RoomState, turn: _TurnState, disc_round: int) -> None:
-        if turn.discussion_timeout_task is not None and not turn.discussion_timeout_task.done():
-            turn.discussion_timeout_task.cancel()
-        turn.discussion_timeout_task = None
+        self._cancel_discussion_timeout(turn)
         if self.discussion_member_timeout_seconds <= 0.0:
             return
         try:
@@ -1276,10 +1667,19 @@ class RoomHub:
                 turn.active_discussion_results.append((aid, disp, "超时缺席"))
                 if turn.member_states.get(aid) in ("queued", "dispatched"):
                     turn.member_states[aid] = "failed"
+                stale_jid = turn.active_discussion_jobs.pop(aid, "")
+                if stale_jid:
+                    self._mark_job_expired(state, stale_jid, "discussion_timeout")
+                    state.active_jobs.pop(stale_jid, None)
                 # Drop any unpolled discuss job for the timed-out member
                 q = state.pending_jobs.get(aid)
                 if q:
-                    kept = deque(j for j in q if not (j.turn_id == turn.turn_id and j.kind == "discuss"))
+                    kept: deque[DispatchJob] = deque()
+                    for j in q:
+                        if j.turn_id == turn.turn_id and j.kind == "discuss":
+                            self._mark_job_expired(state, j.job_id, "discussion_timeout")
+                        else:
+                            kept.append(j)
                     q.clear()
                     q.extend(kept)
             self.store.append(
@@ -1313,10 +1713,23 @@ class RoomHub:
         takeover_ids: set[str] | None = None,
     ) -> None:
         takeover = takeover_ids or set()
+        if not turn.discussion_topic:
+            turn.discussion_topic = _collapse_single_line(source_text or turn.user_text, 400)
+        for old_jid in turn.active_discussion_jobs.values():
+            self._mark_job_expired(state, old_jid, "discussion_round_advanced")
+            state.active_jobs.pop(old_jid, None)
+        turn.active_discussion_jobs.clear()
+        if turn.active_discuss_report_job_id:
+            self._mark_job_expired(state, turn.active_discuss_report_job_id, "discussion_round_advanced")
+            state.active_jobs.pop(turn.active_discuss_report_job_id, None)
+            turn.active_discuss_report_job_id = ""
+        turn.discuss_report_retry_count = 0
+        turn.last_discuss_report_payload = None
         turn.discussion_round = next_round
         turn.active_discussion_targets = set(targets)
         turn.active_discussion_results = []
         for tid in targets:
+            self._prune_member_stale_jobs(state, tid)
             turn.slot_jobs[tid] = {
                 "kind": "discuss",
                 "may_skip": False,
@@ -1387,6 +1800,53 @@ class RoomHub:
         )
         return ""
 
+    def _enqueue_discuss_report_job(
+        self,
+        state: _RoomState,
+        turn: _TurnState,
+        lead_member: RoomMember,
+        *,
+        disc_round: int,
+        results: list[tuple[str, str, str]],
+        summary_items: list[tuple[str, str]],
+        retry_attempt: int = 0,
+    ) -> DispatchJob:
+        guidance = self._compose_prompt_guidance(
+            state,
+            turn,
+            lead_member,
+            kind="discuss_report",
+            is_lead=True,
+            may_skip=False,
+            delegation_round=disc_round,
+            delegation_limit=turn.discussion_budget,
+            summary_items=summary_items,
+            delegation_results=results,
+            summary_only=False,
+        )
+        if retry_attempt > 0:
+            guidance = (
+                f"（自动重试第 {retry_attempt} 次：上一轮汇总未返回有效正文，请直接输出本轮简洁归纳与下一步结论。）\n"
+                + guidance
+            )
+        job = self._build_user_dispatch_job(
+            state,
+            turn,
+            lead_member,
+            is_lead=True,
+            may_skip=False,
+            prompt_suffix=guidance,
+            kind="discuss_report",
+            delegation_round=disc_round,
+            delegation_limit=turn.discussion_budget,
+            exclude_user_seq=True,
+            meta={"summary_only": False, "discussion_round": disc_round, "retry_attempt": retry_attempt},
+        )
+        turn.discussion_report_in_flight = True
+        turn.active_discuss_report_job_id = job.job_id
+        self._enqueue_job(state, job)
+        return job
+
     def _maybe_dispatch_discuss_report(self, state: _RoomState, turn: _TurnState) -> None:
         if (
             turn.cancelled
@@ -1404,42 +1864,27 @@ class RoomHub:
         lead_member = state.members.get(lead_id)
         if lead_member is None or not lead_member.online:
             return
-        if turn.discussion_timeout_task is not None and not turn.discussion_timeout_task.done():
-            turn.discussion_timeout_task.cancel()
-        turn.discussion_timeout_task = None
+        self._cancel_discussion_timeout(turn)
         turn.discussion_report_dispatched_round = turn.discussion_round
         summary_items = list(turn.pending_summary_items)
         turn.pending_summary_items.clear()
         results = list(turn.active_discussion_results)
         turn.active_discussion_results.clear()
-        guidance = self._compose_prompt_guidance(
+        turn.discuss_report_retry_count = 0
+        turn.last_discuss_report_payload = {
+            "round": turn.discussion_round,
+            "results": list(results),
+            "summary_items": list(summary_items),
+        }
+        self._enqueue_discuss_report_job(
             state,
             turn,
             lead_member,
-            kind="discuss_report",
-            is_lead=True,
-            may_skip=False,
-            delegation_round=turn.discussion_round,
-            delegation_limit=turn.discussion_budget,
+            disc_round=turn.discussion_round,
+            results=results,
             summary_items=summary_items,
-            delegation_results=results,
-            summary_only=False,
+            retry_attempt=0,
         )
-        job = self._build_user_dispatch_job(
-            state,
-            turn,
-            lead_member,
-            is_lead=True,
-            may_skip=False,
-            prompt_suffix=guidance,
-            kind="discuss_report",
-            delegation_round=turn.discussion_round,
-            delegation_limit=turn.discussion_budget,
-            exclude_user_seq=True,
-            meta={"summary_only": False, "discussion_round": turn.discussion_round},
-        )
-        turn.discussion_report_in_flight = True
-        self._enqueue_job(state, job)
 
     def _maybe_enqueue_peer_mentions(
         self,
@@ -1705,8 +2150,12 @@ class RoomHub:
 
         while not self._shutdown:
             q = state.pending_jobs.get(mid)
-            if q:
+            while q:
                 job = q.popleft()
+                valid, reason = self._is_job_still_valid(state, job)
+                if not valid:
+                    self._mark_job_expired(state, job.job_id, reason or "stale_job")
+                    continue
                 state.active_jobs[job.job_id] = job
                 return [job.to_dict()]
             remaining = deadline - time.monotonic()
@@ -1740,18 +2189,37 @@ class RoomHub:
         rid = validate_room_id(room_id)
         mid = validate_member_id(member_id)
         state = self._state(rid)
-        job = state.active_jobs.pop(str(job_id or ""), None)
+        clean_job_id = str(job_id or "")
+        lead_id = self.resolve_lead_id(rid)
         member = state.members.get(mid)
         if member is not None:
             member.last_heartbeat_at = time.time()
-            if job is not None and job.context_upto_seq > member.last_seen_seq:
-                member.last_seen_seq = job.context_upto_seq
 
+        expired_reason = state.expired_job_ids.get(clean_job_id)
+        if clean_job_id and expired_reason:
+            state.active_jobs.pop(clean_job_id, None)
+            return {
+                "ok": True,
+                "accepted": False,
+                "reason": expired_reason,
+                "should_send": False,
+                "lead_id": lead_id,
+            }
+
+        job = state.active_jobs.pop(clean_job_id, None)
         effective_turn_id = turn_id or (job.turn_id if job is not None else "")
         turn = state.turns.get(effective_turn_id) if effective_turn_id else None
-        lead_id = self.resolve_lead_id(rid)
         job_kind = job.kind if job is not None else "user"
         summary_only = bool(job.meta.get("summary_only")) if job is not None else False
+
+        if job is not None and (job.member_id != mid or job.room_id != rid):
+            return {
+                "ok": True,
+                "accepted": False,
+                "reason": "job_owner_mismatch",
+                "should_send": False,
+                "lead_id": lead_id,
+            }
 
         if job_kind == "relay":
             if job is not None and job.meta.get("election_result"):
@@ -1775,10 +2243,53 @@ class RoomHub:
         if turn is not None and turn.cancelled:
             return {"ok": True, "accepted": False, "reason": "turn_cancelled", "should_send": False, "lead_id": lead_id}
 
+        # Pre-mutation validation for public discussion jobs: reject same-round late replies after timeout
+        # and cross-round late replies BEFORE writing history, consuming tickets, or mutating round state.
+        if job_kind == "discuss":
+            j_round = int(job.delegation_round or 0) if job is not None else 0
+            expected_jid = turn.active_discussion_jobs.get(mid, "") if turn is not None else ""
+            if (
+                turn is None
+                or state.active_turn_id != turn.turn_id
+                or j_round != turn.discussion_round
+                or mid not in turn.active_discussion_targets
+                or (expected_jid and expected_jid != clean_job_id)
+            ):
+                self._mark_job_expired(state, clean_job_id, "stale_discussion_job")
+                return {
+                    "ok": True,
+                    "accepted": False,
+                    "reason": "stale_discussion_job",
+                    "should_send": False,
+                    "lead_id": lead_id,
+                }
+
+        if job_kind == "discuss_report":
+            j_round = int(job.delegation_round or 0) if job is not None else 0
+            if (
+                turn is None
+                or state.active_turn_id != turn.turn_id
+                or j_round != turn.discussion_round
+                or (turn.active_discuss_report_job_id and turn.active_discuss_report_job_id != clean_job_id)
+            ):
+                self._mark_job_expired(state, clean_job_id, "stale_discuss_report")
+                return {
+                    "ok": True,
+                    "accepted": False,
+                    "reason": "stale_discuss_report",
+                    "should_send": False,
+                    "lead_id": lead_id,
+                }
+
+        if member is not None and job is not None and job.context_upto_seq > member.last_seen_seq:
+            member.last_seen_seq = job.context_upto_seq
+
         if job_kind == "report" and turn is not None:
             turn.report_in_flight = False
         if job_kind == "discuss_report" and turn is not None:
             turn.discussion_report_in_flight = False
+            if turn.active_discuss_report_job_id == clean_job_id:
+                turn.active_discuss_report_job_id = ""
         if job_kind == "peer_mention" and turn is not None and turn.peer_active_target == mid:
             turn.peer_active_target = None
 
@@ -1809,6 +2320,7 @@ class RoomHub:
                 if j_round and j_round != turn.discussion_round:
                     return False
                 turn.active_discussion_targets.discard(mid)
+                turn.active_discussion_jobs.pop(mid, None)
                 turn.active_discussion_results.append((mid, display_name, label))
                 return True
             return False
@@ -1831,6 +2343,86 @@ class RoomHub:
                         meta={"job_id": job_id, "internal": True},
                     ),
                 )
+            if job_kind == "discuss_report" and turn is not None and not turn.cancelled and not turn.decision_paused:
+                payload = turn.last_discuss_report_payload
+                disc_round = int((payload or {}).get("round") or turn.discussion_round or 1)
+                if (
+                    payload is not None
+                    and turn.discuss_report_retry_count < 1
+                    and member is not None
+                    and member.online
+                    and state.active_turn_id == turn.turn_id
+                ):
+                    turn.discuss_report_retry_count += 1
+                    self._enqueue_discuss_report_job(
+                        state,
+                        turn,
+                        member,
+                        disc_round=disc_round,
+                        results=list(payload.get("results") or []),
+                        summary_items=list(payload.get("summary_items") or []),
+                        retry_attempt=turn.discuss_report_retry_count,
+                    )
+                    return {
+                        "ok": True,
+                        "accepted": False,
+                        "reason": "error_retrying" if not ok else "empty_retrying",
+                        "retrying": True,
+                        "should_send": False,
+                        "lead_id": lead_id,
+                    }
+                # Retry exhausted (or moderator offline): pause explicitly with visible notice + snapshot.
+                self._save_discussion_snapshot(state, turn, reason="discuss_report_failed")
+                turn.decision_paused = True
+                turn.last_discuss_report_payload = None
+                fail_kind = f"执行失败（{error}）" if (not ok and error) else ("执行失败" if not ok else "返回空汇总")
+                pause_msg = (
+                    f"⚠️ 公开讨论第 {disc_round} 轮主持人汇总{fail_kind}（重试后仍未成功），"
+                    "已暂停讨论并保存进度快照，等待你的指示。"
+                )
+                pause_ev = self.store.append(
+                    rid,
+                    RoomEvent(
+                        room_id=rid,
+                        turn_id=effective_turn_id,
+                        kind="system",
+                        speaker_id="system",
+                        speaker_name="系统",
+                        role="system",
+                        text=pause_msg,
+                        meta={"job_id": job_id, "discuss_report_paused": True, "discussion_round": disc_round},
+                    ),
+                )
+                ticket = turn.tickets.get(mid)
+                group_openid = (
+                    (ticket.group_openid if ticket is not None and ticket.group_openid else "")
+                    or (member.group_openid if member is not None else "")
+                    or (job.group_openid if job is not None else "")
+                )
+                reply_msg_id = ""
+                should_send = False
+                delivery_mode = "archived"
+                if ticket is not None and ticket.is_valid() and group_openid:
+                    ticket.consume()
+                    reply_msg_id = ticket.msg_id
+                    should_send = True
+                    delivery_mode = "direct"
+                elif group_openid and self._can_send_active(member):
+                    should_send = True
+                    delivery_mode = "active"
+                return {
+                    "ok": True,
+                    "accepted": False,
+                    "reason": "discuss_report_failed_paused",
+                    "paused": True,
+                    "seq": pause_ev.seq,
+                    "should_send": should_send,
+                    "delivery_mode": delivery_mode,
+                    "send_text": pause_msg,
+                    "reply_msg_id": reply_msg_id,
+                    "group_openid": group_openid,
+                    "lead_id": lead_id,
+                }
             _settle_lead_if_needed()
             if _record_delegation_outcome("失败" if not ok else "空回复") and turn is not None:
                 self._maybe_dispatch_report(state, turn)
@@ -1920,8 +2512,10 @@ class RoomHub:
                 turn.paused_delegation = None
                 turn.paused_discussion = None
                 turn.active_discussion_targets.clear()
-                if turn.discussion_timeout_task is not None and not turn.discussion_timeout_task.done():
-                    turn.discussion_timeout_task.cancel()
+                for stale_jid in turn.active_discussion_jobs.values():
+                    self._mark_job_expired(state, stale_jid, "decision_paused")
+                turn.active_discussion_jobs.clear()
+                self._cancel_discussion_timeout(turn)
                 turn.paused_peer_mentions = None
                 turn.peer_queue.clear()
 
@@ -1971,6 +2565,20 @@ class RoomHub:
                 member.last_seen_seq = ev.seq
         if turn is not None and job_kind not in ("report", "discuss_report"):
             turn.member_states[mid] = "done"
+        if turn is not None and job_kind == "discuss_report":
+            turn.discuss_report_retry_count = 0
+            turn.last_discuss_report_payload = None
+        if turn is not None and job_kind in ("discuss", "discuss_report"):
+            turn.discussion_round_statements.append(
+                {
+                    "round": int((job.delegation_round if job is not None else 0) or turn.discussion_round or 1),
+                    "member_id": mid,
+                    "name": display_name,
+                    "summary": _collapse_single_line(body_text or send_text, 220),
+                }
+            )
+            if len(turn.discussion_round_statements) > 24:
+                turn.discussion_round_statements = turn.discussion_round_statements[-24:]
 
         # Moderator-driven public discussion (`[[DISCUSS]]`) vs formal delegation (`[[DELEGATE]]`) vs casual `@name`.
         if (
@@ -2889,11 +3497,15 @@ class RoomHub:
         sender_openid: str = "",
         event_id: str = "",
         uses_left: int = 5,
+        seq: int = 0,
+        qq_msg_id: str = "",
+        qq_msg_idx: str = "",
     ) -> dict[str, Any]:
         rid = validate_room_id(room_id)
         state = self._state(rid)
         act = (action or "").strip().lower()
         if act in ("stop", "clear", "cancel"):
+            state.discussion_snapshot = None
             dropped = self._cancel_active_turn(state, reason=f"control:{act}")
             cancelled_el = self._cancel_active_election(state, reason="stop")
             return {
@@ -2903,6 +3515,28 @@ class RoomHub:
                 "dropped_jobs": dropped,
                 "election_cancelled": cancelled_el,
             }
+        if act == "record_sent_msg":
+            clean_qid = str(qq_msg_id or msg_id or "").strip()
+            clean_qidx = str(qq_msg_idx or "").strip()
+            target_seq = int(seq or 0)
+            if not (clean_qid or clean_qidx) or target_seq <= 0:
+                return {"ok": False, "room_id": rid, "action": "record_sent_msg"}
+            matched_ev: RoomEvent | None = None
+            for ev in reversed(self.store.tail(rid, limit=60)):
+                if ev.seq == target_seq:
+                    matched_ev = ev
+                    break
+            if matched_ev is None:
+                return {"ok": False, "room_id": rid, "action": "record_sent_msg", "reason": "seq_not_found"}
+            self._index_qq_message(
+                state,
+                seq=matched_ev.seq,
+                author=matched_ev.speaker_name or matched_ev.speaker_id,
+                text=matched_ev.text,
+                msg_id=clean_qid,
+                msg_idx=clean_qidx,
+            )
+            return {"ok": True, "room_id": rid, "action": "record_sent_msg", "seq": matched_ev.seq}
         if act == "deposit_ticket":
             return self.deposit_ticket(
                 rid,
@@ -3135,6 +3769,7 @@ class RoomHub:
             "discussion_round": active_turn.discussion_round if active_turn else 0,
             "discussion_budget": active_turn.discussion_budget if active_turn else self.max_discussion_rounds,
             "paused_discussion": bool(active_turn and active_turn.paused_discussion is not None),
+            "has_discussion_snapshot": bool(state and state.discussion_snapshot is not None),
             "peer_hops_used": active_turn.peer_hops_used if active_turn else 0,
             "peer_hop_budget": active_turn.peer_hop_budget if active_turn else self.max_peer_hops,
             "paused_peer_mentions": bool(active_turn and active_turn.paused_peer_mentions is not None),
@@ -3348,6 +3983,11 @@ class RoomHTTPServer:
                     text=str(body_obj.get("text") or ""),
                     raw_text=str(body_obj.get("raw_text") or ""),
                     msg_id=str(body_obj.get("msg_id") or ""),
+                    msg_idx=str(body_obj.get("msg_idx") or ""),
+                    ref_msg_id=str(body_obj.get("ref_msg_id") or ""),
+                    ref_msg_idx=str(body_obj.get("ref_msg_idx") or ""),
+                    ref_content=str(body_obj.get("ref_content") or ""),
+                    ref_author=str(body_obj.get("ref_author") or ""),
                     event_id=str(body_obj.get("event_id") or ""),
                     group_openid=str(body_obj.get("group_openid") or ""),
                     sender_openid=str(body_obj.get("sender_openid") or ""),
@@ -3438,6 +4078,9 @@ class RoomHTTPServer:
                     sender_openid=str(body_obj.get("sender_openid") or ""),
                     event_id=str(body_obj.get("event_id") or ""),
                     uses_left=int(body_obj.get("uses_left") or 5),
+                    seq=int(body_obj.get("seq") or 0),
+                    qq_msg_id=str(body_obj.get("qq_msg_id") or ""),
+                    qq_msg_idx=str(body_obj.get("qq_msg_idx") or ""),
                 )
                 await self._send_json(writer, 200, "OK", res)
                 return

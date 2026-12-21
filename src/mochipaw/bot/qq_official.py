@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import re
+import tempfile
 import time
 import uuid
 from collections import OrderedDict
@@ -101,6 +102,61 @@ def _is_truthy_bot_flag(value: Any) -> bool:
     return False
 
 
+def _extract_qq_quote_meta(data: dict[str, Any]) -> dict[str, str]:
+    """Extract reliable QQ Bot v2 quote/reference metadata without guessing."""
+    msg_idx = ""
+    ref_msg_id = ""
+    ref_msg_idx = ""
+    ref_content = ""
+    ref_author = ""
+
+    scene = data.get("message_scene")
+    if isinstance(scene, dict):
+        ext_list = scene.get("ext")
+        if isinstance(ext_list, list):
+            for entry in ext_list:
+                if not isinstance(entry, str) or "=" not in entry:
+                    continue
+                k, v = entry.split("=", 1)
+                k_clean = k.strip().lower()
+                v_clean = v.strip()
+                if not v_clean:
+                    continue
+                if k_clean == "msg_idx" and not msg_idx:
+                    msg_idx = v_clean
+                elif k_clean == "ref_msg_idx" and not ref_msg_idx:
+                    ref_msg_idx = v_clean
+
+    msg_ref = data.get("message_reference")
+    if isinstance(msg_ref, dict):
+        ref_msg_id = str(msg_ref.get("message_id") or msg_ref.get("id") or "").strip()
+
+    for ref_key in ("referenced_message", "reply"):
+        ref_obj = data.get(ref_key)
+        if not isinstance(ref_obj, dict):
+            continue
+        if not ref_msg_id:
+            ref_msg_id = str(ref_obj.get("id") or ref_obj.get("message_id") or "").strip()
+        if not ref_content:
+            ref_content = str(ref_obj.get("content") or ref_obj.get("text") or "").strip()
+        if not ref_author:
+            ra = ref_obj.get("author")
+            if isinstance(ra, dict):
+                ref_author = str(
+                    ra.get("member_nickname") or ra.get("username") or ra.get("nickname") or ra.get("nick") or ""
+                ).strip()
+            elif isinstance(ra, str):
+                ref_author = ra.strip()
+
+    return {
+        "msg_idx": msg_idx,
+        "ref_msg_id": ref_msg_id,
+        "ref_msg_idx": ref_msg_idx,
+        "ref_content": ref_content,
+        "ref_author": ref_author,
+    }
+
+
 @dataclass
 class OfficialQQMessage:
     msg_id: str
@@ -115,6 +171,11 @@ class OfficialQQMessage:
     sender_role: str = ""
     timestamp: str = ""
     raw_text: str = ""
+    msg_idx: str = ""
+    ref_msg_id: str = ""
+    ref_msg_idx: str = ""
+    ref_content: str = ""
+    ref_author: str = ""
     attachment_paths: list[str] = field(default_factory=list)
     attachments: list[InboundAttachment] = field(default_factory=list)
     skipped_attachments: list[str] = field(default_factory=list)
@@ -134,6 +195,7 @@ class QQOfficialBotClient:
         on_message: OfficialMessageHandler,
         intents: int = INTENT_GROUP_AND_C2C_EVENT,
         on_ready: Callable[[], Awaitable[None]] | None = None,
+        msg_seq_store_path: Path | str | None = None,
     ) -> None:
         self.config = config
         self.on_message = on_message
@@ -152,7 +214,10 @@ class QQOfficialBotClient:
 
         self._seen_msg_ids: OrderedDict[str, float] = OrderedDict()
         self._last_inbound_msg: dict[str, tuple[str, float]] = {}
-        self._msg_seq_counters: dict[str, int] = {}
+        self._msg_seq_store_path: Path | None = Path(msg_seq_store_path) if msg_seq_store_path else None
+        self._msg_seq_counters: OrderedDict[str, int] = OrderedDict()
+        self._load_msg_seq_store()
+        self._last_sent_msg_meta: dict[str, str] = {}
         self._upload_retry_delay: float = 1.0
         self._logged_openids: set[str] = set()
         self._logged_groups: set[str] = set()
@@ -322,13 +387,100 @@ class QQOfficialBotClient:
             raise RuntimeError(f"QQ Bot /gateway 未返回有效的 WebSocket URL: {data}")
         return url
 
+    _MSG_SEQ_MAX_ENTRIES: int = 1024
+    _MSG_SEQ_MAX_VALUE: int = 2_000_000_000
+
+    def _load_msg_seq_store(self) -> None:
+        if self._msg_seq_store_path is None or not self._msg_seq_store_path.is_file():
+            return
+        try:
+            raw = json.loads(self._msg_seq_store_path.read_text(encoding="utf-8-sig"))
+        except Exception as exc:
+            logger.debug("Skipping unreadable msg_seq store %s: %s", self._msg_seq_store_path, exc)
+            return
+        if not isinstance(raw, dict):
+            return
+        items = raw.get("counters") if isinstance(raw.get("counters"), dict) else raw
+        if not isinstance(items, dict):
+            return
+        for k, v in items.items():
+            mid = str(k or "").strip()
+            if not mid:
+                continue
+            try:
+                ival = int(v)
+            except (TypeError, ValueError):
+                continue
+            if ival > 0:
+                self._msg_seq_counters[mid] = min(ival, self._MSG_SEQ_MAX_VALUE)
+        while len(self._msg_seq_counters) > self._MSG_SEQ_MAX_ENTRIES:
+            self._msg_seq_counters.popitem(last=False)
+
+    def _save_msg_seq_store(self) -> None:
+        if self._msg_seq_store_path is None:
+            return
+        try:
+            self._msg_seq_store_path.parent.mkdir(parents=True, exist_ok=True)
+            payload = json.dumps({"counters": dict(self._msg_seq_counters)}, ensure_ascii=False)
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=".qq_msg_seq_",
+                suffix=".tmp",
+                dir=str(self._msg_seq_store_path.parent),
+            )
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(payload)
+                os.replace(tmp_name, self._msg_seq_store_path)
+            except Exception:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
+        except Exception as exc:
+            logger.debug("Failed to persist msg_seq store %s: %s", self._msg_seq_store_path, exc)
+
     def _next_msg_seq(self, msg_id: str) -> int:
         seq = self._msg_seq_counters.get(msg_id, 0) + 1
+        if seq > self._MSG_SEQ_MAX_VALUE:
+            seq = 1
         self._msg_seq_counters[msg_id] = seq
-        if len(self._msg_seq_counters) > 256:
-            oldest = next(iter(self._msg_seq_counters))
-            self._msg_seq_counters.pop(oldest, None)
+        self._msg_seq_counters.move_to_end(msg_id)
+        while len(self._msg_seq_counters) > self._MSG_SEQ_MAX_ENTRIES:
+            self._msg_seq_counters.popitem(last=False)
+        self._save_msg_seq_store()
         return seq
+
+    def _advance_msg_seq_after_dedup(self, msg_id: str) -> int:
+        """Advance msg_seq monotonically past a QQ 40054005 msgseq dedup collision."""
+        cur = self._msg_seq_counters.get(msg_id, 0)
+        time_jump = (int(time.time() * 10) % 1_000_000) + 100
+        nxt = max(cur + 1, time_jump)
+        if nxt > self._MSG_SEQ_MAX_VALUE:
+            nxt = cur + 1
+        self._msg_seq_counters[msg_id] = nxt
+        self._msg_seq_counters.move_to_end(msg_id)
+        while len(self._msg_seq_counters) > self._MSG_SEQ_MAX_ENTRIES:
+            self._msg_seq_counters.popitem(last=False)
+        self._save_msg_seq_store()
+        return nxt
+
+    @property
+    def last_sent_msg_meta(self) -> dict[str, str]:
+        return dict(self._last_sent_msg_meta)
+
+    def _record_sent_msg_meta(self, resp: Any) -> None:
+        if not isinstance(resp, dict):
+            return
+        sent_id = str(resp.get("id") or "").strip()
+        sent_idx = ""
+        ext_info = resp.get("ext_info")
+        if isinstance(ext_info, dict):
+            sent_idx = str(ext_info.get("ref_idx") or ext_info.get("msg_idx") or "").strip()
+        if not sent_idx:
+            sent_idx = str(resp.get("msg_idx") or resp.get("ref_idx") or "").strip()
+        if sent_id or sent_idx:
+            self._last_sent_msg_meta = {"id": sent_id, "msg_idx": sent_idx}
 
     @staticmethod
     def _api_target_base(user_openid: str, group_openid: str | None = None) -> str:
@@ -379,6 +531,16 @@ class QQOfficialBotClient:
         return None
 
     @staticmethod
+    def _is_msg_seq_dedup_error(exc: Exception) -> bool:
+        """Detect QQ 40054005 msg_seq deduplication rejections (distinct from expired msg_id)."""
+        msg = str(exc).lower()
+        if "40054005" not in msg:
+            return False
+        if "expired" in msg or "过期" in msg:
+            return False
+        return any(m in msg for m in ("msgseq", "msg_seq", "去重", "duplicate"))
+
+    @staticmethod
     def _is_passive_reply_expired_error(exc: Exception) -> bool:
         msg = str(exc).lower()
         markers = (
@@ -393,6 +555,32 @@ class QQOfficialBotClient:
             "被动",
             "回复次数",
             "reply limit",
+        )
+        return any(m in msg for m in markers)
+
+    @classmethod
+    def _is_delivery_transport_or_permission_error(cls, exc: Exception) -> bool:
+        """Errors caused by QQ send permission/quota/dedup/auth rather than Markdown rendering."""
+        if cls._is_markdown_permission_error(exc):
+            return False
+        if isinstance(exc, httpx.HTTPStatusError):
+            status = exc.response.status_code if exc.response is not None else 0
+            if status in (401, 403, 429):
+                return True
+        msg = str(exc).lower()
+        markers = (
+            "40034105",
+            "40054005",
+            "22009",
+            "304023",
+            "304045",
+            "主动消息",
+            "主动在群聊内发言",
+            "回复次数",
+            "reply limit",
+            "msg_id expired",
+            "去重",
+            "msgseq",
         )
         return any(m in msg for m in markers)
 
@@ -438,37 +626,73 @@ class QQOfficialBotClient:
         allow_active_fallback: bool | None = None,
     ) -> dict[str, Any]:
         path = f"{self._api_target_base(user_openid, group_openid)}/messages"
+        target_desc = f"group={group_openid}" if group_openid else f"openid={user_openid}"
         can_fallback = self._allow_active_fallback(group_openid, allow_active_fallback)
         passive_id = self._ensure_group_passive_ticket(user_openid, reply_msg_id, group_openid, allow_active_fallback)
         if passive_id:
-            payload = dict(base_payload)
-            payload["msg_id"] = passive_id
-            payload["msg_seq"] = self._next_msg_seq(passive_id)
-            try:
-                return await self._post_api(path, payload)
-            except httpx.HTTPStatusError as exc:
-                if self._is_markdown_permission_error(exc):
-                    raise
-                if group_openid and not can_fallback:
-                    if self._is_passive_reply_expired_error(exc):
-                        raise GroupPassiveReplyExpiredError(
-                            f"QQ 群被动回复票据已失效（group={group_openid}, msg_id={passive_id}），"
-                            f"且未开启主动消息回退：{exc}"
-                        ) from exc
-                    raise
-                if not can_fallback:
-                    raise
-                target_desc = f"group={group_openid}" if group_openid else f"openid={user_openid}"
-                logger.warning(
-                    "Passive QQ reply failed for %s (msg_id=%s): %s; retrying as active message.",
-                    target_desc,
-                    passive_id,
-                    exc,
-                )
+            seq = self._next_msg_seq(passive_id)
+            max_dedup_retries = 2
+            last_passive_exc: httpx.HTTPStatusError | None = None
+            for attempt in range(max_dedup_retries + 1):
+                payload = dict(base_payload)
+                payload["msg_id"] = passive_id
+                payload["msg_seq"] = seq
+                try:
+                    resp = await self._post_api(path, payload)
+                    self._record_sent_msg_meta(resp)
+                    return resp
+                except httpx.HTTPStatusError as exc:
+                    last_passive_exc = exc
+                    if self._is_markdown_permission_error(exc):
+                        raise
+                    if self._is_msg_seq_dedup_error(exc) and attempt < max_dedup_retries:
+                        next_seq = self._advance_msg_seq_after_dedup(passive_id)
+                        logger.warning(
+                            "[qq:send stage=passive_seq_retry] QQ dedup rejected %s (msg_id=%s, prev_seq=%d -> next_seq=%d, attempt=%d/%d): %s",
+                            target_desc,
+                            passive_id,
+                            seq,
+                            next_seq,
+                            attempt + 1,
+                            max_dedup_retries,
+                            exc,
+                        )
+                        seq = next_seq
+                        continue
+                    break
+
+            assert last_passive_exc is not None
+            exc = last_passive_exc
+            if group_openid and not can_fallback:
+                if self._is_passive_reply_expired_error(exc):
+                    raise GroupPassiveReplyExpiredError(
+                        f"QQ 群被动回复票据已失效（group={group_openid}, msg_id={passive_id}），"
+                        f"且未开启主动消息回退：{exc}"
+                    ) from exc
+                raise exc
+            if not can_fallback:
+                raise exc
+            logger.warning(
+                "[qq:send stage=passive_failed] Passive QQ reply failed for %s (msg_id=%s, msg_seq=%d): %s; retrying as active message.",
+                target_desc,
+                passive_id,
+                seq,
+                exc,
+            )
         elif not can_fallback:
             raise RuntimeError(f"QQ passive reply msg_id unavailable for openid={user_openid} and active fallback disabled.")
         # Fallback to active message (no msg_id)
-        return await self._post_api(path, dict(base_payload))
+        try:
+            resp = await self._post_api(path, dict(base_payload))
+            self._record_sent_msg_meta(resp)
+            return resp
+        except Exception as active_exc:
+            logger.warning(
+                "[qq:send stage=active_fallback_failed] Active QQ message send failed for %s: %s",
+                target_desc,
+                active_exc,
+            )
+            raise
 
     async def send_c2c_text(
         self,
@@ -585,15 +809,43 @@ class QQOfficialBotClient:
                 if self._is_markdown_permission_error(exc):
                     self._native_markdown_supported = False
                     logger.info(
-                        "QQ native Markdown (msg_type=2) unavailable on this bot (%s); switching to automatic fallback.",
+                        "[qq:send stage=native_markdown_unsupported] QQ native Markdown (msg_type=2) unavailable on this bot (%s); switching to automatic fallback.",
                         exc,
                     )
+                elif self._is_delivery_transport_or_permission_error(exc):
+                    logger.warning(
+                        "[qq:send stage=native_markdown_delivery_failed] QQ delivery rejected (%s); aborting without image conversion.",
+                        exc,
+                    )
+                    raise
                 else:
-                    logger.warning("QQ native Markdown send failed (%s); falling back.", exc)
+                    logger.warning(
+                        "[qq:send stage=native_markdown_format_fallback] QQ native Markdown send failed (%s); falling back to plain text.",
+                        exc,
+                    )
+                    await self.send_c2c_text(
+                        user_openid,
+                        markdown_to_clean_text(raw),
+                        reply_msg_id=reply_msg_id,
+                        group_openid=group_openid,
+                        allow_active_fallback=allow_active_fallback,
+                    )
+                    return "text"
             except Exception as exc:
-                logger.warning("QQ native Markdown send error (%s); falling back.", exc)
+                logger.warning(
+                    "[qq:send stage=native_markdown_error] QQ native Markdown send error (%s); falling back to plain text.",
+                    exc,
+                )
+                await self.send_c2c_text(
+                    user_openid,
+                    markdown_to_clean_text(raw),
+                    reply_msg_id=reply_msg_id,
+                    group_openid=group_openid,
+                    allow_active_fallback=allow_active_fallback,
+                )
+                return "text"
 
-        # Fallback when native msg_type=2 is unavailable:
+        # Fallback when native msg_type=2 is known unsupported (permission denied):
         # In "auto" mode, render rich Markdown (headings/tables/code/lists) as a crisp PNG card;
         # keep short casual replies as clean Markdown-stripped plain text.
         if mode == "auto" and has_rich_markdown(raw):
@@ -611,7 +863,16 @@ class QQOfficialBotClient:
             except GroupPassiveReplyExpiredError:
                 raise
             except Exception as exc:
-                logger.warning("Fallback Markdown card send failed; falling back to clean text: %s", exc)
+                if self._is_delivery_transport_or_permission_error(exc):
+                    logger.warning(
+                        "[qq:send stage=markdown_image_delivery_failed] Fallback Markdown card delivery rejected (%s); aborting.",
+                        exc,
+                    )
+                    raise
+                logger.warning(
+                    "[qq:send stage=markdown_image_fallback_failed] Fallback Markdown card send failed; falling back to clean text: %s",
+                    exc,
+                )
 
         await self.send_c2c_text(
             user_openid,
@@ -1188,6 +1449,7 @@ class QQOfficialBotClient:
         text = raw_text.strip()
         raw_atts = [a for a in (data.get("attachments") or []) if isinstance(a, dict)]
         downloaded_atts, skipped_atts = await self._download_inbound_attachments(raw_atts)
+        qmeta = _extract_qq_quote_meta(data)
 
         msg = OfficialQQMessage(
             msg_id=msg_id,
@@ -1198,6 +1460,11 @@ class QQOfficialBotClient:
             sender_name=str(author.get("username") or author.get("nickname") or author.get("nick") or "").strip(),
             timestamp=str(data.get("timestamp") or "").strip(),
             raw_text=raw_text,
+            msg_idx=qmeta["msg_idx"],
+            ref_msg_id=qmeta["ref_msg_id"],
+            ref_msg_idx=qmeta["ref_msg_idx"],
+            ref_content=qmeta["ref_content"],
+            ref_author=qmeta["ref_author"],
             attachment_paths=[a.path for a in downloaded_atts],
             attachments=downloaded_atts,
             skipped_attachments=skipped_atts,
@@ -1271,6 +1538,7 @@ class QQOfficialBotClient:
         text = _strip_qq_mention_tags(raw_text)
         raw_atts = [a for a in (data.get("attachments") or []) if isinstance(a, dict)]
         downloaded_atts, skipped_atts = await self._download_inbound_attachments(raw_atts)
+        qmeta = _extract_qq_quote_meta(data)
 
         msg = OfficialQQMessage(
             msg_id=msg_id,
@@ -1285,6 +1553,11 @@ class QQOfficialBotClient:
             sender_role=str(author.get("member_role") or "").strip(),
             timestamp=str(data.get("timestamp") or "").strip(),
             raw_text=raw_text,
+            msg_idx=qmeta["msg_idx"],
+            ref_msg_id=qmeta["ref_msg_id"],
+            ref_msg_idx=qmeta["ref_msg_idx"],
+            ref_content=qmeta["ref_content"],
+            ref_author=qmeta["ref_author"],
             attachment_paths=[a.path for a in downloaded_atts],
             attachments=downloaded_atts,
             skipped_attachments=skipped_atts,

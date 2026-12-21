@@ -171,6 +171,7 @@ class AcpQQBridgeService(BridgeCommandsMixin):
                 config=config.qq_official,
                 on_message=self._handle_qq_message,
                 on_ready=self._on_qq_ready,
+                msg_seq_store_path=config.runtime.effective_state_dir() / "qq_msg_seq.json",
             )
         )
 
@@ -1283,6 +1284,11 @@ class AcpQQBridgeService(BridgeCommandsMixin):
             "text": msg.text,
             "raw_text": msg.raw_text or msg.text,
             "msg_id": msg.msg_id,
+            "msg_idx": msg.msg_idx,
+            "ref_msg_id": msg.ref_msg_id,
+            "ref_msg_idx": msg.ref_msg_idx,
+            "ref_content": msg.ref_content,
+            "ref_author": msg.ref_author,
             "event_id": msg.event_id,
             "group_openid": msg.group_openid or "",
             "sender_openid": msg.user_openid,
@@ -1427,6 +1433,21 @@ class AcpQQBridgeService(BridgeCommandsMixin):
                     reply_msg_id=send_msg_id,
                     group_openid=send_group,
                 )
+                sent_meta = getattr(self.channel, "last_sent_msg_meta", None)
+                if isinstance(sent_meta, dict) and (sent_meta.get("id") or sent_meta.get("msg_idx")) and resp.get("seq"):
+                    try:
+                        await client.control(
+                            job.room_id,
+                            "record_sent_msg",
+                            member_id=my_mid,
+                            extra={
+                                "seq": int(resp.get("seq") or 0),
+                                "qq_msg_id": str(sent_meta.get("id") or ""),
+                                "qq_msg_idx": str(sent_meta.get("msg_idx") or ""),
+                            },
+                        )
+                    except Exception:
+                        pass
             except GroupPassiveReplyExpiredError as exc:
                 logger.warning(
                     "Room reply archived safely (group passive reply expired) room=%s job=%s seq=%s: %s",
