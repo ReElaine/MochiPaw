@@ -535,6 +535,164 @@ class V021EnhancementsTests(unittest.IsolatedAsyncioTestCase):
             added = res.get("added_permissions") or []
             self.assertTrue(any("shared" in rule and rule.startswith("read_file(") for rule in added))
 
+    async def test_issue7_mcp_shared_tools_containment_and_codex_writable_roots(self) -> None:
+        from mochipaw.bridge.codex_app_server import _LiveCodexAppServerProcess
+        from mochipaw.bridge.shared_fs import SharedFSError, shared_delete, shared_list, shared_read, shared_write
+        from mochipaw.core.types import SessionContext
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data_dir = root / "data" / "codex"
+            shared_dir = root / "data" / "shared"
+            secret_sibling = root / "data" / "runtime"
+            secret_sibling.mkdir(parents=True, exist_ok=True)
+            (secret_sibling / "secret.txt").write_text("do-not-read", encoding="utf-8")
+
+            # 1. Codex workspaceWrite sandbox policy includes both cwd and shared_dir (and NOT runtime)
+            pol = _LiveCodexAppServerProcess._build_turn_sandbox_policy(
+                "workspace-write",
+                str(data_dir),
+                extra_writable_roots=[str(shared_dir)],
+            )
+            self.assertEqual(pol["type"], "workspaceWrite")
+            self.assertTrue(pol["networkAccess"])
+            self.assertEqual(pol["writableRoots"], [str(data_dir), str(shared_dir)])
+
+            # 2. Pure shared_fs operations & strict containment checks
+            w1 = shared_write(shared_dir, "handoff/test.md", "hello shared")
+            self.assertTrue(w1["written"])
+            self.assertEqual(w1["path"], "handoff/test.md")
+            w2 = shared_write(shared_dir, "handoff/test.md", "\nline 2", append=True)
+            self.assertEqual(w2["mode"], "append")
+
+            r1 = shared_read(shared_dir, "handoff/test.md")
+            self.assertEqual(r1["content"], "hello shared\nline 2")
+            self.assertFalse(r1["truncated"])
+
+            ls = shared_list(shared_dir, "handoff")
+            self.assertEqual(ls["count"], 1)
+            self.assertEqual(ls["entries"][0]["path"], "handoff/test.md")
+
+            # Reject traversal, absolute escapes, sensitive filenames, and deleting directories
+            for bad in ("../runtime/secret.txt", str(secret_sibling / "secret.txt"), ".env", "config.yaml", "acp_sessions.json"):
+                with self.assertRaises(SharedFSError):
+                    shared_read(shared_dir, bad)
+                with self.assertRaises(SharedFSError):
+                    shared_write(shared_dir, bad, "x")
+            with self.assertRaises(SharedFSError):
+                shared_delete(shared_dir, "handoff")
+
+            d1 = shared_delete(shared_dir, "handoff/test.md")
+            self.assertTrue(d1["deleted"])
+            self.assertFalse((shared_dir / "handoff" / "test.md").exists())
+
+            # 3. MCP tool wiring on AcpQQBridgeService (enabled when shared_dir is set, absent when empty)
+            cfg = AppConfig(
+                qq_official=QQOfficialConfig(
+                    app_id="a",
+                    client_secret="s",
+                    inbound_media_dir=str(data_dir / "in"),
+                    outbound_media_dir=str(data_dir / "out"),
+                ),
+                acp_bridge=AcpBridgeConfig(
+                    backend="codex",
+                    workdir=str(data_dir),
+                    prewarm_on_startup=False,
+                    mcp_enabled=False,
+                    sessions_file=str(secret_sibling / "acp_sessions.json"),
+                ),
+                arknights=ArknightsConfig(enabled=False, mock_mode=True),
+                runtime=RuntimeConfig(
+                    data_dir=str(data_dir),
+                    shared_dir=str(shared_dir),
+                    screenshot_dir=str(data_dir / "shots"),
+                    cleanup_enabled=False,
+                ),
+            )
+            svc = AcpQQBridgeService(config=cfg, repo_dir=root)
+            try:
+                for tname in ("shared_list", "shared_read", "shared_write", "shared_delete"):
+                    self.assertIn(tname, svc.registry.list_tool_names())
+                self.assertEqual(svc.acp._extra_writable_roots, [str(shared_dir.resolve())])
+
+                ctx = SessionContext(session_id="test")
+                wr = await svc.registry.call("shared_write", {"path": "cross_bot.txt", "content": "from-gemini"}, ctx)
+                self.assertFalse(wr.is_error)
+                rd = await svc.registry.call("shared_read", {"path": "cross_bot.txt"}, ctx)
+                self.assertFalse(rd.is_error)
+                self.assertEqual(rd.output["content"], "from-gemini")
+                esc = await svc.registry.call("shared_read", {"path": "../runtime/secret.txt"}, ctx)
+                self.assertTrue(esc.is_error)
+                dl = await svc.registry.call("shared_delete", {"path": "cross_bot.txt"}, ctx)
+                self.assertFalse(dl.is_error)
+            finally:
+                await svc.stop()
+
+    async def test_issue9_expired_attachment_placeholder_on_history_replay(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            live_gif = root / "qq_live_whip.gif"
+            live_gif.write_bytes(_TINY_GIF89A)
+            expired_gif = root / "qq_expired_whip.gif"
+            expired_gif.write_bytes(_TINY_GIF89A)
+
+            hub = RoomHub(RoomStore(root / "rooms"), coalesce_window_ms=0, member_reply_probability=0.0)
+            hub.register("main", member_id="dragon", display_name="Chatgpt", role="lead", group_openid="G_D")
+            hub.register("main", member_id="neko", display_name="Gemini", role="member", group_openid="G_N")
+
+            # Turn 1: image-only message whose file will later be expired & deleted
+            hub.ingest(
+                "main",
+                member_id="dragon",
+                text="",
+                msg_id="m1",
+                group_openid="G_D",
+                sender_name="Kanna",
+                attachments=[{"filename": "whip.gif", "size_bytes": len(_TINY_GIF89A), "kind": "image", "content_type": "image/gif"}],
+                attachment_notes=[f"[用户附带图片文件: {expired_gif}（文件名: whip.gif），请用 read_file 查看图片内容]"],
+            )
+            j1 = (await hub.poll("main", member_id="dragon", timeout=0.0))[0]
+            await hub.submit_reply("main", member_id="dragon", job_id=j1["job_id"], text="看到了")
+
+            # Turn 2: text + image message whose file is ALSO later deleted, plus turn 3 with live file
+            hub.ingest(
+                "main",
+                member_id="dragon",
+                text="顺便看下这个",
+                msg_id="m2",
+                group_openid="G_D",
+                sender_name="Kanna",
+                attachments=[{"filename": "whip2.gif", "size_bytes": len(_TINY_GIF89A), "kind": "image", "content_type": "image/gif"}],
+                attachment_notes=[f"[用户附带图片文件: {expired_gif}（文件名: whip2.gif），请用 read_file 查看图片内容]"],
+            )
+            j2 = (await hub.poll("main", member_id="dragon", timeout=0.0))[0]
+            await hub.submit_reply("main", member_id="dragon", job_id=j2["job_id"], text="也看到了")
+
+            # Simulate 30-day rolling cleanup deleting `expired_gif`, while `live_gif` remains on disk
+            expired_gif.unlink()
+
+            hub.ingest(
+                "main",
+                member_id="dragon",
+                text="",
+                msg_id="m3",
+                group_openid="G_D",
+                sender_name="Kanna",
+                attachments=[{"filename": "live.gif", "size_bytes": len(_TINY_GIF89A), "kind": "image", "content_type": "image/gif"}],
+                attachment_notes=[f"[用户附带图片文件: {live_gif}（文件名: live.gif），请用 read_file 查看图片内容]"],
+            )
+            j3 = (await hub.poll("main", member_id="dragon", timeout=0.0))[0]
+            await hub.submit_reply("main", member_id="dragon", job_id=j3["job_id"], text="新的还在")
+
+            # Gemini (who missed turns 1..3) replays incremental history:
+            # expired attachments become safe placeholders (no read_file prompt!), live file stays intact!
+            ctx_text, _seq = hub.build_incremental_context("main", "neko")
+            self.assertIn("[历史附件已过期清理: whip.gif（image/gif，42 B）]", ctx_text)
+            self.assertIn("顺便看下这个 [历史附件已过期清理: whip2.gif（image/gif，42 B）]", ctx_text)
+            self.assertNotIn(str(expired_gif), ctx_text)
+            self.assertIn(str(live_gif), ctx_text)
+            hub.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

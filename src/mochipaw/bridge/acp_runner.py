@@ -89,6 +89,7 @@ class AcpRunner:
         mcp_url: str = "",
         mcp_token: str = "",
         agy_brain_roots: list[Path] | None = None,
+        extra_writable_roots: list[str] | None = None,
     ) -> None:
         self.config = config
         self._command_override = list(command_override) if command_override else None
@@ -105,6 +106,9 @@ class AcpRunner:
         self._mcp_token = str(mcp_token or "").strip()
         self._rules_text: str = ""
         self._agy_brain_roots: list[Path] | None = list(agy_brain_roots) if agy_brain_roots is not None else None
+        self._extra_writable_roots: list[str] = [
+            str(Path(r).expanduser().resolve()) for r in (extra_writable_roots or []) if str(r or "").strip()
+        ]
 
         self._sessions_path = Path(config.sessions_file)
         self._conversations: dict[str, str] = {}

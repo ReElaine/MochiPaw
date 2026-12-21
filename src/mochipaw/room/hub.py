@@ -11,6 +11,7 @@ import uuid
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Callable, Sequence
 from urllib.parse import parse_qs, unquote, urlsplit
 
@@ -60,6 +61,110 @@ logger = logging.getLogger(__name__)
 _MAX_HTTP_BODY_BYTES = 2 * 1024 * 1024
 _PUBLIC_CONTEXT_KINDS = frozenset({"user", "reply", "lead_changed"})
 _ROOM_ROUTE_RE = re.compile(r"^/v1/rooms/([^/]+)/([a-z]+)$")
+_INBOUND_ATT_NOTE_RE = re.compile(r"\[用户附带(图片|普通)文件:\s*([^\]]+)\]")
+
+
+def _format_bytes_short(size_bytes: int) -> str:
+    n = max(0, int(size_bytes))
+    if n < 1024:
+        return f"{n} B"
+    if n < 1024 * 1024:
+        return f"{n / 1024:.1f} KB"
+    return f"{n / (1024 * 1024):.2f} MB"
+
+
+def _build_expired_attachment_placeholder(
+    raw_path: str,
+    kind_lbl: str,
+    inner_text: str,
+    att_meta: list[dict[str, Any]],
+) -> str:
+    m_fn = re.search(r"文件名:\s*([^，）\]]+)", inner_text)
+    filename = (m_fn.group(1).strip() if m_fn else "") or Path(raw_path).name or "未命名附件"
+    matched_att: dict[str, Any] | None = None
+    for item in att_meta:
+        if not isinstance(item, dict):
+            continue
+        item_fn = str(item.get("filename") or "").strip()
+        if item_fn and (item_fn == filename or raw_path.endswith(item_fn)):
+            matched_att = item
+            break
+    if matched_att is None and len(att_meta) == 1 and isinstance(att_meta[0], dict):
+        matched_att = att_meta[0]
+
+    details: list[str] = []
+    if matched_att is not None:
+        ctype = str(matched_att.get("content_type") or "").strip()
+        kind_val = str(matched_att.get("kind") or "").strip()
+        if ctype:
+            details.append(ctype)
+        elif Path(filename).suffix:
+            details.append(Path(filename).suffix.lower())
+        elif kind_val:
+            details.append(kind_val)
+        try:
+            sz = int(matched_att.get("size_bytes") or matched_att.get("size") or 0)
+        except (TypeError, ValueError):
+            sz = 0
+        if sz > 0:
+            details.append(_format_bytes_short(sz))
+        summary = str(matched_att.get("summary") or matched_att.get("ocr") or "").strip()
+        if summary:
+            details.append(f"摘要: {utf8_truncate(summary, 120)}")
+    else:
+        ext = Path(filename).suffix.lower()
+        details.append(ext or ("图片" if kind_lbl == "图片" else "文件"))
+        m_sz = re.search(r"大小:\s*([^，）\]]+)", inner_text)
+        if m_sz:
+            details.append(m_sz.group(1).strip())
+
+    detail_str = "，".join(d for d in details if d)
+    if detail_str:
+        return f"[历史附件已过期清理: {filename}（{detail_str}）]"
+    return f"[历史附件已过期清理: {filename}]"
+
+
+def _replace_expired_attachment_refs(text: str, meta: dict[str, Any] | None = None) -> str:
+    """Replace missing inbound-attachment file paths in replayed history with safe metadata placeholders."""
+    raw = (text or "").strip()
+    att_meta = [a for a in ((meta or {}).get("attachments") or []) if isinstance(a, dict)]
+
+    def _sub(match: re.Match[str]) -> str:
+        kind_lbl = match.group(1)
+        inner = match.group(2)
+        raw_path = inner.split("（", 1)[0].split("，", 1)[0].strip()
+        if raw_path:
+            try:
+                if Path(raw_path).is_file():
+                    return match.group(0)
+            except OSError:
+                pass
+        return _build_expired_attachment_placeholder(raw_path, kind_lbl, inner, att_meta)
+
+    rendered = _INBOUND_ATT_NOTE_RE.sub(_sub, raw) if "[用户附带" in raw else raw
+
+    # When text + attachment were sent together, `ev.text` holds only the text while `meta.attachment_notes`
+    # holds the paths; surface expired placeholders on history replay so AI still knows an attachment existed.
+    if "[用户附带" not in raw and meta:
+        notes = [str(n) for n in (meta.get("attachment_notes") or []) if str(n).strip()]
+        expired_notes: list[str] = []
+        for note in notes:
+            m = _INBOUND_ATT_NOTE_RE.search(note)
+            if not m:
+                continue
+            raw_path = m.group(2).split("（", 1)[0].split("，", 1)[0].strip()
+            exists = False
+            if raw_path:
+                try:
+                    exists = Path(raw_path).is_file()
+                except OSError:
+                    exists = False
+            if not exists:
+                expired_notes.append(_build_expired_attachment_placeholder(raw_path, m.group(1), m.group(2), att_meta))
+        if expired_notes:
+            suffix = " ".join(expired_notes)
+            rendered = f"{rendered} {suffix}".strip() if rendered else suffix
+    return rendered
 
 
 def _normalize_text_fingerprint(text: str) -> str:
@@ -642,7 +747,8 @@ class RoomHub:
             return f"[{tag}] {ev.text.strip()}"
         label = ev.speaker_name.strip() or ev.speaker_id
         tag = f"{ts_str} {label}" if ts_str else label
-        return f"[{tag}] {ev.text.strip()}"
+        body = _replace_expired_attachment_refs(ev.text, ev.meta) if ev.kind == "user" else ev.text.strip()
+        return f"[{tag}] {body}"
 
     def build_incremental_context(
         self,

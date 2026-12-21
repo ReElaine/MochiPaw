@@ -931,15 +931,24 @@ class _LiveCodexAppServerProcess(JsonRpcStdioProcess):
         return tid
 
     @staticmethod
-    def _build_turn_sandbox_policy(sandbox_mode: str, cwd: str) -> dict[str, Any]:
+    def _build_turn_sandbox_policy(
+        sandbox_mode: str,
+        cwd: str,
+        extra_writable_roots: list[str] | tuple[str, ...] | None = None,
+    ) -> dict[str, Any]:
         mode = (sandbox_mode or "workspace-write").strip().lower()
         if mode == "danger-full-access":
             return {"type": "dangerFullAccess"}
         if mode == "read-only":
             return {"type": "readOnly", "networkAccess": True}
+        roots: list[str] = [cwd]
+        for extra in extra_writable_roots or ():
+            clean = str(extra or "").strip()
+            if clean and clean not in roots:
+                roots.append(clean)
         return {
             "type": "workspaceWrite",
-            "writableRoots": [cwd],
+            "writableRoots": roots,
             "networkAccess": True,
         }
 
@@ -1020,6 +1029,7 @@ class _LiveCodexAppServerProcess(JsonRpcStdioProcess):
         effort: str = "",
         approval_policy: str = "never",
         sandbox_mode: str = "workspace-write",
+        extra_writable_roots: list[str] | tuple[str, ...] | None = None,
         allow_steer: bool = True,
         timeout: float = 600.0,
         max_wall_timeout: float = 0.0,
@@ -1093,7 +1103,7 @@ class _LiveCodexAppServerProcess(JsonRpcStdioProcess):
             "threadId": self.conversation_id,
             "cwd": cwd,
             "approvalPolicy": approval_policy or "never",
-            "sandboxPolicy": self._build_turn_sandbox_policy(sandbox_mode, cwd),
+            "sandboxPolicy": self._build_turn_sandbox_policy(sandbox_mode, cwd, extra_writable_roots=extra_writable_roots),
             "input": [{"type": "text", "text": prompt}],
         }
         if model:

@@ -358,6 +358,7 @@ class CodexProvider(AgentProvider):
                 effort=effort_val,
                 approval_policy=runner.config.codex_approval_policy,
                 sandbox_mode=sandbox_mode,
+                extra_writable_roots=runner._extra_writable_roots,
                 allow_steer=allow_steer,
                 timeout=timeout,
                 max_wall_timeout=max_wall,

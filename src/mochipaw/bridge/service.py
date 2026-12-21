@@ -37,6 +37,13 @@ from mochipaw.bridge.lifecycle import (
     pop_restart_notice,
 )
 from mochipaw.bridge.plugin_installer import install_agy_plugin
+from mochipaw.bridge.shared_fs import (
+    SharedFSError,
+    shared_delete,
+    shared_list,
+    shared_read,
+    shared_write,
+)
 from mochipaw.config import AppConfig
 from mochipaw.core.plugin import MochiPlugin
 from mochipaw.core.plugin_loader import load_configured_plugins
@@ -145,11 +152,15 @@ class AcpQQBridgeService(BridgeCommandsMixin):
             self.registry.register_plugin(plugin)
 
         cmd_override = acp_command_override if acp_command_override is not None else agy_command_override
+        extra_writable: list[str] = []
+        if (config.runtime.shared_dir or "").strip():
+            extra_writable.append(config.runtime.shared_dir)
         self.acp = AcpRunner(
             config=config.acp_bridge,
             command_override=cmd_override,
             command_overrides_by_backend=acp_command_overrides,
             agy_brain_roots=agy_brain_roots,
+            extra_writable_roots=extra_writable,
         )
         self.acp.set_rules_text(self.registry.combined_rules_text())
         self.channel: MessageChannel = (
@@ -281,6 +292,103 @@ class AcpQQBridgeService(BridgeCommandsMixin):
                 handler=self._tool_qq_send_file,
             )
         )
+        if shared_raw:
+            shared_root_str = str(Path(shared_raw).expanduser())
+            self.registry.register(
+                ToolSpec(
+                    name="shared_list",
+                    description=(
+                        f"列出跨 Bot 共享交接目录（{shared_root_str}）下的文件与子目录。"
+                        "严格限定在共享目录内，所有引擎在受限沙盒下均可调用。"
+                    ),
+                    parameters={
+                        "type": "object",
+                        "properties": {
+                            "subdir": {
+                                "type": "string",
+                                "description": "可选，共享目录内的相对子目录路径（留空列出根目录）。",
+                            },
+                        },
+                        "required": [],
+                    },
+                    handler=self._tool_shared_list,
+                )
+            )
+            self.registry.register(
+                ToolSpec(
+                    name="shared_read",
+                    description=(
+                        f"读取跨 Bot 共享交接目录（{shared_root_str}）内的 UTF-8 文本文件。"
+                        "严格校验路径防越界，拒绝符号链接及敏感文件名。"
+                    ),
+                    parameters={
+                        "type": "object",
+                        "properties": {
+                            "path": {
+                                "type": "string",
+                                "description": "共享目录内的相对文件路径（例如 handoff/plan.md）。",
+                            },
+                            "max_bytes": {
+                                "type": "integer",
+                                "description": "可选，最大读取字节数（默认 131072）。",
+                            },
+                        },
+                        "required": ["path"],
+                    },
+                    handler=self._tool_shared_read,
+                )
+            )
+            self.registry.register(
+                ToolSpec(
+                    name="shared_write",
+                    description=(
+                        f"在跨 Bot 共享交接目录（{shared_root_str}）内写入或追加 UTF-8 文本文件，"
+                        "便于多个 AI 成员在受限沙盒下直接交接文档、代码或草稿。严格禁止越界到其他目录或写入敏感文件名。"
+                    ),
+                    parameters={
+                        "type": "object",
+                        "properties": {
+                            "path": {
+                                "type": "string",
+                                "description": "共享目录内的相对文件路径（例如 handoff/notes.md，自动创建父目录）。",
+                            },
+                            "content": {
+                                "type": "string",
+                                "description": "要写入的 UTF-8 文本内容。",
+                            },
+                            "overwrite": {
+                                "type": "boolean",
+                                "description": "可选，文件已存在时是否覆盖（默认 true）。",
+                            },
+                            "append": {
+                                "type": "boolean",
+                                "description": "可选，是否改为追加到文件末尾（默认 false）。",
+                            },
+                        },
+                        "required": ["path", "content"],
+                    },
+                    handler=self._tool_shared_write,
+                )
+            )
+            self.registry.register(
+                ToolSpec(
+                    name="shared_delete",
+                    description=(
+                        f"删除跨 Bot 共享交接目录（{shared_root_str}）内的单个普通文件（用于清理临时交接文件，禁止删目录与越界路径）。"
+                    ),
+                    parameters={
+                        "type": "object",
+                        "properties": {
+                            "path": {
+                                "type": "string",
+                                "description": "要删除的共享目录内相对文件路径。",
+                            },
+                        },
+                        "required": ["path"],
+                    },
+                    handler=self._tool_shared_delete,
+                )
+            )
 
     def _outbound_allowed_roots(self) -> list[Path]:
         qcfg = self.config.qq_official
@@ -566,6 +674,48 @@ class AcpQQBridgeService(BridgeCommandsMixin):
         if group_openid:
             out["group_openid"] = group_openid
         return ToolResult(output=out)
+
+    async def _tool_shared_list(self, args: dict[str, Any], _ctx: SessionContext) -> ToolResult:
+        subdir = str(args.get("subdir") or "").strip()
+        try:
+            res = shared_list(self.config.runtime.shared_dir, subdir=subdir)
+        except SharedFSError as exc:
+            return ToolResult(output={"error": str(exc)}, is_error=True)
+        return ToolResult(output=res)
+
+    async def _tool_shared_read(self, args: dict[str, Any], _ctx: SessionContext) -> ToolResult:
+        rel_path = str(args.get("path") or "").strip()
+        max_bytes = int(args.get("max_bytes") or 131_072)
+        try:
+            res = shared_read(self.config.runtime.shared_dir, rel_path, max_bytes=max_bytes)
+        except SharedFSError as exc:
+            return ToolResult(output={"error": str(exc)}, is_error=True)
+        return ToolResult(output=res)
+
+    async def _tool_shared_write(self, args: dict[str, Any], _ctx: SessionContext) -> ToolResult:
+        rel_path = str(args.get("path") or "").strip()
+        content = str(args.get("content") if args.get("content") is not None else "")
+        overwrite = bool(args.get("overwrite", True))
+        append = bool(args.get("append", False))
+        try:
+            res = shared_write(
+                self.config.runtime.shared_dir,
+                rel_path,
+                content,
+                overwrite=overwrite,
+                append=append,
+            )
+        except SharedFSError as exc:
+            return ToolResult(output={"error": str(exc)}, is_error=True)
+        return ToolResult(output=res)
+
+    async def _tool_shared_delete(self, args: dict[str, Any], _ctx: SessionContext) -> ToolResult:
+        rel_path = str(args.get("path") or "").strip()
+        try:
+            res = shared_delete(self.config.runtime.shared_dir, rel_path)
+        except SharedFSError as exc:
+            return ToolResult(output={"error": str(exc)}, is_error=True)
+        return ToolResult(output=res)
 
     def _lock_for(self, openid: str) -> asyncio.Lock:
         lock = self._turn_locks.get(openid)
@@ -1110,7 +1260,12 @@ class AcpQQBridgeService(BridgeCommandsMixin):
             return
         if msg.attachments:
             att_meta = [
-                {"filename": a.filename, "size_bytes": a.size_bytes, "kind": a.kind}
+                {
+                    "filename": a.filename,
+                    "size_bytes": a.size_bytes,
+                    "kind": a.kind,
+                    "content_type": a.content_type,
+                }
                 for a in msg.attachments
             ]
         else:
