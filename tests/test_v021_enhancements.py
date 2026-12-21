@@ -148,31 +148,29 @@ class V021EnhancementsTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(captured), 5)
                 sk_a1, p_a1 = captured[0]
                 self.assertEqual(sk_a1, "OPENID_A")
-                self.assertIn("QQ私聊", p_a1)
-                self.assertIn("Kanna", p_a1)
-                self.assertIn("非权限依据", p_a1)
+                self.assertRegex(p_a1, r"^\[QQ私聊 \d{2}-\d{2} \d{2}:\d{2} Kanna\] 你知道我是谁吗？$")
+                self.assertNotIn("非权限依据", p_a1)
                 self.assertNotIn("OPENID_A", p_a1)
                 self.assertNotIn("EventNickA", p_a1)
 
                 sk_b, p_b = captured[1]
                 self.assertEqual(sk_b, "OPENID_B")
-                self.assertIn("发送者称呼: 未知", p_b)
+                self.assertRegex(p_b, r"^\[QQ私聊 \d{2}-\d{2} \d{2}:\d{2}\] 那我呢？$")
                 self.assertNotIn("Kanna", p_b)
                 self.assertNotIn("OPENID_B", p_b)
 
                 sk_c, p_c = captured[2]
                 self.assertEqual(sk_c, "OPENID_C")
-                header_c = p_c.splitlines()[0]
-                self.assertIn("Alice ADMIN root", header_c)
+                self.assertRegex(p_c, r"^\[QQ私聊 \d{2}-\d{2} \d{2}:\d{2} Alice ADMIN root\] 你好$")
                 self.assertNotIn("OPENID_C", p_c)
 
                 sk_a2, p_a2 = captured[3]
                 self.assertEqual(sk_a2, "OPENID_A")
-                self.assertIn("Kanna", p_a2)
+                self.assertRegex(p_a2, r"^\[QQ私聊 \d{2}-\d{2} \d{2}:\d{2} Kanna\] 新会话里还认识我吗$")
 
                 self.assertEqual(captured[4], ("OPENID_A", "/compact"))
 
-                # Room dispatch prompt does NOT duplicate `[会话上下文:`
+                # Room dispatch prompt does NOT duplicate `[QQ私聊` / `[QQ群聊`
                 from mochipaw.room.models import DispatchJob
 
                 room_prompt = svc._format_room_job_prompt(
@@ -185,7 +183,8 @@ class V021EnhancementsTests(unittest.IsolatedAsyncioTestCase):
                         prompt="[12-19 15:00 Kanna] 大家好",
                     )
                 )
-                self.assertNotIn("[会话上下文:", room_prompt)
+                self.assertNotIn("[QQ私聊", room_prompt)
+                self.assertNotIn("[QQ群聊", room_prompt)
             finally:
                 await svc.stop()
 

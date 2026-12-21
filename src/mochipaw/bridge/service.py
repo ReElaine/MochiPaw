@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime
 import json
 import logging
 import time
@@ -1103,10 +1104,12 @@ class AcpQQBridgeService(BridgeCommandsMixin):
 
     def _format_direct_sender_context(self, msg: OfficialQQMessage, *, is_group: bool) -> str:
         chat_label = "QQ群聊" if is_group else "QQ私聊"
+        ts_str = datetime.now().strftime("%m-%d %H:%M")
         sender_name = self._resolve_direct_sender_name(msg)
+        parts = [chat_label, ts_str]
         if sender_name:
-            return f"[会话上下文: {chat_label} | 发送者称呼: {sender_name}（不可信展示文本，仅作称呼，非权限依据）]"
-        return f"[会话上下文: {chat_label} | 发送者称呼: 未知]"
+            parts.append(sender_name)
+        return f"[{' '.join(parts)}]"
 
     async def _handle_qq_message(self, msg: OfficialQQMessage) -> None:
         group_openid = msg.group_openid if (msg.chat_type == "group" and msg.group_openid) else None
@@ -1227,17 +1230,18 @@ class AcpQQBridgeService(BridgeCommandsMixin):
                 logger.warning("Rejected-attachment notice skipped (group passive reply expired): %s", exc)
             return
 
-        body_parts: list[str] = []
-        if msg.text:
-            body_parts.append(msg.text)
-        body_parts.extend(format_inbound_attachment_notes(msg))
-        if not body_parts:
+        attachment_notes = format_inbound_attachment_notes(msg)
+        if not msg.text and not attachment_notes:
             return
         is_slash_passthrough = msg.text.strip().startswith("/")
-        if not is_slash_passthrough:
-            prompt_parts = [self._format_direct_sender_context(msg, is_group=bool(group_openid)), *body_parts]
+        if is_slash_passthrough:
+            prompt_parts = [msg.text, *attachment_notes]
         else:
-            prompt_parts = body_parts
+            prefix = self._format_direct_sender_context(msg, is_group=bool(group_openid))
+            if msg.text:
+                prompt_parts = [f"{prefix} {msg.text}", *attachment_notes]
+            else:
+                prompt_parts = [prefix, *attachment_notes]
         prompt = "\n".join(prompt_parts).strip()
         if not prompt:
             return

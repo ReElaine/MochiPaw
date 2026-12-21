@@ -327,9 +327,10 @@ for raw in sys.stdin:
                     self.assertIn("300k → 12.0k", ac_notices[0])
 
                     prompts_seen = prompt_log.read_text(encoding="utf-8").splitlines()
-                    non_header_prompts = [ln for ln in prompts_seen if not ln.startswith("[会话上下文:")]
-                    self.assertEqual(non_header_prompts, ["第一句", "第二句", "/compact"])
-                    self.assertEqual(prompts_seen[-1], "/compact")
+                    self.assertEqual(len(prompts_seen), 3)
+                    self.assertRegex(prompts_seen[0], r"^\[QQ私聊 \d{2}-\d{2} \d{2}:\d{2}\] 第一句$")
+                    self.assertRegex(prompts_seen[1], r"^\[QQ私聊 \d{2}-\d{2} \d{2}:\d{2}\] 第二句$")
+                    self.assertEqual(prompts_seen[2], "/compact")
 
                     st_txt = await service._handle_quick_command(
                         OfficialQQMessage(msg_id="q1", user_openid="OPENID_AC", text="/status")
