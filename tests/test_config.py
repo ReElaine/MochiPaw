@@ -35,11 +35,20 @@ qq_official:
 arknights:
   maa_dir: "D:\\\\MAA"
   mock_mode: true
+  copilot_cache_dir: "%s"
+  maa_update_dir: "%s"
+  gamedata_dir: "%s"
 runtime:
   data_dir: "%s"
   screenshot_dir: "%s"
 """
-                % (str(root / "data").replace("\\", "\\\\"), str(root / "shots").replace("\\", "\\\\")),
+                % (
+                    str(root / "services" / "arknights" / "copilots").replace("\\", "\\\\"),
+                    str(root / "services" / "arknights" / "maa_updates").replace("\\", "\\\\"),
+                    str(root / "services" / "arknights" / "arknights_gamedata").replace("\\", "\\\\"),
+                    str(root / "data").replace("\\", "\\\\"),
+                    str(root / "shots").replace("\\", "\\\\"),
+                ),
                 encoding="utf-8",
             )
             os.environ.pop("TEST_QQ_APP_ID", None)
@@ -176,6 +185,85 @@ acp_bridge:
             self.assertEqual(loaded.acp_bridge.auto_compact_cooldown_seconds, 300)
             self.assertFalse(loaded.acp_bridge.auto_compact_notify)
             self.assertFalse(loaded.acp_bridge.agy_plugin_sync)
+
+    def test_arknights_service_data_paths_and_maa_update_dir(self) -> None:
+        from mochipaw.config import ArknightsConfig, QQOfficialConfig, RuntimeConfig
+        from mochipaw.core.task_manager import TaskManager
+        from mochipaw.games.arknights.plugin import ArknightsPlugin
+
+        defaults = ArknightsConfig()
+        self.assertEqual(defaults.copilot_cache_dir, r"data\services\arknights\copilots")
+        self.assertEqual(defaults.maa_update_dir, r"data\services\arknights\maa_updates")
+        self.assertEqual(defaults.gamedata_dir, r"data\services\arknights\arknights_gamedata")
+        self.assertEqual(defaults.plans_file, r"data\services\arknights\arknights_plans.json")
+        self.assertEqual(defaults.depot_cache_file, r"data\services\arknights\depot_cache.json")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            svc_root = root / "services" / "arknights"
+            agy_data = root / "agy"
+            cfg = AppConfig(
+                arknights=ArknightsConfig(
+                    enabled=True,
+                    mock_mode=True,
+                    copilot_cache_dir=str(svc_root / "copilots"),
+                    maa_update_dir=str(svc_root / "maa_updates"),
+                    gamedata_dir=str(svc_root / "arknights_gamedata"),
+                    plans_file=str(svc_root / "arknights_plans.json"),
+                    depot_cache_file=str(svc_root / "depot_cache.json"),
+                ),
+                runtime=RuntimeConfig(
+                    data_dir=str(agy_data),
+                    screenshot_dir=str(agy_data / "screenshots"),
+                ),
+                qq_official=QQOfficialConfig(
+                    inbound_media_dir=str(agy_data / "qq_inbound"),
+                    outbound_media_dir=str(agy_data / "qq_outbox"),
+                ),
+            )
+            cfg.ensure_directories()
+            plugin = ArknightsPlugin(cfg, TaskManager())
+            self.assertEqual(plugin.maa_updater.update_cache_dir, svc_root / "maa_updates")
+            self.assertTrue((svc_root / "maa_updates").is_dir())
+            self.assertFalse((agy_data / "maa_updates").exists())
+
+            # Empty maa_update_dir gracefully falls back to runtime.data_dir / maa_updates
+            cfg_fallback = AppConfig(
+                arknights=ArknightsConfig(
+                    enabled=True,
+                    mock_mode=True,
+                    copilot_cache_dir=str(svc_root / "copilots"),
+                    maa_update_dir="",
+                    gamedata_dir=str(svc_root / "arknights_gamedata"),
+                ),
+                runtime=RuntimeConfig(
+                    data_dir=str(agy_data),
+                    screenshot_dir=str(agy_data / "screenshots"),
+                ),
+            )
+            plugin_fb = ArknightsPlugin(cfg_fallback, TaskManager())
+            self.assertEqual(plugin_fb.maa_updater.update_cache_dir, agy_data / "maa_updates")
+
+            # Disabled Arknights skips maa_update_dir creation
+            disabled_dir = root / "should_not_exist" / "maa_updates"
+            cfg_disabled = AppConfig(
+                arknights=ArknightsConfig(
+                    enabled=False,
+                    copilot_cache_dir=str(root / "should_not_exist" / "copilots"),
+                    maa_update_dir=str(disabled_dir),
+                    gamedata_dir=str(root / "should_not_exist" / "gamedata"),
+                ),
+                runtime=RuntimeConfig(
+                    data_dir=str(agy_data),
+                    screenshot_dir=str(agy_data / "screenshots"),
+                ),
+                qq_official=QQOfficialConfig(
+                    inbound_media_dir=str(agy_data / "qq_inbound"),
+                    outbound_media_dir=str(agy_data / "qq_outbox"),
+                ),
+            )
+            cfg_disabled.ensure_directories()
+            self.assertFalse(disabled_dir.exists())
 
 
 if __name__ == "__main__":

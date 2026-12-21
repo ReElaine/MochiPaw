@@ -358,7 +358,7 @@ def build_arknights_tool_specs(plugin: Any) -> list[ToolSpec]:
                     },
                     "save_top_n_to_plan": {
                         "type": "integer",
-                        "description": "可选，自动将前 N 名已拥有推荐干员写入本地培养清单 data/arknights_plans.json（默认 0 不写入）。",
+                        "description": "可选，自动将前 N 名已拥有推荐干员写入本地培养清单（默认 data/services/arknights/arknights_plans.json，默认 0 不写入）。",
                     },
                     "force_refresh_box": {
                         "type": "boolean",
@@ -381,7 +381,7 @@ def build_arknights_tool_specs(plugin: Any) -> list[ToolSpec]:
                 "properties": {
                     "targets": {
                         "type": "array",
-                        "description": "可选，显式指定目标干员列表；留空则自动读取已保存的培养清单 data/arknights_plans.json，或搭配 auto_top_n 一键串联全流程。",
+                        "description": "可选，显式指定目标干员列表；留空则自动读取已保存的培养清单（默认 data/services/arknights/arknights_plans.json），或搭配 auto_top_n 一键串联全流程。",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -450,7 +450,7 @@ def build_arknights_tool_specs(plugin: Any) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="arknights_plan_manage",
-            description="管理本地干员培养队列（data/arknights_plans.json）：查看、新增/修改目标练度、删除、调整优先级顺序或清空。",
+            description="管理本地干员培养队列（默认 data/services/arknights/arknights_plans.json）：查看、新增/修改目标练度、删除、调整优先级顺序或清空。",
             parameters={
                 "type": "object",
                 "properties": {

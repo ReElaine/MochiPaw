@@ -23,9 +23,10 @@ arknights:
   connect_config: "General"
   # 是否启用 Mock 模式（无模拟器/无 MaaCore.dll 时用于本地开发调试）
   mock_mode: false
-  # PRTS 作业站地址与缓存目录
+  # PRTS 作业站地址与缓存目录（建议独立存放于 data\\services\\arknights，与 Agent 工作目录解耦）
   prts_base_url: "https://prts.maa.plus"
-  copilot_cache_dir: "data\\copilots"
+  copilot_cache_dir: "data\\services\\arknights\\copilots"
+  maa_update_dir: "data\\services\\arknights\\maa_updates"
   # 是否自动检测桌面版 MAA.exe 运行冲突（防止与 Windows 定时任务抢模拟器）
   guard_maa_gui_process: true
   # 启动 MCP Server 时是否静默自动热更新 MAA 游戏资源（默认 false，可按需通过 arknights_maa_update 工具触发）
@@ -43,9 +44,9 @@ arknights:
   # 账号渠道偏好："auto"（自动匹配 emulator.arknights_package 的官服/B服）、"official" 或 "bilibili"
   skland_channel: "auto"
   # 国服解包精简缓存目录、培养队列文件、森空岛仓库缓存与外部导入兜底文件
-  gamedata_dir: "data\\arknights_gamedata"
-  plans_file: "data\\arknights_plans.json"
-  depot_cache_file: "data\\depot_cache.json"
+  gamedata_dir: "data\\services\\arknights\\arknights_gamedata"
+  plans_file: "data\\services\\arknights\\arknights_plans.json"
+  depot_cache_file: "data\\services\\arknights\\depot_cache.json"
   # 企鹅物流全局刷图规划与掉落矩阵接口地址
   penguin_planner_url: "https://planner.penguin-stats.io/plan"
   penguin_api_base: "https://penguin-stats.cn/PenguinStats/api/v2"

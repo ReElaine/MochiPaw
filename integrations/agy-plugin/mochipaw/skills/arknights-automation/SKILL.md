@@ -41,7 +41,7 @@ Use the dedicated pure-Python planning tools whenever the user asks "what operat
 1. **Stage 1 — Recommend & Decide (`arknights_training_recommend`)**:
    - Pulls live Skland Box + PRTS uploader assignments (default Saratoga `7661`, supports custom `uploader_id`, `recent_months`, `require_module`, `standard_mode`).
    - Present the top owned operators by marginal job-unlock gain (`core_gain`, `group_gain`, `score`), target build, and key material preview; separately list high-frequency unowned operators for gacha/support reference.
-   - Use `arknights_get_operator_status` for quick single-operator Box checks, and `arknights_plan_manage` to save/update/reorder the user's persistent queue (`data/arknights_plans.json`).
+   - Use `arknights_get_operator_status` for quick single-operator Box checks, and `arknights_plan_manage` to save/update/reorder the user's persistent queue (`data/services/arknights/arknights_plans.json`).
 2. **Stage 2 — Materials, Skland Live Depot & Global Farming Plan (`arknights_farming_plan`)**:
    - Pulls live Skland Box AND live official Skland depot inventory (`/api/v1/game/cultivate/player`, zero emulator launch & zero OCR error), computes 5-stage incremental costs from trimmed CN official `ArknightsGameData`, and submits raw owned + required directly to Penguin Statistics LP (also supports one-off `depot_overrides` or QQ-sent `import_depot_json_path`).
    - Present workshop synthesis steps, priority farming stages (highlighting active event stages), LMD/EXP/chip/module token gaps, and total sanity + natural recovery days (`240 sanity/day`).

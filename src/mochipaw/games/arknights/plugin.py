@@ -91,9 +91,10 @@ class ArknightsPlugin(
             guard_maa_gui_process=config.arknights.guard_maa_gui_process and not mock,
         )
         self.maa_logs = maa_logs or MaaLogReader(maa_dir=config.arknights.maa_dir)
+        maa_update_dir = (config.arknights.maa_update_dir or "").strip()
         self.maa_updater = maa_updater or MaaUpdater(
             maa_dir=config.arknights.maa_dir,
-            update_cache_dir=Path(config.runtime.data_dir) / "maa_updates",
+            update_cache_dir=Path(maa_update_dir) if maa_update_dir else (Path(config.runtime.data_dir) / "maa_updates"),
             mock_mode=mock,
         )
         self.prts = prts or PRTSCopilotClient(
@@ -147,6 +148,8 @@ class ArknightsPlugin(
     def ensure_directories(self) -> None:
         Path(self.config.arknights.copilot_cache_dir).mkdir(parents=True, exist_ok=True)
         Path(self.config.arknights.gamedata_dir).mkdir(parents=True, exist_ok=True)
+        if (self.config.arknights.maa_update_dir or "").strip():
+            Path(self.config.arknights.maa_update_dir).mkdir(parents=True, exist_ok=True)
 
     def is_mock_mode(self) -> bool:
         return bool(self.config.arknights.mock_mode)
