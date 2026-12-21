@@ -616,14 +616,14 @@ class V021EnhancementsTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(svc.acp._extra_writable_roots, [str(shared_dir.resolve())])
 
                 ctx = SessionContext(session_id="test")
-                wr = await svc.registry.call("shared_write", {"path": "cross_bot.txt", "content": "from-gemini"}, ctx)
+                wr = await svc.registry.execute("shared_write", {"path": "cross_bot.txt", "content": "from-gemini"}, ctx)
                 self.assertFalse(wr.is_error)
-                rd = await svc.registry.call("shared_read", {"path": "cross_bot.txt"}, ctx)
+                rd = await svc.registry.execute("shared_read", {"path": "cross_bot.txt"}, ctx)
                 self.assertFalse(rd.is_error)
                 self.assertEqual(rd.output["content"], "from-gemini")
-                esc = await svc.registry.call("shared_read", {"path": "../runtime/secret.txt"}, ctx)
+                esc = await svc.registry.execute("shared_read", {"path": "../runtime/secret.txt"}, ctx)
                 self.assertTrue(esc.is_error)
-                dl = await svc.registry.call("shared_delete", {"path": "cross_bot.txt"}, ctx)
+                dl = await svc.registry.execute("shared_delete", {"path": "cross_bot.txt"}, ctx)
                 self.assertFalse(dl.is_error)
             finally:
                 await svc.stop()
@@ -687,8 +687,9 @@ class V021EnhancementsTests(unittest.IsolatedAsyncioTestCase):
             # Gemini (who missed turns 1..3) replays incremental history:
             # expired attachments become safe placeholders (no read_file prompt!), live file stays intact!
             ctx_text, _seq = hub.build_incremental_context("main", "neko")
-            self.assertIn("[历史附件已过期清理: whip.gif（image/gif，42 B）]", ctx_text)
-            self.assertIn("顺便看下这个 [历史附件已过期清理: whip2.gif（image/gif，42 B）]", ctx_text)
+            gif_len = len(_TINY_GIF89A)
+            self.assertIn(f"[历史附件已过期清理: whip.gif（image/gif，{gif_len} B）]", ctx_text)
+            self.assertIn(f"顺便看下这个 [历史附件已过期清理: whip2.gif（image/gif，{gif_len} B）]", ctx_text)
             self.assertNotIn(str(expired_gif), ctx_text)
             self.assertIn(str(live_gif), ctx_text)
             hub.shutdown()
