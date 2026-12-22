@@ -399,7 +399,6 @@ class CodexProvider(AgentProvider):
         *,
         timeout: float = 180.0,
     ) -> dict[str, Any] | None:
-        del before
         live = await runner.ensure_session(session_key, backend=self.id)
         assert isinstance(live, _LiveCodexAppServerProcess)
         if live.active_turn is not None:
@@ -407,6 +406,14 @@ class CodexProvider(AgentProvider):
         runner._busy_keys.add(session_key)
         try:
             await live.compact_thread(timeout=max(5.0, float(timeout)))
+        except Exception as exc:
+            return {
+                "ok": False,
+                "error": str(exc) or type(exc).__name__,
+                "backend": self.id,
+                "conversation_id": conv_id,
+                "before": before,
+            }
         finally:
             runner._busy_keys.discard(session_key)
         runner._schedule_idle_close(session_key, live)

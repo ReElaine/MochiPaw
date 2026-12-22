@@ -179,7 +179,7 @@ flowchart LR
 | `/status` | 查看当前后端、热进程状态、模型/人设与后台挂机任务 |
 | `/stop` | 立即中止当前后台 MAA 任务、正在进行的推理轮次，并清空共享房间待派发任务/进行中的选举 |
 | `/compact` | 压缩当前对话上下文（完成后自动发送 QQ 回执；共享群内需显式 `@`） |
-| `/autocompact [on\|off\|now]` | 查看、开关或立即执行「趁热缓存自动上下文压缩」 |
+| `/autocompact [on\|off\|now]` | 查看、开关或立即执行「趁热缓存自动上下文压缩」（默认后台静默执行，可在配置中设 `acp_bridge.auto_compact_notify: true` 开启完成提示） |
 | `/new`（`/reset` / `新对话`） | 开启全新对话（仅清除当前会话与人设下的上下文记忆） |
 | `/restart [force]` | 优雅自重启 MochiPaw 服务（**仅管理员**，运行中任务默认受保护） |
 | `/version [agy\|dsh\|codex\|cli]` | 检查 MochiPaw 与 AGY / DSH / Codex 当前版本及上游可用更新（同 `/update check`） |

@@ -190,7 +190,7 @@ class AcpBridgeConfig:
     auto_compact_threshold_ratio: float = 0.55
     auto_compact_idle_delay_seconds: int = 75
     auto_compact_cooldown_seconds: int = 600
-    auto_compact_notify: bool = True
+    auto_compact_notify: bool = False
     mcp_enabled: bool = True
     mcp_host: str = "127.0.0.1"
     mcp_port: int = 8765

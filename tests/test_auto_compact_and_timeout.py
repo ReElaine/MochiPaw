@@ -362,6 +362,229 @@ for raw in sys.stdin:
             finally:
                 await platform.stop()
 
+    async def test_auto_compact_default_silent_manual_feedback_and_critical_error_alert(self) -> None:
+        mock_ac_acp = r'''
+import json, sys
+from pathlib import Path
+
+if hasattr(sys.stdin, "reconfigure"):
+    sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+log_file = Path(sys.argv[1])
+transcript_file = Path(sys.argv[2])
+mode_file = Path(sys.argv[3])
+transcript_file.parent.mkdir(parents=True, exist_ok=True)
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    rid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1}})
+    elif method in ("session/new", "session/resume"):
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "conv-ac-silent"}})
+    elif method in ("session/set_mode", "session/set_model", "session/set_config_option"):
+        emit({"jsonrpc": "2.0", "id": rid, "result": {}})
+    elif method == "session/prompt":
+        txt = (params.get("prompt") or [{}])[0].get("text", "")
+        with log_file.open("a", encoding="utf-8") as fh:
+            fh.write(txt + "\n")
+        if txt.strip() == "/compact":
+            mode = mode_file.read_text(encoding="utf-8").strip() if mode_file.exists() else "ok"
+            if mode == "transient_error":
+                emit({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": "temporary upstream timeout"}})
+            elif mode == "fatal_error":
+                emit({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": "maximum context length exceeded"}})
+            else:
+                with transcript_file.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({
+                        "type": "CHECKPOINT",
+                        "model": "gemini-4-neon-xhigh",
+                        "input_tokens": 3000,
+                        "cache_read_tokens": 297000,
+                        "output_tokens": 12000,
+                    }) + "\n")
+                emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+        else:
+            emit({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": "conv-ac-silent",
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"OK:{txt}"}},
+            }})
+            emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+'''
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            brain = root / "brain"
+            cid = "conv-ac-silent"
+            transcript_path = brain / cid / ".system_generated" / "logs" / "transcript.jsonl"
+            transcript_path.parent.mkdir(parents=True, exist_ok=True)
+            transcript_path.write_text(
+                json.dumps(
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "model": "gemini-4-neon-xhigh",
+                        "input_tokens": 3000,
+                        "cache_read_tokens": 297000,
+                        "output_tokens": 500,
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            prompt_log = root / "prompts.txt"
+            mode_file = root / "compact_mode.txt"
+            mode_file.write_text("ok", encoding="utf-8")
+            script = root / "mock_ac_silent.py"
+            script.write_text(mock_ac_acp, encoding="utf-8")
+
+            platform = _MockQQPlatform()
+            await platform.start()
+            try:
+                cfg = AppConfig(
+                    arknights=ArknightsConfig(enabled=True, mock_mode=True, copilot_cache_dir=str(root / "copilots")),
+                    runtime=RuntimeConfig(data_dir=str(root / "data"), screenshot_dir=str(root / "shots")),
+                    qq_official=QQOfficialConfig(
+                        app_id="1020002",
+                        client_secret="secret_def",
+                        allowed_openids=["OPENID_SILENT"],
+                        inbound_media_dir=str(root / "inbound"),
+                        api_base_url=f"http://127.0.0.1:{platform.http_port}",
+                        token_url=f"http://127.0.0.1:{platform.http_port}/app/getAppAccessToken",
+                        streaming_enabled=False,
+                    ),
+                    agy_bridge=AgyBridgeConfig(
+                        protocol="acp",
+                        workdir=str(root),
+                        idle_timeout_seconds=-1,
+                        prewarm_on_startup=False,
+                        progress_hint_seconds=0,
+                        mcp_host="127.0.0.1",
+                        mcp_port=0,
+                        mcp_path="/mcp",
+                        sessions_file=str(root / "data" / "acp_sessions.json"),
+                        auto_compact_enabled=True,
+                        auto_compact_threshold_tokens=260000,
+                        auto_compact_threshold_ratio=0.55,
+                        auto_compact_idle_delay_seconds=0.12,
+                        auto_compact_cooldown_seconds=0,
+                        # Intentionally omit auto_compact_notify to verify default False
+                    ),
+                )
+                self.assertFalse(cfg.acp_bridge.auto_compact_notify)
+                service = AgyQQBridgeService(
+                    cfg,
+                    agy_command_override=[sys.executable, str(script), str(prompt_log), str(transcript_path), str(mode_file)],
+                    agy_brain_roots=[brain],
+                )
+                await service.start()
+                try:
+                    await asyncio.wait_for(platform.ws_ready.wait(), timeout=5.0)
+
+                    # 1. Default silent auto-compact executes without sending start or completion notice.
+                    with self.assertLogs("mochipaw.bridge.service", level="INFO") as logs:
+                        await platform.push_c2c_event("msg_s1", "OPENID_SILENT", "聊聊近况", seq=1)
+                        for _ in range(80):
+                            if "OPENID_SILENT" in service._auto_compact_last_summary:
+                                break
+                            await asyncio.sleep(0.05)
+                    self.assertIn("OPENID_SILENT", service._auto_compact_last_summary)
+                    self.assertIn("300k → 12.0k", service._auto_compact_last_summary["OPENID_SILENT"])
+                    self.assertTrue(any("Warm-cache auto-compact succeeded" in ln for ln in logs.output))
+
+                    sent_texts = [
+                        (m["payload"].get("content") or (m["payload"].get("markdown") or {}).get("content", ""))
+                        for m in platform.sent_messages
+                    ]
+                    self.assertEqual(len(sent_texts), 1)
+                    self.assertIn("OK:", sent_texts[0])
+                    self.assertFalse(any("自动压缩" in t for t in sent_texts))
+
+                    # /autocompact status shows silent notify state + preserved summary
+                    ac_info = await service._handle_quick_command(
+                        OfficialQQMessage(msg_id="qs1", user_openid="OPENID_SILENT", text="/autocompact")
+                    )
+                    assert ac_info is not None
+                    self.assertIn("完成通知：关闭", ac_info)
+                    self.assertIn("最近记录", ac_info)
+                    self.assertIn("300k → 12.0k", ac_info)
+
+                    ac_on = await service._handle_quick_command(
+                        OfficialQQMessage(msg_id="qs2", user_openid="OPENID_SILENT", text="/autocompact on")
+                    )
+                    assert ac_on is not None
+                    self.assertIn("后台静默自动整理", ac_on)
+
+                    # 2. Manual triggers (/autocompact now & /compact) keep their normal feedback.
+                    manual_now = await service._handle_quick_command(
+                        OfficialQQMessage(msg_id="qs3", user_openid="OPENID_SILENT", text="/autocompact now")
+                    )
+                    assert manual_now is not None
+                    self.assertIn("已趁热缓存自动压缩上下文", manual_now)
+
+                    before_manual_cnt = len(platform.sent_messages)
+                    await platform.push_c2c_event("msg_s_manual", "OPENID_SILENT", "/compact", seq=2)
+                    for _ in range(80):
+                        if len(platform.sent_messages) > before_manual_cnt:
+                            break
+                        await asyncio.sleep(0.05)
+                    self.assertGreater(len(platform.sent_messages), before_manual_cnt)
+                    last_manual = (
+                        platform.sent_messages[-1]["payload"].get("content")
+                        or (platform.sent_messages[-1]["payload"].get("markdown") or {}).get("content", "")
+                    )
+                    self.assertIn("上下文已压缩完成", last_manual)
+
+                    # 3. Non-fatal transient auto-compact error stays silent in chat (still logged & recorded).
+                    with transcript_path.open("a", encoding="utf-8") as fh:
+                        fh.write(json.dumps({
+                            "type": "PLANNER_RESPONSE",
+                            "model": "gemini-4-neon-xhigh",
+                            "input_tokens": 3000,
+                            "cache_read_tokens": 297000,
+                            "output_tokens": 500,
+                        }) + "\n")
+                    mode_file.write_text("transient_error", encoding="utf-8")
+                    count_before_transient = len(platform.sent_messages)
+                    await platform.push_c2c_event("msg_s_t", "OPENID_SILENT", "测试偶发波动", seq=3)
+                    for _ in range(80):
+                        if "自动压缩失败" in service._auto_compact_last_summary.get("OPENID_SILENT", ""):
+                            break
+                        await asyncio.sleep(0.05)
+                    self.assertIn("temporary upstream timeout", service._auto_compact_last_summary.get("OPENID_SILENT", ""))
+                    await asyncio.sleep(0.15)
+                    # Only the normal chat reply was sent; no alert for non-fatal moderate-usage error.
+                    self.assertEqual(len(platform.sent_messages), count_before_transient + 1)
+
+                    # 4. Conversation-affecting auto-compact failure DOES alert the user even when silent.
+                    mode_file.write_text("fatal_error", encoding="utf-8")
+                    count_before_fatal = len(platform.sent_messages)
+                    await platform.push_c2c_event("msg_s_f", "OPENID_SILENT", "测试超限失败", seq=4)
+                    for _ in range(80):
+                        if len(platform.sent_messages) >= count_before_fatal + 2:
+                            break
+                        await asyncio.sleep(0.05)
+                    self.assertEqual(len(platform.sent_messages), count_before_fatal + 2)
+                    fatal_msg = (
+                        platform.sent_messages[-1]["payload"].get("content")
+                        or (platform.sent_messages[-1]["payload"].get("markdown") or {}).get("content", "")
+                    )
+                    self.assertIn("上下文自动压缩失败，可能影响当前对话", fatal_msg)
+                    self.assertIn("maximum context length exceeded", fatal_msg)
+                finally:
+                    await service.stop()
+            finally:
+                await platform.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

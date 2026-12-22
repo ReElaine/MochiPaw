@@ -490,9 +490,11 @@ class BridgeCommandsMixin:
             if ratio_th > 0:
                 th_parts.append(f"≥{ratio_th * 100:.0f}% 窗口")
             th_desc = " 或 ".join(th_parts) if th_parts else "已关闭阈值"
+            notify_desc = "开启" if self.config.acp_bridge.auto_compact_notify else "关闭（默认静默，可在配置中开启 auto_compact_notify）"
             lines = [
                 f"🧹 趁热缓存自动压缩：当前{on_off}",
                 f"• 触发条件：{th_desc}，回复后空闲 {delay_s}s 执行（冷却 {cd_s}s）",
+                f"• 完成通知：{notify_desc}",
             ]
             ctx_usage = self.acp.get_context_usage(openid)
             if ctx_usage and ctx_usage[1] > 0:
@@ -510,7 +512,9 @@ class BridgeCommandsMixin:
 
         if val in ("on", "1", "true", "开", "开启", "enable"):
             self._auto_compact_enabled_override[openid] = True
-            return "✅ 已开启趁热缓存自动压缩（将在高上下文且对话短暂空闲时自动整理并附带一行提示）。"
+            if self.config.acp_bridge.auto_compact_notify:
+                return "✅ 已开启趁热缓存自动压缩（将在高上下文且对话短暂空闲时自动整理并附带一行提示）。"
+            return "✅ 已开启趁热缓存自动压缩（将在高上下文且对话短暂空闲时后台静默自动整理，可随时用 /autocompact 查看最近记录）。"
         if val in ("off", "0", "false", "关", "关闭", "disable"):
             self._auto_compact_enabled_override[openid] = False
             self.cancel_pending_auto_compact(openid)

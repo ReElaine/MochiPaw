@@ -1023,6 +1023,36 @@ class AcpQQBridgeService(BridgeCommandsMixin):
         )
         self._auto_compact_tasks[openid] = task
 
+    @staticmethod
+    def _auto_compact_error_affects_conversation(
+        error_text: str,
+        usage: tuple[int, int] | None,
+    ) -> bool:
+        """Return True when an auto-compact failure is likely to disrupt ongoing conversation."""
+        low = (error_text or "").strip().lower()
+        fatal_markers = (
+            "context_length",
+            "context window",
+            "maximum context",
+            "prompt is too long",
+            "too many tokens",
+            "token limit",
+            "context_limit",
+            "auth_required",
+            "verification_required",
+            "unauthorized",
+            "invalid_api_key",
+            "session not found",
+            "thread not found",
+            "corrupt",
+        )
+        if any(marker in low for marker in fatal_markers):
+            return True
+        if isinstance(usage, tuple) and len(usage) >= 2 and usage[1] > 0:
+            if (usage[0] / usage[1]) >= 0.85:
+                return True
+        return False
+
     async def _delayed_auto_compact(
         self,
         openid: str,
@@ -1034,6 +1064,7 @@ class AcpQQBridgeService(BridgeCommandsMixin):
         group_openid: str | None = None,
     ) -> None:
         me = asyncio.current_task()
+        usage_before: tuple[int, int] | None = None
         try:
             delay = max(0.0, float(self.config.acp_bridge.auto_compact_idle_delay_seconds))
             if delay > 0:
@@ -1051,7 +1082,7 @@ class AcpQQBridgeService(BridgeCommandsMixin):
                 return
             if self.acp.is_busy(openid) or self.task_manager.active_task() is not None:
                 return
-            should, _ = self._should_auto_compact(openid)
+            should, usage_before = self._should_auto_compact(openid)
             if not should:
                 return
 
@@ -1080,7 +1111,20 @@ class AcpQQBridgeService(BridgeCommandsMixin):
 
             if not res.get("ok"):
                 if not res.get("skipped"):
-                    logger.warning("Warm-cache auto-compact failed for %s: %s", openid, res.get("error"))
+                    err_msg = str(res.get("error") or "未知错误").strip()
+                    short_err = err_msg[:180]
+                    self._auto_compact_last_summary[openid] = f"⚠️ 上下文自动压缩失败：{short_err}"
+                    logger.warning("Warm-cache auto-compact failed for %s: %s", openid, err_msg)
+                    cur_usage = res.get("before") if isinstance(res.get("before"), tuple) else usage_before
+                    if self._auto_compact_error_affects_conversation(err_msg, cur_usage):
+                        alert = (
+                            f"⚠️ 上下文自动压缩失败，可能影响当前对话（{short_err}），"
+                            "可手动发送 /compact 或 /new。"
+                        )
+                        try:
+                            await self._send_text(reply_openid or openid, alert, group_openid=group_openid)
+                        except Exception as exc:
+                            logger.warning("Failed to send auto-compact failure alert to %s: %s", openid, exc)
                 return
 
             notice = _format_auto_compact_notice(res)
@@ -1094,7 +1138,20 @@ class AcpQQBridgeService(BridgeCommandsMixin):
         except asyncio.CancelledError:
             pass
         except Exception as exc:
-            logger.warning("Warm-cache auto-compact task error for %s: %s", openid, exc)
+            err_msg = f"{type(exc).__name__}: {exc}"
+            short_err = err_msg[:180]
+            self._auto_compact_last_summary[openid] = f"⚠️ 上下文自动压缩失败：{short_err}"
+            logger.warning("Warm-cache auto-compact task error for %s: %s", openid, err_msg)
+            cur_usage = self.acp.get_context_usage(openid) or usage_before
+            if self._auto_compact_error_affects_conversation(err_msg, cur_usage):
+                alert = (
+                    f"⚠️ 上下文自动压缩失败，可能影响当前对话（{short_err}），"
+                    "可手动发送 /compact 或 /new。"
+                )
+                try:
+                    await self._send_text(reply_openid or openid, alert, group_openid=group_openid)
+                except Exception as send_exc:
+                    logger.warning("Failed to send auto-compact failure alert to %s: %s", openid, send_exc)
         finally:
             if me is not None and self._auto_compact_tasks.get(openid) is me:
                 self._auto_compact_tasks.pop(openid, None)

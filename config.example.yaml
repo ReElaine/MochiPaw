@@ -183,7 +183,7 @@ acp_bridge:
   auto_compact_threshold_ratio: 0.55      # 窗口占用比例阈值（<=0 关闭，如 512k 的 55% ≈ 282k）
   auto_compact_idle_delay_seconds: 75     # 回复后等待多少秒无新消息再趁热缓存压缩
   auto_compact_cooldown_seconds: 600      # 同一会话自动压缩最小冷却间隔（秒）
-  auto_compact_notify: true               # 自动压缩完成后向 QQ 发一行轻提示
+  auto_compact_notify: false              # 自动压缩完成后是否向 QQ 发一行轻提示（默认 false 静默执行，保留日志与 /autocompact 最近记录）
   # 常驻本地 Streamable HTTP MCP 监听配置（设为 false 可完全关闭内置 MCP，仅使用外部/原生 MCP）
   mcp_enabled: true
   mcp_host: "127.0.0.1"

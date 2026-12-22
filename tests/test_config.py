@@ -155,7 +155,7 @@ acp_bridge:
         self.assertAlmostEqual(defaults.auto_compact_threshold_ratio, 0.55)
         self.assertEqual(defaults.auto_compact_idle_delay_seconds, 75)
         self.assertEqual(defaults.auto_compact_cooldown_seconds, 600)
-        self.assertTrue(defaults.auto_compact_notify)
+        self.assertFalse(defaults.auto_compact_notify)
         self.assertTrue(defaults.agy_plugin_sync)
 
         with tempfile.TemporaryDirectory() as td:
@@ -170,7 +170,7 @@ acp_bridge:
   auto_compact_threshold_ratio: 0.4
   auto_compact_idle_delay_seconds: 45
   auto_compact_cooldown_seconds: 300
-  auto_compact_notify: false
+  auto_compact_notify: true
   agy_plugin_sync: "false"
 """,
                 encoding="utf-8",
@@ -183,7 +183,7 @@ acp_bridge:
             self.assertAlmostEqual(loaded.acp_bridge.auto_compact_threshold_ratio, 0.4)
             self.assertEqual(loaded.acp_bridge.auto_compact_idle_delay_seconds, 45)
             self.assertEqual(loaded.acp_bridge.auto_compact_cooldown_seconds, 300)
-            self.assertFalse(loaded.acp_bridge.auto_compact_notify)
+            self.assertTrue(loaded.acp_bridge.auto_compact_notify)
             self.assertFalse(loaded.acp_bridge.agy_plugin_sync)
 
     def test_arknights_service_data_paths_and_maa_update_dir(self) -> None:
