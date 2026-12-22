@@ -29,6 +29,31 @@ def _strip_gui_log_prefix(line: str) -> str:
     return line.strip()
 
 
+def parse_gui_progress_line(line: str) -> str | None:
+    """Convert a live `debug/gui.log` line into a compact real-time progress milestone (or None)."""
+    raw = (line or "").strip()
+    if not raw:
+        return None
+    if any(p in raw for p in _BENIGN_GUI_ERR_PATTERNS):
+        return None
+    body = _strip_gui_log_prefix(raw)
+    m_start = _START_TASK_RE.search(body)
+    if m_start:
+        return f"开始任务: {m_start.group(1).strip()}"
+    m_done = _COMPLETE_TASK_RE.search(body)
+    if m_done:
+        return f"完成任务: {m_done.group(1).strip()}"
+    m_skip = _SKIP_TASK_RE.search(body)
+    if m_skip:
+        return f"跳过任务: {m_skip.group(1).strip()}"
+    m_stage = _SELECT_STAGE_RE.search(body)
+    if m_stage:
+        return f"选中关卡: {m_stage.group(1).strip()}"
+    if "[ERR]" in raw or _ERROR_PATTERN.search(body):
+        return f"异常: {body[:140]}"
+    return None
+
+
 class MaaLogReader:
     """Compact reader and error analyzer for MAA debug/gui.log and debug/asst.log."""
 

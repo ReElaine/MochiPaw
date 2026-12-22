@@ -981,7 +981,10 @@ class BridgeCommandsMixin:
             else:
                 usage_line = "• /usage — 查看当前会话上下文占用（DSH）\n"
             steer_note = "（对话中途随时可发消息插话引导）" if self.acp.supports_steering_for(sk) else ""
-            cap_summary = self.registry.combined_help_summaries() or "对话并按需调用已启用的本地与外部工具"
+            local_cap = self.registry.combined_help_summaries()
+            remote_caps = list(getattr(self, "_game_hub_help_summaries", []) or [])
+            cap_parts = [p for p in ([local_cap] + remote_caps) if p]
+            cap_summary = "、".join(dict.fromkeys(cap_parts)) or "对话并按需调用已启用的本地与外部工具"
             return (
                 f"🐾 MochiPaw × {backend_lbl} 通用 Agent 助手\n"
                 f"直接发自然语言即可{cap_summary}{steer_note}！\n\n"
@@ -1104,6 +1107,35 @@ class BridgeCommandsMixin:
             if recent:
                 last = recent[0]
                 lines.append(f"🕘 最近任务: [{last['task_id']}] {last['name']} -> {last['status']}")
+            g_client = self._ensure_game_client() if hasattr(self, "_ensure_game_client") else None  # type: ignore[attr-defined]
+            if g_client is not None:
+                try:
+                    gst = await asyncio.wait_for(g_client.status(), timeout=2.5)
+                    g_active = gst.get("active_tasks") or []
+                    g_locks = gst.get("active_locks") or {}
+                    g_plugins = gst.get("plugins") or []
+                    if g_active:
+                        parts_a = []
+                        for item in g_active[:3]:
+                            tid = item.get("task_id", "")
+                            tname = item.get("name", "")
+                            lks = item.get("resource_locks") or []
+                            prog = (item.get("recent_progress") or [])[-1:]
+                            lk_txt = f" [锁:{','.join(lks)}]" if lks else ""
+                            prog_txt = f" ({prog[0]})" if prog else ""
+                            parts_a.append(f"[{tid}] {tname}{lk_txt}{prog_txt}")
+                        lines.append("🎮 共享游戏执行器: 在线 | 运行中: " + "；".join(parts_a))
+                    else:
+                        p_str = ",".join(str(x) for x in g_plugins) or "无"
+                        lines.append(f"🎮 共享游戏执行器: 在线（插件: {p_str} | 空闲）")
+                    if g_locks and not g_active:
+                        lines.append(f"🔒 资源锁: {g_locks}")
+                    g_recent = gst.get("recent_tasks") or []
+                    if g_recent and not recent:
+                        glast = g_recent[0]
+                        lines.append(f"🕘 最近游戏任务: [{glast.get('task_id')}] {glast.get('name')} -> {glast.get('status')}")
+                except Exception as exc:
+                    lines.append(f"🎮 共享游戏执行器: 离线或不可达（{type(exc).__name__}）")
             return "\n".join(lines)
         if head in ("/stop", "停止"):
             self.cancel_pending_auto_compact(sk)
@@ -1113,6 +1145,15 @@ class BridgeCommandsMixin:
             aborted_acp = await self.acp.abort(sk)
             stopped_task, task_msg = await self.task_manager.cancel_task()
             self._auto_callback_counts[sk] = 0
+            game_stopped_msg = ""
+            g_client = self._ensure_game_client() if hasattr(self, "_ensure_game_client") else None  # type: ignore[attr-defined]
+            if g_client is not None:
+                try:
+                    gres = await g_client.stop_tasks(stop_all=True)
+                    if gres.get("stopped"):
+                        game_stopped_msg = str(gres.get("message") or "已中止共享游戏执行器后台任务。").strip()
+                except Exception:
+                    pass
             room_dropped = 0
             room_aborted = 0
             room_election_cancelled = False
@@ -1130,6 +1171,8 @@ class BridgeCommandsMixin:
             parts_msg = []
             if stopped_task:
                 parts_msg.append(task_msg)
+            if game_stopped_msg:
+                parts_msg.append(game_stopped_msg)
             if aborted_acp:
                 parts_msg.append("已中止当前运行中的对话轮次。")
             if room_aborted > 0 and (not aborted_acp or room_aborted > 1):

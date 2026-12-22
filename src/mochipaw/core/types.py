@@ -41,6 +41,7 @@ class SessionContext:
     user_id: int | None = None
     group_id: int | None = None
     notify_callback: NotifyCallback | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
 
     async def notify(self, text: str, images: list[ImageAttachment] | None = None) -> None:
         if self.notify_callback is not None:

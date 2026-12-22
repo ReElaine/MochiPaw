@@ -24,9 +24,12 @@ ARKNIGHTS_SYSTEM_PROMPT = """【明日方舟（MAA + ADB + PRTS + 干员培养�
    - 第二段算料刷图：`arknights_farming_plan`（森空岛实时 Box 与 `/api/v1/game/cultivate/player` 实时仓库物资 + 国服解包表 5 段增量算料，原始库存与需求直喂企鹅物流全局求解），输出加工站合成清单、刷图关卡与预计自然回体天数；也支持 `depot_overrides` 口头微调或 `import_depot_json_path` 导入外部仓库 JSON；用户确认后可用 `arknights_maa_config(action="update", fight_stages=[...])` 将优先关卡写入 MAA `Fight` 作战计划，并可用 `oper_progress={"sync_from_training_plan": true}` 把培养清单按优先级同步置顶到 MAA「干员养成」计划（MAA 严格按顺序执行，只支持精英化/技能等级/专精）；若新干员未收录，调 `arknights_update_gamedata` 刷新国服解包缓存。"""
 
 
-def build_arknights_tool_specs(plugin: Any) -> list[ToolSpec]:
-    """Build all 14 Arknights MCP ToolSpec definitions bound to `plugin` handlers."""
-    return [
+_SHARED_DEVICE_TOOL_NAMES = frozenset({"emulator_control", "screen_capture", "screen_act", "task_manage"})
+
+
+def build_arknights_tool_specs(plugin: Any, *, include_device_tools: bool = True) -> list[ToolSpec]:
+    """Build Arknights MCP ToolSpec definitions bound to `plugin` handlers."""
+    specs = [
         # --- Emulator & System Schedule (1 consolidated tool) ---
         ToolSpec(
             name="emulator_control",
@@ -500,3 +503,6 @@ def build_arknights_tool_specs(plugin: Any) -> list[ToolSpec]:
             handler=plugin._tool_update_gamedata,
         ),
     ]
+    if include_device_tools:
+        return specs
+    return [s for s in specs if s.name not in _SHARED_DEVICE_TOOL_NAMES]

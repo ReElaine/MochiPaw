@@ -98,7 +98,7 @@ def install_agy_plugin(
                 "args": ["-m", "mochipaw", "mcp", "-c", abs_cfg],
             }
 
-    for raw_name, srv in (config.acp_bridge.external_mcp_servers or {}).items():
+    for raw_name, srv in (config.effective_external_mcp_servers() or {}).items():
         if not srv.enabled:
             continue
         name = validate_mcp_server_name(raw_name)
@@ -187,6 +187,15 @@ def install_agy_plugin(
             shared_abs = shared_abs.resolve()
             if not shared_abs.is_relative_to(data_dir_abs):
                 desired.append(f"read_file({_norm_perm_path(shared_abs)})")
+        if config.game_hub.enabled:
+            gh_shot_raw = (config.game_hub.screenshot_dir or "").strip()
+            if gh_shot_raw:
+                gh_shot_abs = Path(gh_shot_raw)
+                if not gh_shot_abs.is_absolute():
+                    gh_shot_abs = Path(config_path).resolve().parent / gh_shot_abs
+                gh_shot_abs = gh_shot_abs.resolve()
+                if not gh_shot_abs.is_relative_to(data_dir_abs):
+                    desired.append(f"read_file({_norm_perm_path(gh_shot_abs)})")
         added: list[str] = []
         for rule in desired:
             if rule not in allow:

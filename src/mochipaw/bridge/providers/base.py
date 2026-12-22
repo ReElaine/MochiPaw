@@ -249,7 +249,7 @@ class BaseAcpProvider(AgentProvider, ABC):
                     "headers": headers,
                 }
             )
-        for raw_name, srv in (runner.config.external_mcp_servers or {}).items():
+        for raw_name, srv in (runner.effective_external_mcp_servers() or {}).items():
             if not srv.enabled:
                 continue
             name = validate_mcp_server_name(raw_name)
@@ -280,7 +280,8 @@ class BaseAcpProvider(AgentProvider, ABC):
                 )
         return servers
 
-    def build_session_meta(self, persona_prompt: str) -> dict[str, Any] | None:
+    def build_session_meta(self, persona_prompt: str, *, rules_text: str = "") -> dict[str, Any] | None:
+        del persona_prompt, rules_text
         return None
 
     def on_config_options_applied(self, runner: AcpRunner, live: _LiveAcpProcess) -> None:
@@ -420,7 +421,7 @@ class BaseAcpProvider(AgentProvider, ABC):
 
             conv_key = self.format_conv_storage_key(session_key, persona_key)
             mcp_servers = self.build_acp_mcp_servers(runner)
-            meta_arg = self.build_session_meta(persona_prompt)
+            meta_arg = self.build_session_meta(persona_prompt, rules_text=runner.remote_rules_text)
 
             saved_cid = runner._conversations.get(conv_key)
             sess_resp: dict[str, Any] | None = None

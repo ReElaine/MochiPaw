@@ -58,10 +58,12 @@ class ArknightsPlugin(
         depot: DepotCacheStore | None = None,
         penguin: PenguinPlannerClient | None = None,
         maa_exe_command_override: list[str] | None = None,
+        register_device_tools: bool = True,
     ) -> None:
         self.config = config
         self.tasks = task_manager
         self._maa_exe_command_override = list(maa_exe_command_override) if maa_exe_command_override else None
+        self._register_device_tools = bool(register_device_tools)
         self.ensure_directories()
         mock = config.arknights.mock_mode
 
@@ -253,5 +255,5 @@ class ArknightsPlugin(
         self.maacore.destroy()
 
     def register_tools(self, registry: ToolRegistry) -> None:
-        for spec in build_arknights_tool_specs(self):
+        for spec in build_arknights_tool_specs(self, include_device_tools=self._register_device_tools):
             registry.register(spec)

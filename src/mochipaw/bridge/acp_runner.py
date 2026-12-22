@@ -47,7 +47,7 @@ from mochipaw.bridge.providers import (
     normalize_backend_name,
     resolve_provider,
 )
-from mochipaw.config import AcpBridgeConfig
+from mochipaw.config import AcpBridgeConfig, ExternalMCPServerConfig
 
 logger = logging.getLogger(__name__)
 
@@ -90,6 +90,7 @@ class AcpRunner:
         mcp_token: str = "",
         agy_brain_roots: list[Path] | None = None,
         extra_writable_roots: list[str] | None = None,
+        extra_external_mcp_servers: dict[str, ExternalMCPServerConfig] | None = None,
     ) -> None:
         self.config = config
         self._command_override = list(command_override) if command_override else None
@@ -105,6 +106,8 @@ class AcpRunner:
         self._mcp_url = str(mcp_url or "").strip()
         self._mcp_token = str(mcp_token or "").strip()
         self._rules_text: str = ""
+        self._remote_rules_text: str = ""
+        self._extra_external_mcp_servers: dict[str, ExternalMCPServerConfig] = dict(extra_external_mcp_servers or {})
         self._agy_brain_roots: list[Path] | None = list(agy_brain_roots) if agy_brain_roots is not None else None
         self._extra_writable_roots: list[str] = [
             str(Path(r).expanduser().resolve()) for r in (extra_writable_roots or []) if str(r or "").strip()
@@ -137,6 +140,20 @@ class AcpRunner:
 
     def set_rules_text(self, text: str) -> None:
         self._rules_text = str(text or "").strip()
+
+    @property
+    def remote_rules_text(self) -> str:
+        return self._remote_rules_text
+
+    def set_remote_rules_text(self, text: str) -> None:
+        self._remote_rules_text = str(text or "").strip()
+
+    def effective_external_mcp_servers(self) -> dict[str, ExternalMCPServerConfig]:
+        merged = dict(self.config.external_mcp_servers or {})
+        for k, v in self._extra_external_mcp_servers.items():
+            if k not in merged:
+                merged[k] = v
+        return merged
 
     @staticmethod
     def normalize_backend_name(raw: str) -> str:

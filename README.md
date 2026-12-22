@@ -69,10 +69,11 @@ MochiPaw 采用清晰的四层解耦架构：**`MessageChannel（QQ 交互入口
   - **定时静默选举**（`election_enabled` / `election_interval_hours` / `election_allow_self_vote`）：到期在宿主机闭门串行拉票 → 并行投票（支持平票抽签），零 QQ 主动消息；当选/连任 `lead` 在你下次发言时自动发表就职感言（状态持久化），随时可发 `/room tail` 围观完整记录。
   - **手动现场直播（`/room elect`）**：各 Bot 自动存入该条指令的被动 `msg_id` 票据，用各自真头像现场发 `🎤【竞选发言】`、`🗳️【投票】`、`👑【选举结果】`，并在计票回执后由当选者立刻补发 `🎉【就职感言】` / `🎉【连任感言】`（若当选者仅剩 1 次额度则自动由余票同伴代宣读结果；失败或被插话打断自动兜底到下一条消息）。也支持 `/room elect silent` 静默开选与 `/room lead <名字>` 管理员任命。
 
-### 4. 🛠️ 通用插件与 MCP 能力层（内置《明日方舟》插件）
+### 4. 🛠️ 通用插件与独立游戏执行器（`mochipaw game` / 内置《明日方舟》插件）
 
-- **通用插件契约与外挂 MCP**：底层通过 `MochiPlugin`（[plugin.py](src/mochipaw/core/plugin.py)）+ `ToolRegistry` + 互斥 `TaskManager` 解耦，支持在 `plugins.modules` 加载自定义插件，或通过 `plugins.disabled: ["arknights"]` / `arknights.enabled: false` 与 `acp_bridge.mcp_enabled: false` 切换为纯通用 Agent 底座；同时支持通过 **`acp_bridge.external_mcp_servers`**（别名 `mcp_servers`）挂载任意外部 HTTP / stdio MCP Server。
-- **标准 MCP 传输**：内置 Server 同时提供 `stdio` 与 `Streamable HTTP`（`http://127.0.0.1:8765/mcp`），也可直接接入 Claude Code、Codex、Cursor 等任意 MCP 客户端。
+- **单实例共享游戏执行器（`mochipaw game` / `game_hub`）**：可将所有游戏插件、模拟器/PC 通用设备层（`HostDevicePlugin`）与资源锁 `TaskManager` 独立成单实例本地 MCP 服务（默认 `127.0.0.1:8780/mcp`），供多只 Bot（AGY / Codex / DSH）统一挂载共享；通过 `X-MochiPaw-Caller` 身份头与 `/v1/events/poll` 长轮询精准路由后台任务完成后的反向唤醒，支持按资源锁（`device:mumu:0`、`desktop:foreground`、`global`）隔离模拟器与 PC 原生游戏并发，并提供 `ExternalProcessRunner` 统一托管外部 CLI/EXE（实时日志进度追踪 + 无进展卡死检测 + 进程树急停），重启/热更 Bot 不打断运行中的挂机任务。
+- **通用插件契约与外挂 MCP**：底层通过 `MochiPlugin`（[plugin.py](src/mochipaw/core/plugin.py)）+ `ToolRegistry` + 资源锁 `TaskManager` 解耦，支持在 `plugins.modules` 加载自定义插件，或通过 `plugins.disabled: ["arknights"]` / `arknights.enabled: false` 与 `acp_bridge.mcp_enabled: false` 切换为纯通用 Agent 底座；同时支持通过 **`acp_bridge.external_mcp_servers`**（别名 `mcp_servers`）挂载任意外部 HTTP / stdio MCP Server。
+- **标准 MCP 传输**：内置 Server 同时提供 `stdio` 与 `Streamable HTTP`（`http://127.0.0.1:8765/mcp` / `http://127.0.0.1:8780/mcp`），也可直接接入 Claude Code、Codex、Cursor 等任意 MCP 客户端。
 - **通用模拟器与 OCR-first 轻量化视觉操控**：
   - `emulator_control` 一步巡检并启停 MuMu 12 / ADB / 前台应用 / `MAA.exe` 占用与 Windows 计划任务倒计时。
   - `screen_capture` 与 `screen_act` 默认**只返回紧凑的 Windows 原生 WinRT OCR 文字与 `0~1000` 中心坐标**，仅在需要核验图标/弹窗/星级时显式 `include_image=True`。

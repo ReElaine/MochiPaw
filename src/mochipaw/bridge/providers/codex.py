@@ -125,18 +125,19 @@ class CodexProvider(AgentProvider):
     async def spawn_and_init(self, runner: AcpRunner, session_key: str) -> _LiveCodexAppServerProcess:
         persona_key, persona_disp, persona_prompt = runner.resolve_persona(session_key, backend=self.id)
         base_cmd = runner._base_cli_cmd(self.id)
+        ext_servers = runner.effective_external_mcp_servers()
         cmd = build_codex_app_server_command(
             base_cmd,
             mcp_url=runner._mcp_url,
             mcp_token=runner._mcp_token,
             approval_policy=runner.config.codex_approval_policy,
-            external_mcp_servers=runner.config.external_mcp_servers,
+            external_mcp_servers=ext_servers,
         )
         cwd = str(Path(runner.config.workdir).resolve()) if runner.config.workdir else str(Path.cwd().resolve())
         env = build_codex_subprocess_env(
             proxy_url=runner.config.proxy_url,
             mcp_token=runner._mcp_token,
-            external_mcp_servers=runner.config.external_mcp_servers,
+            external_mcp_servers=ext_servers,
         )
 
         safe_cmd = [

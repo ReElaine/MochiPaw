@@ -56,6 +56,7 @@ from mochipaw.core.types import ImageAttachment, SessionContext, ToolResult
 if TYPE_CHECKING:
     from mochipaw.bridge.cli_updater import CliCheckResult, CliUpdateResult
     from mochipaw.bridge.lifecycle import GitUpdateResult
+from mochipaw.game_hub.client import GameHubClient
 from mochipaw.mcp.server import MCPProtocolHandler, StreamableHTTPMCPServer
 from mochipaw.room.client import RoomClient
 from mochipaw.room.models import DispatchJob
@@ -142,6 +143,7 @@ class AcpQQBridgeService(BridgeCommandsMixin):
         agy_brain_roots: list[Path] | None = None,
         channel: MessageChannel | None = None,
         room_client: RoomClient | None = None,
+        game_client: GameHubClient | None = None,
     ) -> None:
         self.config = config
         self.config.ensure_directories()
@@ -176,8 +178,10 @@ class AcpQQBridgeService(BridgeCommandsMixin):
             command_overrides_by_backend=acp_command_overrides,
             agy_brain_roots=agy_brain_roots,
             extra_writable_roots=extra_writable,
+            extra_external_mcp_servers=config.effective_external_mcp_servers(),
         )
-        self.acp.set_rules_text(self.registry.combined_rules_text())
+        self._local_rules_text: str = self.registry.combined_rules_text()
+        self.acp.set_rules_text(self._local_rules_text)
         self.channel: MessageChannel = (
             channel
             if channel is not None
@@ -211,6 +215,13 @@ class AcpQQBridgeService(BridgeCommandsMixin):
         self.room_client: RoomClient | None = room_client
         self._room_poll_tasks: list[asyncio.Task[None]] = []
         self._active_room_jobs: dict[str, _ActiveRoomJobState] = {}
+        self.game_client: GameHubClient | None = game_client
+        self._game_poll_task: asyncio.Task[None] | None = None
+        self._game_hub_rules_text: str = ""
+        self._game_hub_screenshot_dir: str = (config.game_hub.screenshot_dir or "").strip() if config.game_hub.enabled else ""
+        self._game_hub_help_summaries: list[str] = []
+        self._last_game_ctx_synced: tuple[str, str, str, str] | None = None
+        self._last_game_ctx_ts: float = 0.0
         self._temp_cleanup_task: asyncio.Task[None] | None = None
         self._cached_room_lead_ids: dict[str, str | None] = {}
 
@@ -415,6 +426,12 @@ class AcpQQBridgeService(BridgeCommandsMixin):
             shared_raw = (self.config.runtime.shared_dir or "").strip()
             if shared_raw:
                 raw_roots.append(shared_raw)
+        for gh_dir in (
+            (self.config.game_hub.screenshot_dir or "").strip() if self.config.game_hub.enabled else "",
+            self._game_hub_screenshot_dir,
+        ):
+            if gh_dir and gh_dir not in raw_roots:
+                raw_roots.append(gh_dir)
         roots: list[Path] = []
         for r in raw_roots:
             try:
@@ -518,6 +535,180 @@ class AcpQQBridgeService(BridgeCommandsMixin):
                 await client.register(rid, self._register_payload_for_room(rid))
             except Exception as exc:
                 logger.debug("Deferred RoomHub re-register after READY failed for room=%s: %s", rid, exc)
+
+    def _game_hub_caller_id(self) -> str:
+        return self.config.effective_game_hub_caller_id()
+
+    def _ensure_game_client(self) -> GameHubClient | None:
+        if self.game_client is not None:
+            return self.game_client
+        gh = self.config.game_hub
+        if not gh.enabled or not (gh.url or "").strip():
+            return None
+        tok = (gh.token or "").strip()
+        self.game_client = GameHubClient(hub_url=gh.url.strip(), token=tok)
+        return self.game_client
+
+    def _apply_game_hub_meta(self, meta: dict[str, Any]) -> None:
+        if not isinstance(meta, dict):
+            return
+        shot_dir = str(meta.get("screenshot_dir") or "").strip()
+        if shot_dir:
+            self._game_hub_screenshot_dir = shot_dir
+        raw_helps = meta.get("help_summaries")
+        if isinstance(raw_helps, list):
+            self._game_hub_help_summaries = [str(x).strip() for x in raw_helps if str(x or "").strip()]
+        remote_rules = str(meta.get("rules_text") or "").strip()
+        self._game_hub_rules_text = remote_rules
+        combined = "\n\n".join(p for p in (self._local_rules_text, remote_rules) if p)
+        self.acp.set_rules_text(combined)
+        if hasattr(self.acp, "set_remote_rules_text"):
+            self.acp.set_remote_rules_text(remote_rules)
+
+    async def _sync_game_hub_context(
+        self,
+        *,
+        session_key: str,
+        openid: str = "",
+        group_openid: str = "",
+        room_id: str = "",
+    ) -> None:
+        client = self._ensure_game_client()
+        if client is None:
+            return
+        sig = (session_key, openid, group_openid, room_id)
+        now = time.monotonic()
+        if sig == self._last_game_ctx_synced and (now - self._last_game_ctx_ts) < 15.0:
+            return
+        try:
+            await asyncio.wait_for(
+                client.bind_context(
+                    self._game_hub_caller_id(),
+                    session_key=session_key,
+                    openid=openid,
+                    group_openid=group_openid,
+                    room_id=room_id,
+                ),
+                timeout=1.5,
+            )
+            self._last_game_ctx_synced = sig
+            self._last_game_ctx_ts = now
+        except Exception as exc:
+            logger.debug("GameHub context sync skipped: %s", exc)
+
+    async def _on_game_hub_event(self, event: dict[str, Any]) -> None:
+        kind = str(event.get("kind") or "").strip().lower()
+        ev_openid = str(event.get("qq_openid") or "").strip()
+        ev_group = str(event.get("qq_group_openid") or "").strip() or None
+        if not ev_openid and not ev_group:
+            fb_oid, fb_grp = self._resolve_active_target()
+            ev_openid = (fb_oid or "").strip()
+            ev_group = fb_grp
+
+        if kind == "progress_notify":
+            text = str(event.get("text") or "").strip()
+            if text and (ev_openid or ev_group):
+                try:
+                    await self._send_text(ev_openid, text, group_openid=ev_group)
+                except Exception as exc:
+                    logger.warning("Failed to forward GameHub progress notify: %s", exc)
+            return
+
+        if kind == "send_image":
+            img_path = str(event.get("image_path") or "").strip()
+            if img_path and Path(img_path).is_file() and (ev_openid or ev_group):
+                try:
+                    await self._send_image_file(ev_openid, img_path, group_openid=ev_group)
+                    self._turn_explicit_image_sent = True
+                except Exception as exc:
+                    logger.warning("Failed to forward GameHub image %s: %s", img_path, exc)
+            return
+
+        if kind != "task_finished":
+            return
+
+        task_dict = event.get("task") if isinstance(event.get("task"), dict) else {}
+        task_id = str(task_dict.get("task_id") or "").strip()
+        task_name = str(task_dict.get("name") or "后台游戏任务").strip()
+        status_str = str(task_dict.get("status") or "").strip().lower()
+        elapsed = float(task_dict.get("elapsed_seconds") or 0.0)
+        result_summary = str(task_dict.get("result_summary") or "").strip()
+        error_txt = str(task_dict.get("error") or "").strip()
+        settlement_path = str(event.get("settlement_screenshot_path") or "").strip()
+        awaited_by_waiter = bool(event.get("awaited_by_waiter"))
+
+        if not ev_openid and not ev_group:
+            logger.info("Remote GameHub task %s finished without QQ target; skipping callback.", task_id)
+            return
+        if awaited_by_waiter:
+            logger.info("Remote GameHub task %s was observed by task_wait; skipping reverse-wakeup.", task_id)
+            return
+        if status_str == TaskStatus.CANCELLED.value:
+            logger.info("Remote GameHub task %s was cancelled; skipping reverse-wakeup.", task_id)
+            return
+
+        room_id = str(event.get("room_id") or "").strip()
+        session_key = str(event.get("qq_session_key") or "").strip() or (
+            f"room:{room_id}" if room_id else (f"group:{ev_group}" if ev_group else ev_openid)
+        )
+
+        lock = self._lock_for(session_key)
+        async with lock:
+            count = self._auto_callback_counts.get(session_key, 0)
+            limit = max(0, int(self.config.acp_bridge.max_auto_callbacks))
+            if not self.config.acp_bridge.reverse_wakeup_enabled or count >= limit:
+                reason = "已触发连续自动回调熔断保护" if count >= limit and self.config.acp_bridge.reverse_wakeup_enabled else "反向回调已关闭"
+                summary_msg = f"📢 后台游戏任务完成（{reason}，直接汇报）：\n{result_summary or error_txt or status_str}"
+                try:
+                    await self._send_text(ev_openid, summary_msg, group_openid=ev_group)
+                    if settlement_path and Path(settlement_path).is_file():
+                        await self._send_image_file(ev_openid, settlement_path, group_openid=ev_group)
+                except Exception as exc:
+                    logger.warning("Direct fallback notification failed for GameHub task %s: %s", task_id, exc)
+                return
+
+            self._auto_callback_counts[session_key] = count + 1
+            callback_lines = [
+                "[系统后台任务完成回调]",
+                f"- 任务 ID: {task_id}",
+                f"- 任务名称: {task_name}",
+                f"- 最终状态: {status_str}（耗时 {elapsed:.1f}s）",
+                f"- 执行摘要: {result_summary or '无'}",
+            ]
+            for extra_ln in (event.get("extra_lines") or []):
+                if str(extra_ln or "").strip():
+                    callback_lines.append(str(extra_ln))
+            if error_txt:
+                callback_lines.append(f"- 异常信息: {error_txt}")
+            instructions = str(event.get("instructions") or "").strip()
+            if not instructions:
+                instructions = (
+                    "\n请你处理本次后台回调：\n"
+                    "1. 根据任务最终状态、执行摘要与异常信息，给出简洁清晰的中文汇报；\n"
+                    "2. 如果用户此前要求继续执行后续步骤或重试，可按需继续推进；\n"
+                    "3. 如需把生成的文件或图片发给用户，可调用对应的通道发送工具。"
+                )
+            callback_lines.append(f"- 当前连续自动回调次数: {count + 1}/{limit}")
+            callback_lines.append(instructions)
+            callback_prompt = "\n".join(callback_lines)
+
+            logger.info(
+                "Reverse-waking ACP for session=%s on GameHub task=%s (%s), callback=%d/%d",
+                session_key,
+                task_id,
+                status_str,
+                count + 1,
+                limit,
+            )
+            await self._execute_locked_agy_turn(
+                user_openid=ev_openid,
+                prompt=callback_prompt,
+                reply_msg_id=None,
+                is_callback=True,
+                settlement_path=settlement_path,
+                group_openid=ev_group,
+                session_key=session_key,
+            )
 
     def _is_room_lead_candidate(self, room_id: str) -> bool:
         cached = self._cached_room_lead_ids.get(room_id)
@@ -821,6 +1012,24 @@ class AcpQQBridgeService(BridgeCommandsMixin):
                     )
                     self._room_poll_tasks.append(task)
                 logger.info("RoomHub polling enabled for rooms=%s as member=%s", room_ids, my_mid)
+        g_client = self._ensure_game_client()
+        if g_client is not None:
+            try:
+                meta = await asyncio.wait_for(g_client.meta(), timeout=2.5)
+                self._apply_game_hub_meta(meta)
+            except Exception as exc:
+                logger.info("Initial GameHub /v1/meta sync deferred (will retry in poll loop): %s", exc)
+            caller_id = self._game_hub_caller_id()
+            self._game_poll_task = asyncio.create_task(
+                g_client.run_event_poll_loop(
+                    caller_id,
+                    on_event=self._on_game_hub_event,
+                    stop_event=self._shutdown_event,
+                    on_meta_update=self._apply_game_hub_meta,
+                ),
+                name=f"gamehub:poll:{caller_id}",
+            )
+            logger.info("GameHub polling enabled (%s) as caller=%s", g_client.base_url, caller_id)
         prewarm_tasks: list[asyncio.Task[None]] = []
         if self.config.acp_bridge.prewarm_on_startup:
             targets: list[str] = []
@@ -936,6 +1145,18 @@ class AcpQQBridgeService(BridgeCommandsMixin):
                 await self.room_client.close()
             except Exception as exc:
                 logger.debug("Error closing room_client: %s", exc)
+        if self._game_poll_task is not None and not self._game_poll_task.done():
+            self._game_poll_task.cancel()
+            try:
+                await self._game_poll_task
+            except (asyncio.CancelledError, Exception):
+                pass
+        self._game_poll_task = None
+        if self.game_client is not None:
+            try:
+                await self.game_client.close()
+            except Exception as exc:
+                logger.debug("Error closing game_client: %s", exc)
         await self.channel.close()
         await self.acp.shutdown()
         await self.task_manager.shutdown()
@@ -1522,6 +1743,13 @@ class AcpQQBridgeService(BridgeCommandsMixin):
             self._turn_user_images = []
             self._turn_explicit_image_sent = False
             self._active_room_jobs[job.room_id] = act_state
+            if not is_silent_election:
+                await self._sync_game_hub_context(
+                    session_key=session_key,
+                    openid=job.sender_openid or "",
+                    group_openid=target_group or "",
+                    room_id=job.room_id,
+                )
             superseded_tasks: list[asyncio.Task[Any]] = []
             try:
                 if supports_steer:
@@ -1928,6 +2156,13 @@ class AcpQQBridgeService(BridgeCommandsMixin):
         self._active_turn_group_openid = group_openid
         self._turn_user_images = []
         self._turn_explicit_image_sent = False
+        room_for_sync = sk[5:] if sk.startswith("room:") else ""
+        await self._sync_game_hub_context(
+            session_key=sk,
+            openid=user_openid,
+            group_openid=group_openid or "",
+            room_id=room_for_sync,
+        )
         seen_tools: list[str] = []
         hint_task: asyncio.Task[None] | None = None
 

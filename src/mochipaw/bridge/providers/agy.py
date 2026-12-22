@@ -77,10 +77,11 @@ class AgyProvider(BaseAcpProvider):
             cmd.append("--dangerously-skip-permissions")
         return cmd
 
-    def build_session_meta(self, persona_prompt: str) -> dict[str, Any] | None:
-        if not persona_prompt:
+    def build_session_meta(self, persona_prompt: str, *, rules_text: str = "") -> dict[str, Any] | None:
+        combined = "\n\n".join(p.strip() for p in (rules_text, persona_prompt) if p and p.strip())
+        if not combined:
             return None
-        return {"antigravity": {"systemPrompt": {"append": persona_prompt}}}
+        return {"antigravity": {"systemPrompt": {"append": combined}}}
 
     async def before_model_select(self, runner: AcpRunner, live: _LiveAcpProcess, *, sid: str) -> None:
         mode_val = (runner.config.mode or "").strip()

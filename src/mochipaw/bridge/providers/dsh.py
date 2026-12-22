@@ -87,9 +87,10 @@ class DshProvider(BaseAcpProvider):
         persona_prompt: str = "",
     ) -> list[str]:
         extra_patches: list[str] = []
-        if persona_prompt:
+        combined_sys = "\n\n".join(p.strip() for p in (runner.rules_text, persona_prompt) if p and p.strip())
+        if combined_sys:
             try:
-                extra_patches.append(_write_dsh_persona_patch(runner._sessions_path, persona_key, persona_prompt))
+                extra_patches.append(_write_dsh_persona_patch(runner._sessions_path, persona_key, combined_sys))
             except Exception as exc:
                 logger.warning("Failed to write DSH persona patch file: %s", exc)
         raw_patch = (runner.config.dsh_patch or "").strip()

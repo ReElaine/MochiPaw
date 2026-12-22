@@ -25,6 +25,7 @@ from mochipaw.core.plugin_loader import load_configured_plugins
 from mochipaw.core.registry import ToolRegistry
 from mochipaw.core.task_manager import TaskManager
 from mochipaw.mcp.server import MCPProtocolHandler, StreamableHTTPMCPServer, run_stdio_server
+from mochipaw.game_hub import GameHubHTTPServer, GameHubService
 from mochipaw.room import RoomHTTPServer, RoomHub, RoomStore
 
 logger = logging.getLogger(__name__)
@@ -104,6 +105,40 @@ async def run_mcp(
     finally:
         await task_manager.shutdown()
         await registry.shutdown_all()
+
+
+async def run_game_hub(
+    config: AppConfig,
+    *,
+    host: str | None = None,
+    port: int | None = None,
+    path: str | None = None,
+    token: str = "",
+) -> None:
+    gcfg = config.game_hub
+    listen_host = (host or gcfg.host or "127.0.0.1").strip() or "127.0.0.1"
+    listen_port = int(port if port is not None else (gcfg.port or 8780))
+    listen_path = (path or gcfg.path or "/mcp").strip() or "/mcp"
+    effective_token = (token or gcfg.token or os.environ.get("MOCHIPAW_GAME_TOKEN", "")).strip()
+
+    service = GameHubService(config=config, include_host_device=True)
+    await service.startup()
+    server = GameHubHTTPServer(
+        service,
+        host=listen_host,
+        port=listen_port,
+        path=listen_path,
+        auth_token=effective_token,
+    )
+    await server.start()
+    stop_event = asyncio.Event()
+    try:
+        await stop_event.wait()
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        pass
+    finally:
+        await server.stop()
+        await service.shutdown()
 
 
 async def run_room(
@@ -393,8 +428,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "command",
-        choices=["mcp", "acp-qq", "agy-qq", "room", "install-agy-plugin", "check"],
-        help="acp-qq (兼容别名 agy-qq): 启动常驻官方 QQ Bot + 本地 HTTP MCP + 通用 Agent 桥接 (AGY/DSH/Codex); room: 启动宿主机共享群聊 Room HTTP Hub; install-agy-plugin: 安装 AGY 插件并写入 CLI MCP 权限; mcp: 启动通用 MCP Server; check: 环境自检",
+        choices=["mcp", "acp-qq", "agy-qq", "room", "game", "install-agy-plugin", "check"],
+        help="acp-qq (兼容别名 agy-qq): 启动常驻官方 QQ Bot + 本地 HTTP MCP + 通用 Agent 桥接 (AGY/DSH/Codex); room: 启动宿主机共享群聊 Room HTTP Hub; game: 启动宿主机共享单实例游戏执行器 GameHub MCP 服务; install-agy-plugin: 安装 AGY 插件并写入 CLI MCP 权限; mcp: 启动通用 MCP Server; check: 环境自检",
     )
     parser.add_argument(
         "-c",
@@ -444,10 +479,10 @@ def main(argv: list[str] | None = None) -> int:
     if not config_path.is_file():
         if args.mock and Path("config.example.yaml").is_file():
             config_path = Path("config.example.yaml")
-        elif args.command in ("mcp", "install-agy-plugin", "room") and Path("config.example.yaml").is_file():
+        elif args.command in ("mcp", "install-agy-plugin", "room", "game") and Path("config.example.yaml").is_file():
             config_path = Path("config.example.yaml")
 
-    if args.command == "room" and not config_path.is_file():
+    if args.command in ("room", "game") and not config_path.is_file():
         config = AppConfig()
     else:
         config = load_config(config_path)
@@ -460,6 +495,9 @@ def main(argv: list[str] | None = None) -> int:
     elif args.command == "room":
         disable_windows_console_quick_edit()
         log_file = Path(config.runtime.data_dir) / "logs" / "mochipaw_room.log"
+    elif args.command == "game":
+        disable_windows_console_quick_edit()
+        log_file = Path(config.runtime.data_dir) / "logs" / "mochipaw_game.log"
     else:
         log_file = None
     _setup_logging(config.runtime.log_level, log_file=log_file)
@@ -497,6 +535,17 @@ def main(argv: list[str] | None = None) -> int:
         return asyncio.run(run_acp_qq(config, config_path=config_path))
     if args.command == "room":
         asyncio.run(run_room(config, host=args.host, port=args.port, token=args.token))
+        return 0
+    if args.command == "game":
+        asyncio.run(
+            run_game_hub(
+                config,
+                host=args.host,
+                port=args.port,
+                path=args.path if args.path != "/mcp" else None,
+                token=args.token,
+            )
+        )
         return 0
     if args.command == "mcp":
         asyncio.run(

@@ -11,9 +11,12 @@ from mochipaw.bridge.process_utils import terminate_process_tree, terminate_proc
 from mochipaw.core.task_manager import TaskRecord
 from mochipaw.core.types import ImageAttachment, SessionContext, ToolResult
 from mochipaw.games.arknights.maa_config import normalize_oper_role
+from mochipaw.games.arknights.maa_logs import parse_gui_progress_line
 from mochipaw.games.arknights.maacore import MaaEvent
 from mochipaw.games.emulator.mumu import is_windows_process_running
 from mochipaw.games.emulator.ocr import compact_ocr_payload, run_windows_ocr
+from mochipaw.games.runtime.desktop import emulator_device_lock
+from mochipaw.games.runtime.process_runner import ExternalProcessRunner
 
 if TYPE_CHECKING:
     from mochipaw.config import AppConfig
@@ -424,11 +427,13 @@ class _ArknightsMaaToolsMixin:
             await ctx.notify(msg, images=images)
             return msg
 
+        emu_lock = emulator_device_lock(self.config.emulator.mumu_index)
         rec = self.tasks.start_background_task(
             name=f"抄作业 {stage_label} (#{copilot_id})",
             runner=_runner,
             ctx=ctx,
             exclusive=True,
+            locks=[emu_lock],
             on_cancel_hook=self.maacore.stop_now,
         )
         return ToolResult(
@@ -449,11 +454,13 @@ class _ArknightsMaaToolsMixin:
         await terminate_process_tree(proc, graceful_timeout=5.0, taskkill_timeout=10.0, kill_timeout=5.0)
 
     async def _tool_run_daily(self, args: dict[str, Any], ctx: SessionContext) -> ToolResult:
-        active = self.tasks.active_task()
-        if active is not None:
+        emu_lock = emulator_device_lock(self.config.emulator.mumu_index)
+        conflict = self.tasks.check_lock_conflict([emu_lock])
+        if conflict is not None:
+            lk, active = conflict
             return ToolResult(
                 output={
-                    "error": f"当前已有运行中的后台任务 [{active.task_id}] {active.name}，请等待结束或先调用 task_manage(action='stop')。"
+                    "error": f"当前已有运行中的后台任务占用 [{lk}]：[{active.task_id}] {active.name}，请等待结束或先调用 task_manage(action='stop')。"
                 },
                 is_error=True,
             )
@@ -476,6 +483,8 @@ class _ArknightsMaaToolsMixin:
         timeout_minutes = float(args.get("timeout_minutes", 45.0) or 45.0)
         timeout_minutes = max(0.05, min(180.0, timeout_minutes))
         timeout_seconds = timeout_minutes * 60.0
+        stall_minutes = float(args.get("stall_minutes", 15.0) if args.get("stall_minutes") is not None else 15.0)
+        stall_seconds = max(0.0, min(timeout_seconds, stall_minutes * 60.0)) if stall_minutes > 0 else 0.0
 
         enabled_preview: list[str] = []
         try:
@@ -501,10 +510,12 @@ class _ArknightsMaaToolsMixin:
             t0 = time.monotonic()
             launch_dt = datetime.now()
             gui_log_path = self.maa_logs.debug_dir / "gui.log"
+            asst_log_path = self.maa_logs.debug_dir / "asst.log"
             start_offset = gui_log_path.stat().st_size if gui_log_path.is_file() else 0
 
             stopped = False
             timed_out = False
+            stalled = False
             exit_code: int | None = 0
 
             if self.config.arknights.mock_mode and self._maa_exe_command_override is None:
@@ -531,47 +542,56 @@ class _ArknightsMaaToolsMixin:
                 cmd = self._maa_exe_command_override or [str(maa_exe)]
                 cwd = str(maa_dir) if maa_dir.is_dir() else None
                 record.add_progress(f"已启动 MAA.exe: {cmd[0]}")
-                proc = await asyncio.create_subprocess_exec(*cmd, cwd=cwd)
-                proc_holder["proc"] = proc
-                record.metadata["maa_pid"] = proc.pid
 
-                wait_task = asyncio.create_task(proc.wait())
-                cancel_task = asyncio.create_task(cancel_event.wait())
+                def _on_started(proc: asyncio.subprocess.Process) -> None:
+                    proc_holder["proc"] = proc
+                    record.metadata["maa_pid"] = proc.pid
+
+                # Only enable stall detection when actual MAA.exe runs against its debug directory
+                # (avoid false positives on synthetic command overrides with tiny timeout unless explicitly requested).
+                eff_stall = stall_seconds if (self._maa_exe_command_override is None or args.get("stall_minutes") is not None) else 0.0
+                ext_runner = ExternalProcessRunner(
+                    cmd,
+                    cwd=cwd,
+                    timeout_seconds=timeout_seconds,
+                    stall_timeout_seconds=eff_stall,
+                    log_file=gui_log_path,
+                    activity_files=[gui_log_path, asst_log_path],
+                    log_tail_interval=2.0,
+                    log_line_parser=parse_gui_progress_line,
+                    on_progress=record.add_progress,
+                    on_process_started=_on_started,
+                    terminate_fn=self._terminate_process_tree,
+                )
                 try:
-                    done, pending = await asyncio.wait(
-                        {wait_task, cancel_task},
-                        timeout=timeout_seconds,
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-                    if not done:
-                        timed_out = True
-                        record.add_progress(f"MAA.exe 运行超过 {timeout_minutes:.1f} 分钟，正在超时终止")
-                        await self._terminate_process_tree(proc)
-                    elif cancel_task in done and cancel_event.is_set():
-                        stopped = True
-                        record.add_progress("收到中止指令，正在结束 MAA.exe")
-                        await self._terminate_process_tree(proc)
-                    for p in pending:
-                        p.cancel()
-                        try:
-                            await p
-                        except (asyncio.CancelledError, Exception):
-                            pass
+                    ext_res = await ext_runner.run(cancel_event=cancel_event)
                 finally:
                     proc_holder["proc"] = None
 
-                exit_code = proc.returncode
-                duration = time.monotonic() - t0
+                start_offset = ext_res.start_offset
+                stopped = ext_res.stopped
+                timed_out = ext_res.timed_out
+                stalled = ext_res.stalled
+                exit_code = ext_res.exit_code
+                duration = ext_res.duration_seconds
+                if timed_out:
+                    record.add_progress(f"MAA.exe 运行超过 {timeout_minutes:.1f} 分钟，已超时终止")
+                elif stalled:
+                    record.add_progress(f"MAA.exe 超过 {stall_minutes:.1f} 分钟无日志进展，疑似卡死已终止")
+                elif stopped:
+                    record.add_progress("收到中止指令，已结束 MAA.exe")
                 await asyncio.sleep(0.3)
                 log_summary = self.maa_logs.summarize_gui_run(since_dt=launch_dt, start_offset=start_offset)
 
             errors = list(log_summary.get("errors") or [])
             if timed_out:
                 errors.insert(0, f"MAA.exe 执行超时（超过 {timeout_minutes:.1f} 分钟已自动终止）")
+            elif stalled:
+                errors.insert(0, f"MAA.exe 超过 {stall_minutes:.1f} 分钟无日志进展，疑似卡死已自动终止")
             elif not stopped and exit_code not in (0, None):
                 errors.append(f"MAA.exe 非零退出码: {exit_code}")
 
-            maa_ok = (not stopped) and (not timed_out) and (not errors)
+            maa_ok = (not stopped) and (not timed_out) and (not stalled) and (not errors)
 
             record.metadata["daily_runner"] = "maa_exe"
             record.metadata["maa_exit_code"] = exit_code
@@ -609,6 +629,10 @@ class _ArknightsMaaToolsMixin:
                 msg = f"⚠️ MAA.exe 日常任务 [{record.task_id}] 运行超时（>{timeout_minutes:.1f} 分钟已强制终止，耗时 {duration:.1f}s）。"
                 if summary_txt:
                     msg += f"\n日志摘要：{summary_txt}"
+            elif stalled:
+                msg = f"⚠️ MAA.exe 日常任务 [{record.task_id}] 长时间无日志进展疑似卡死（>{stall_minutes:.1f} 分钟已终止，耗时 {duration:.1f}s）。"
+                if summary_txt:
+                    msg += f"\n日志摘要：{summary_txt}"
             elif maa_ok:
                 msg = f"✅ MAA.exe 日常任务 [{record.task_id}] 已完成（耗时 {duration:.1f}s）。\n{summary_txt}"
             else:
@@ -625,6 +649,7 @@ class _ArknightsMaaToolsMixin:
             runner=_runner,
             ctx=ctx,
             exclusive=True,
+            locks=[emu_lock],
             on_cancel_hook=_on_cancel,
         )
         return ToolResult(
@@ -632,18 +657,22 @@ class _ArknightsMaaToolsMixin:
                 "started": True,
                 "runner": "maa_exe",
                 "task_id": rec.task_id,
+                "resource_locks": list(rec.resource_locks),
                 "maa_exe": str(maa_exe),
                 "timeout_minutes": timeout_minutes,
                 "enabled_tasks_preview": enabled_preview,
-                "note": "已原生拉起 MAA.exe 在后台执行日常任务，退出后将自动解析 debug/gui.log 并回调汇报。",
+                "note": "已原生拉起 MAA.exe 在后台执行日常任务，运行中将实时追踪 debug/gui.log 进度，退出后自动回调汇报。",
             }
         )
 
     async def _tool_task_status(self, _args: dict[str, Any], _ctx: SessionContext) -> ToolResult:
         active = self.tasks.active_task()
+        active_list = [r.to_dict() for r in self.tasks.active_tasks()]
         return ToolResult(
             output={
                 "active_task": active.to_dict() if active else None,
+                "active_tasks": active_list,
+                "active_locks": self.tasks.active_locks(),
                 "recent_tasks": self.tasks.list_recent(limit=6),
             }
         )

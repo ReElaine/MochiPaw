@@ -268,6 +268,23 @@ class RoomConfig:
     port: int = 8770
 
 
+@dataclass
+class GameHubConfig:
+    """Shared single-instance local Game Execution MCP & control hub (mirrors RoomConfig)."""
+
+    enabled: bool = False  # Bot-side: mount & coordinate with standalone single-instance GameHub
+    url: str = "http://127.0.0.1:8780/mcp"  # Full MCP endpoint URL for bots to connect to
+    host: str = "127.0.0.1"  # Server-side listen host for `mochipaw game`
+    port: int = 8780  # Server-side listen port for `mochipaw game`
+    path: str = "/mcp"  # Server-side MCP HTTP path
+    token: str = ""  # Optional shared Bearer token (env fallback: MOCHIPAW_GAME_TOKEN)
+    server_name: str = "games"  # Mounted MCP server name in AGY / Codex / DSH (never "mochipaw")
+    caller_id: str = ""  # Bot caller identity (defaults to room.member_id or acp_bridge.backend)
+    screenshot_dir: str = ""  # Optional shared screenshot dir hint for read_file / qq_send_image permissions
+    startup_timeout_sec: int = 30
+    tool_timeout_sec: int = 180
+
+
 @dataclass(init=False)
 class AppConfig:
     qq_official: QQOfficialConfig = field(default_factory=QQOfficialConfig)
@@ -277,6 +294,7 @@ class AppConfig:
     runtime: RuntimeConfig = field(default_factory=RuntimeConfig)
     plugins: PluginsConfig = field(default_factory=PluginsConfig)
     room: RoomConfig = field(default_factory=RoomConfig)
+    game_hub: GameHubConfig = field(default_factory=GameHubConfig)
 
     def __init__(
         self,
@@ -287,6 +305,7 @@ class AppConfig:
         runtime: RuntimeConfig | None = None,
         plugins: PluginsConfig | None = None,
         room: RoomConfig | None = None,
+        game_hub: GameHubConfig | None = None,
         *,
         agy_bridge: AcpBridgeConfig | None = None,
     ) -> None:
@@ -302,6 +321,36 @@ class AppConfig:
         self.runtime = runtime if runtime is not None else RuntimeConfig()
         self.plugins = plugins if plugins is not None else PluginsConfig()
         self.room = room if room is not None else RoomConfig()
+        self.game_hub = game_hub if game_hub is not None else GameHubConfig()
+
+    def effective_game_hub_caller_id(self) -> str:
+        raw = (
+            self.game_hub.caller_id
+            or self.room.member_id
+            or self.acp_bridge.backend
+            or "bot"
+        )
+        return str(raw).strip() or "bot"
+
+    def effective_external_mcp_servers(self) -> dict[str, ExternalMCPServerConfig]:
+        """Return configured external MCP servers merged with auto-mounted GameHub when enabled."""
+        merged = dict(self.acp_bridge.external_mcp_servers or {})
+        gh = self.game_hub
+        if gh.enabled and (gh.url or "").strip():
+            srv_name = validate_mcp_server_name(gh.server_name or "games")
+            if srv_name not in merged:
+                caller_id = self.effective_game_hub_caller_id()
+                tok = (gh.token or os.environ.get("MOCHIPAW_GAME_TOKEN", "")).strip()
+                merged[srv_name] = ExternalMCPServerConfig(
+                    enabled=True,
+                    transport="http",
+                    url=gh.url.strip(),
+                    bearer_token=tok,
+                    headers={"X-MochiPaw-Caller": caller_id},
+                    startup_timeout_sec=max(1, int(gh.startup_timeout_sec or 30)),
+                    tool_timeout_sec=max(5, int(gh.tool_timeout_sec or 180)),
+                )
+        return merged
 
     @property
     def agy_bridge(self) -> AcpBridgeConfig:
@@ -617,6 +666,18 @@ def load_config(
             raise ValueError(f"room.discussion_member_timeout_seconds must be >= 0, got {d_to!r}.")
         room_raw["discussion_member_timeout_seconds"] = d_to
 
+    game_hub_raw = dict(expanded.get("game_hub") or {})
+    if "enabled" in game_hub_raw and game_hub_raw["enabled"] is not None:
+        game_hub_raw["enabled"] = _parse_bool(game_hub_raw["enabled"])
+    for str_key in ("url", "host", "path", "token", "server_name", "caller_id", "screenshot_dir"):
+        if str_key in game_hub_raw and game_hub_raw[str_key] is not None:
+            game_hub_raw[str_key] = str(game_hub_raw[str_key]).strip()
+    if "server_name" in game_hub_raw and game_hub_raw["server_name"]:
+        game_hub_raw["server_name"] = validate_mcp_server_name(game_hub_raw["server_name"])
+    for int_key in ("port", "startup_timeout_sec", "tool_timeout_sec"):
+        if int_key in game_hub_raw and game_hub_raw[int_key] is not None:
+            game_hub_raw[int_key] = int(game_hub_raw[int_key])
+
     cfg = AppConfig(
         qq_official=_construct(QQOfficialConfig, qq_raw),
         acp_bridge=_construct(AcpBridgeConfig, bridge_raw),
@@ -625,5 +686,6 @@ def load_config(
         runtime=_construct(RuntimeConfig, runtime_raw),
         plugins=_construct(PluginsConfig, plugins_raw),
         room=_construct(RoomConfig, room_raw),
+        game_hub=_construct(GameHubConfig, game_hub_raw),
     )
     return cfg

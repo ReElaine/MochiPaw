@@ -41,16 +41,36 @@ def _load_plugin_from_spec(spec: str, config: AppConfig, task_manager: TaskManag
     return instance
 
 
-def load_configured_plugins(config: AppConfig, task_manager: TaskManager) -> list[MochiPlugin]:
+def load_configured_plugins(
+    config: AppConfig,
+    task_manager: TaskManager,
+    *,
+    include_host_device: bool = False,
+) -> list[MochiPlugin]:
     """Instantiate enabled built-in and dynamically configured plugins lazily."""
     disabled = {name.strip().lower() for name in (config.plugins.disabled or []) if str(name).strip()}
     loaded: list[MochiPlugin] = []
     seen_names: set[str] = set()
+    host_device: Any = None
+
+    if include_host_device and "host_device" not in disabled:
+        from mochipaw.games.runtime.device_plugin import HostDevicePlugin
+
+        host_device = HostDevicePlugin(config=config, task_manager=task_manager)
+        host_device.ensure_directories()
+        loaded.append(host_device)
+        seen_names.add(host_device.name.strip().lower())
 
     if config.arknights.enabled and "arknights" not in disabled:
         from mochipaw.games.arknights.plugin import ArknightsPlugin
 
-        plugin = ArknightsPlugin(config=config, task_manager=task_manager)
+        plugin = ArknightsPlugin(
+            config=config,
+            task_manager=task_manager,
+            adb=host_device.adb if host_device is not None else None,
+            mumu=host_device.mumu if host_device is not None else None,
+            register_device_tools=host_device is None,
+        )
         plugin.ensure_directories()
         loaded.append(plugin)
         seen_names.add(plugin.name.strip().lower())

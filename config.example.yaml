@@ -264,3 +264,23 @@ room:
   data_dir: "data\\rooms"
   host: "127.0.0.1"
   port: 8770
+
+# 可选：宿主机共享单实例游戏执行器 MCP 服务（先另起一个 `mochipaw game` 进程，多只 Bot 统一挂载并共享资源互斥锁）
+game_hub:
+  enabled: false
+  # GameHub Streamable HTTP MCP 地址（控制/轮询接口自动推导为同源 http://127.0.0.1:8780）
+  url: "http://127.0.0.1:8780/mcp"
+  # 可选共享 Bearer 鉴权 Token（也可通过环境变量 MOCHIPAW_GAME_TOKEN 注入）
+  token: "${MOCHIPAW_GAME_TOKEN:-}"
+  # 自动挂载到 AGY / Codex / DSH 的 MCP Server 名称（默认 games，避免与内置 mochipaw 重名）
+  server_name: "games"
+  # 本 Bot 的调用者标识（留空自动取 room.member_id 或 acp_bridge.backend，用于精准反向唤醒与进度回调）
+  caller_id: ""
+  # 可选：GameHub 共享截图目录（用于 AGY 离线预放行 read_file 与 qq_send_image；在线时也会自动从 /v1/meta 同步）
+  screenshot_dir: "data\\services\\games\\screenshots"
+  startup_timeout_sec: 30
+  tool_timeout_sec: 180
+  # 以下三项仅在运行 `mochipaw game` 服务端进程时生效
+  host: "127.0.0.1"
+  port: 8780
+  path: "/mcp"
