@@ -269,6 +269,13 @@ class GameHubService:
         }
 
 
+    def find_restart_blocker(self) -> str | None:
+        active = self.task_manager.active_tasks()
+        if active:
+            return f"游戏后台任务正在运行：[{active[0].task_id}] {active[0].name}"
+        return self.registry.find_restart_blocker()
+
+
 class GameHubHTTPServer(StreamableHTTPMCPServer):
     """Single-instance HTTP server combining Streamable HTTP MCP (`/mcp`) + GameHub control & event endpoints."""
 
@@ -280,8 +287,13 @@ class GameHubHTTPServer(StreamableHTTPMCPServer):
         port: int = 8780,
         path: str = "/mcp",
         auth_token: str = "",
+        on_restart_requested: Callable[[], None] | None = None,
+        startup_commit: str = "",
     ) -> None:
         self.service = service
+        self._on_restart_requested = on_restart_requested
+        self.startup_commit = (startup_commit or "").strip()
+        self.restart_requested: bool = False
         super().__init__(
             handler=service.mcp_handler,
             host=host,
@@ -296,6 +308,8 @@ class GameHubHTTPServer(StreamableHTTPMCPServer):
             "server": "mochipaw-game-hub",
             "plugins": [p.name for p in self.service.registry.plugins],
             "active_tasks": len(self.service.task_manager.active_tasks()),
+            "commit": self.startup_commit,
+            "restart_supported": self._on_restart_requested is not None,
         }
 
     def _build_mcp_request_hooks(
@@ -376,5 +390,34 @@ class GameHubHTTPServer(StreamableHTTPMCPServer):
                 )
             ok, msg = await self.service.task_manager.cancel_task(None)
             return 200, "OK", self._json_bytes({"ok": True, "stopped": ok, "stopped_count": 1 if ok else 0, "message": msg})
+
+        if req_path == "/v1/admin/restart":
+            if method != "POST":
+                return 405, "Method Not Allowed", self._json_bytes({"ok": False, "error": "use POST"})
+            try:
+                body = json.loads(body_bytes.decode("utf-8", errors="replace") or "{}")
+            except json.JSONDecodeError as exc:
+                return 400, "Bad Request", self._json_bytes({"ok": False, "error": f"invalid json: {exc}"})
+            if not isinstance(body, dict):
+                body = {}
+            if self._on_restart_requested is None:
+                return 501, "Not Implemented", self._json_bytes({"ok": False, "error": "restart not enabled"})
+            force = bool(body.get("force", False))
+            if not force:
+                blocker = self.service.find_restart_blocker()
+                if blocker:
+                    return 409, "Conflict", self._json_bytes({"ok": False, "blocked": True, "reason": blocker})
+            if not self.restart_requested:
+                self.restart_requested = True
+                cb = self._on_restart_requested
+                asyncio.get_running_loop().call_later(0.15, cb)
+            return 200, "OK", self._json_bytes(
+                {
+                    "ok": True,
+                    "restarting": True,
+                    "commit": self.startup_commit,
+                    "message": "GameHub 正在优雅重启",
+                }
+            )
 
         return None

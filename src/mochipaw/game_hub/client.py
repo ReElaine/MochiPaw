@@ -51,6 +51,23 @@ class GameHubClient:
         resp.raise_for_status()
         return resp.json()
 
+    async def restart(self, *, force: bool = False) -> dict[str, Any]:
+        """Request graceful restart of GameHub via authenticated admin endpoint."""
+        resp = await self._client().post(
+            "/v1/admin/restart",
+            json={"force": bool(force)},
+            timeout=5.0,
+        )
+        if resp.status_code in (200, 409, 501):
+            try:
+                data = resp.json()
+                if isinstance(data, dict):
+                    return data
+            except Exception:
+                pass
+        resp.raise_for_status()
+        return resp.json()
+
     async def meta(self) -> dict[str, Any]:
         resp = await self._client().get("/v1/meta", timeout=8.0)
         resp.raise_for_status()

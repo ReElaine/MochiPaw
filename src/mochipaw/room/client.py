@@ -51,6 +51,23 @@ class RoomClient:
         resp.raise_for_status()
         return resp.json()
 
+    async def restart(self, *, force: bool = False) -> dict[str, Any]:
+        """Request graceful restart of RoomHub via authenticated admin endpoint."""
+        resp = await self._client().post(
+            "/v1/admin/restart",
+            json={"force": bool(force)},
+            timeout=5.0,
+        )
+        if resp.status_code in (200, 409, 501):
+            try:
+                data = resp.json()
+                if isinstance(data, dict):
+                    return data
+            except Exception:
+                pass
+        resp.raise_for_status()
+        return resp.json()
+
     async def register(self, room_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         resp = await self._client().post(f"{self._room_base(room_id)}/register", json=payload, timeout=15.0)
         resp.raise_for_status()

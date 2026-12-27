@@ -4268,6 +4268,20 @@ class RoomHub:
         }
 
 
+    def find_restart_blocker(self) -> str | None:
+        """Return a human-readable reason if any room has in-flight/queued jobs or an active election."""
+        for rid, state in self._rooms.items():
+            if state.active_jobs:
+                return f"房间 {rid} 有 {len(state.active_jobs)} 个进行中的群聊任务"
+            pending = sum(len(q) for q in state.pending_jobs.values())
+            if pending > 0:
+                return f"房间 {rid} 有 {pending} 条待派发群聊任务"
+            el = state.active_election
+            if el is not None and el.phase in ("speech", "vote"):
+                return f"房间 {rid} 正在进行主控选举"
+        return None
+
+
 class RoomHTTPServer:
     """Pure-asyncio HTTP server exposing `RoomHub` (long-polling, zero extra dependencies)."""
 
@@ -4278,11 +4292,16 @@ class RoomHTTPServer:
         host: str = "127.0.0.1",
         port: int = 8770,
         auth_token: str = "",
+        on_restart_requested: Callable[[], None] | None = None,
+        startup_commit: str = "",
     ) -> None:
         self.hub = hub
         self.host = host
         self.port = int(port)
         self.auth_token = (auth_token or "").strip()
+        self._on_restart_requested = on_restart_requested
+        self.startup_commit = (startup_commit or "").strip()
+        self.restart_requested: bool = False
         self._server: asyncio.AbstractServer | None = None
         self.bound_port: int = self.port
         self._client_writers: set[asyncio.StreamWriter] = set()
@@ -4393,12 +4412,71 @@ class RoomHTTPServer:
                     writer,
                     200,
                     "OK",
-                    {"status": "ok", "service": "mochipaw-room", "rooms": self.hub.store.list_rooms()},
+                    {
+                        "status": "ok",
+                        "service": "mochipaw-room",
+                        "rooms": self.hub.store.list_rooms(),
+                        "commit": self.startup_commit,
+                        "restart_supported": self._on_restart_requested is not None,
+                    },
                 )
                 return
 
             if not self._is_authorized(headers):
                 await self._send_json(writer, 401, "Unauthorized", {"error": "invalid bearer token"})
+                return
+
+            if req_path == "/v1/admin/restart":
+                if method != "POST":
+                    await self._send_json(writer, 405, "Method Not Allowed", {"error": "use POST"})
+                    return
+                try:
+                    content_len = int(headers.get("content-length", "0"))
+                except ValueError:
+                    await self._send_json(writer, 400, "Bad Request", {"error": "invalid content-length"})
+                    return
+                if content_len < 0 or content_len > _MAX_HTTP_BODY_BYTES:
+                    await self._send_json(writer, 413, "Payload Too Large", {"error": "payload too large"})
+                    return
+                raw_body = await asyncio.wait_for(reader.readexactly(content_len), timeout=15.0) if content_len > 0 else b""
+                body_obj_r: dict[str, Any] = {}
+                if raw_body:
+                    try:
+                        loaded_r = json.loads(raw_body.decode("utf-8"))
+                        if isinstance(loaded_r, dict):
+                            body_obj_r = loaded_r
+                    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                        await self._send_json(writer, 400, "Bad Request", {"error": f"invalid json: {exc}"})
+                        return
+                if self._on_restart_requested is None:
+                    await self._send_json(writer, 501, "Not Implemented", {"ok": False, "error": "restart not enabled"})
+                    return
+                force = bool(body_obj_r.get("force", False))
+                if not force:
+                    blocker = self.hub.find_restart_blocker()
+                    if blocker:
+                        await self._send_json(
+                            writer,
+                            409,
+                            "Conflict",
+                            {"ok": False, "blocked": True, "reason": blocker},
+                        )
+                        return
+                if not self.restart_requested:
+                    self.restart_requested = True
+                    cb = self._on_restart_requested
+                    asyncio.get_running_loop().call_later(0.15, cb)
+                await self._send_json(
+                    writer,
+                    200,
+                    "OK",
+                    {
+                        "ok": True,
+                        "restarting": True,
+                        "commit": self.startup_commit,
+                        "message": "RoomHub 正在优雅重启",
+                    },
+                )
                 return
 
             match = _ROOM_ROUTE_RE.fullmatch(req_path)

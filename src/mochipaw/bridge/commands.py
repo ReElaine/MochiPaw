@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
+logger = logging.getLogger(__name__)
 
 from mochipaw import __version__
 from mochipaw.bot.qq_official import OfficialQQMessage
@@ -187,6 +190,75 @@ class BridgeCommandsMixin:
             return f"后台任务正在运行：[{active.task_id}] {active.name} ({active.status.value})"
         return self.registry.find_restart_blocker()
 
+    async def _check_remote_restart_blockers(self) -> str | None:
+        g_client = self._ensure_game_client() if hasattr(self, "_ensure_game_client") else None  # type: ignore[attr-defined]
+        if g_client is not None:
+            try:
+                gst = await asyncio.wait_for(g_client.status(), timeout=2.5)
+                g_active = gst.get("active_tasks") or []
+                if g_active:
+                    first = g_active[0]
+                    return f"共享游戏执行器有运行中任务：[{first.get('task_id')}] {first.get('name')}"
+                blockers = gst.get("restart_blockers") or []
+                if blockers:
+                    return f"共享游戏执行器占用中：{blockers[0]}"
+            except Exception as exc:
+                logger.debug("GameHub blocker precheck skipped (%s): %s", type(exc).__name__, exc)
+        return None
+
+    async def _coordinate_hub_restarts(
+        self,
+        *,
+        force: bool,
+        only_if_stale_commit: str = "",
+    ) -> list[str]:
+        """Coordinate graceful restarts for connected GameHub / RoomHub and return honest per-service notes."""
+        notes: list[str] = []
+        g_client = self._ensure_game_client() if hasattr(self, "_ensure_game_client") else None  # type: ignore[attr-defined]
+        if g_client is not None:
+            should_restart = True
+            if only_if_stale_commit:
+                try:
+                    hz = await asyncio.wait_for(g_client.healthz(), timeout=2.5)
+                    h_commit = str(hz.get("commit") or "").strip()
+                    should_restart = bool(h_commit and h_commit != only_if_stale_commit)
+                except Exception:
+                    should_restart = False
+            if should_restart:
+                try:
+                    res = await asyncio.wait_for(g_client.restart(force=force), timeout=5.0)
+                    if res.get("ok"):
+                        notes.append("GameHub：✅ 已同步触发重启")
+                    elif res.get("blocked"):
+                        notes.append(f"GameHub：⚠️ 暂未重启（{res.get('reason') or '有活动任务'}）")
+                    else:
+                        notes.append(f"GameHub：⚠️ 未重启（{res.get('error') or '不支持远程重启'}）")
+                except Exception as exc:
+                    notes.append(f"GameHub：⚠️ 重启请求失败（{type(exc).__name__}）")
+
+        r_client = self._ensure_room_client() if (self.config.room.enabled and hasattr(self, "_ensure_room_client")) else None  # type: ignore[attr-defined]
+        if r_client is not None:
+            should_restart = True
+            if only_if_stale_commit:
+                try:
+                    hz = await asyncio.wait_for(r_client.healthz(), timeout=2.5)
+                    h_commit = str(hz.get("commit") or "").strip()
+                    should_restart = bool(h_commit and h_commit != only_if_stale_commit)
+                except Exception:
+                    should_restart = False
+            if should_restart:
+                try:
+                    res = await asyncio.wait_for(r_client.restart(force=force), timeout=5.0)
+                    if res.get("ok"):
+                        notes.append("RoomHub：✅ 已同步触发重启")
+                    elif res.get("blocked"):
+                        notes.append(f"RoomHub：⚠️ 暂未重启（{res.get('reason') or '有进行中的群聊任务'}）")
+                    else:
+                        notes.append(f"RoomHub：⚠️ 未重启（{res.get('error') or '不支持远程重启'}）")
+                except Exception as exc:
+                    notes.append(f"RoomHub：⚠️ 重启请求失败（{type(exc).__name__}）")
+        return notes
+
     async def _handle_restart_command(self, msg: OfficialQQMessage, arg: str) -> str:
         if not self._is_admin_for_message(msg):
             return self._admin_denied_for_message(msg, "/restart")
@@ -199,7 +271,7 @@ class BridgeCommandsMixin:
                 return "⏳ 服务正在重启中，请勿重复触发，就绪后会自动通知你。"
 
             if not force:
-                blocker = self._check_restart_blockers()
+                blocker = self._check_restart_blockers() or await self._check_remote_restart_blockers()
                 if blocker:
                     return (
                         f"⚠️ 当前有任务未完成（{blocker}），已取消本次重启以防中断。\n"
@@ -383,7 +455,7 @@ class BridgeCommandsMixin:
                 return "⏳ 服务正在更新/重启中，请勿重复触发，就绪后会自动通知你。"
 
             if not force:
-                blocker = self._check_restart_blockers()
+                blocker = self._check_restart_blockers() or await self._check_remote_restart_blockers()
                 if blocker:
                     return (
                         f"⚠️ 当前有任务未完成（{blocker}），已暂停热更新以防中断。\n"
@@ -412,11 +484,25 @@ class BridgeCommandsMixin:
                 self._restart_in_progress = False
                 return f"❌ 拉取更新失败，已中止更新（未覆盖本地文件）：\n{res.error_output[:1200]}"
 
-            if not res.updated:
+            startup_commit = str(getattr(self, "_startup_commit", "") or "").strip()
+            disk_commit = str(res.new_commit or "").strip()
+            stale_self = bool(startup_commit and disk_commit and startup_commit != disk_commit)
+
+            if not res.updated and not stale_self:
+                stale_hub_notes = await self._coordinate_hub_restarts(
+                    force=force,
+                    only_if_stale_commit=disk_commit,
+                )
                 self._restart_in_progress = False
-                shown = res.new_oneline or res.new_commit or "unknown"
+                shown = res.new_oneline or disk_commit or "unknown"
+                if stale_hub_notes:
+                    return (
+                        f"✅ 本实例已在最新版本 {shown}，已为版本落后的共享服务同步触发重启：\n"
+                        + "\n".join(f"• {n}" for n in stale_hub_notes)
+                    )
                 return f"✅ 当前已是最新版本 {shown}，无需重启。"
 
+            effective_old = (res.old_commit if res.updated else startup_commit) or res.old_commit
             plugin_synced = False
             plugin_note = ""
             if self._plugin_sync_override is not None or self.acp.requires_plugin_sync:
@@ -448,17 +534,20 @@ class BridgeCommandsMixin:
                 except Exception as exc:
                     deps_note = f"依赖清单有变更，自动同步失败：{exc}"
 
+            peer_notes = await self._coordinate_hub_restarts(force=force)
+
             save_restart_notice(
                 self.config.runtime.effective_state_dir(),
                 RestartNotice(
                     trigger="update",
                     openid=msg.user_openid,
                     group_openid=msg.group_openid,
-                    prev_commit=res.old_commit,
-                    target_commit=res.new_commit,
+                    prev_commit=effective_old,
+                    target_commit=disk_commit,
                     commits_summary=res.commits_summary,
                     plugin_synced=plugin_synced,
                     deps_note=deps_note,
+                    peer_notes=peer_notes,
                     force=force,
                     requested_at=time.time(),
                 ),
@@ -466,14 +555,21 @@ class BridgeCommandsMixin:
             self.cancel_pending_auto_compact()
             self._pending_restart_trigger = True
 
-            reply_lines = [f"⬆️ 已拉取最新代码（{res.old_commit} → {res.new_commit}）："]
+            if res.updated:
+                reply_lines = [f"⬆️ 已拉取最新代码（{effective_old} → {disk_commit}）："]
+            else:
+                reply_lines = [f"🔄 检测到本地代码已更新（运行中 {effective_old} → 磁盘 {disk_commit}），准备重启加载新版本："]
             if res.commits_summary:
                 reply_lines.append(res.commits_summary[:600])
             if plugin_note:
                 reply_lines.append(plugin_note)
             if deps_note:
                 reply_lines.append(f"📦 {deps_note}")
-            reply_lines.append("🔄 正在重启服务以生效，就绪后会自动通知你，请稍候…")
+            for pn in peer_notes:
+                reply_lines.append(f"• {pn}")
+            if self.config.room.enabled:
+                reply_lines.append("💡 如还有其他共享本仓库的兄弟 Bot，请分别发送 /update 同步重启。")
+            reply_lines.append("🔄 正在重启本服务以生效，就绪后会自动通知你，请稍候…")
             return "\n".join(reply_lines)
 
     async def _handle_autocompact_command(self, openid: str, arg: str) -> str:
@@ -1146,14 +1242,18 @@ class BridgeCommandsMixin:
             stopped_task, task_msg = await self.task_manager.cancel_task()
             self._auto_callback_counts[sk] = 0
             game_stopped_msg = ""
+            stop_warnings: list[str] = []
             g_client = self._ensure_game_client() if hasattr(self, "_ensure_game_client") else None  # type: ignore[attr-defined]
             if g_client is not None:
                 try:
                     gres = await g_client.stop_tasks(stop_all=True)
                     if gres.get("stopped"):
                         game_stopped_msg = str(gres.get("message") or "已中止共享游戏执行器后台任务。").strip()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.warning("GameHub /v1/tasks/stop failed during /stop: %s", exc)
+                    stop_warnings.append(
+                        f"⚠️ 共享游戏执行器未响应（{type(exc).__name__}），无法确认远程挂机任务是否已停止。"
+                    )
             room_dropped = 0
             room_aborted = 0
             room_election_cancelled = False
@@ -1166,8 +1266,11 @@ class BridgeCommandsMixin:
                         room_aborted = int(ctrl.get("aborted_jobs") or 0)
                         if ctrl.get("election_cancelled"):
                             room_election_cancelled = True
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.warning("RoomHub stop control failed during /stop (room=%s): %s", rid, exc)
+                        stop_warnings.append(
+                            f"⚠️ 共享房间服务未响应（{type(exc).__name__}），无法确认群聊队列是否已清空。"
+                        )
             parts_msg = []
             if stopped_task:
                 parts_msg.append(task_msg)
@@ -1181,9 +1284,13 @@ class BridgeCommandsMixin:
                 parts_msg.append(f"已清空共享房间 {room_dropped} 条待派发任务。")
             if room_election_cancelled:
                 parts_msg.append("已取消正在进行的后台主控选举。")
-            if not parts_msg:
+            if not parts_msg and not stop_warnings:
                 parts_msg.append("当前没有正在运行的后台任务或推理轮次。")
-            return "⏹️ " + " ".join(parts_msg)
+            lines_stop: list[str] = []
+            if parts_msg:
+                lines_stop.append("⏹️ " + " ".join(parts_msg))
+            lines_stop.extend(stop_warnings)
+            return "\n".join(lines_stop)
         if head in ("/new", "/reset", "新对话"):
             self.cancel_pending_auto_compact(sk)
             await self.acp.reset(sk)

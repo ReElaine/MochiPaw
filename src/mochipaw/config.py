@@ -391,10 +391,17 @@ def load_config(
     dotenv_path: Path | str | None = ".env",
 ) -> AppConfig:
     """Load YAML configuration with ${ENV_VAR} expansion."""
+    path = Path(config_path)
     if dotenv_path is not None:
         load_dotenv(dotenv_path)
+        if str(dotenv_path) == ".env":
+            sibling_env = path.parent / ".env"
+            try:
+                if sibling_env.is_file() and sibling_env.resolve() != Path(".env").resolve():
+                    load_dotenv(sibling_env)
+            except OSError:
+                pass
 
-    path = Path(config_path)
     if not path.is_file():
         raise FileNotFoundError(
             f"Configuration file not found: {path}. Copy config.example.yaml to config.yaml first."

@@ -149,6 +149,8 @@ class AcpQQBridgeService(BridgeCommandsMixin):
         self.config.ensure_directories()
         self._config_path = Path(config_path)
         self._repo_dir = Path(repo_dir).resolve() if repo_dir is not None else find_git_repo_root(config.acp_bridge.workdir or Path.cwd())
+        _head_short, _ = get_git_head_info(self._repo_dir)
+        self._startup_commit: str = "" if (not _head_short or _head_short == "unknown") else _head_short
         self._on_restart_requested = on_restart_requested
         self._git_pull_override = git_pull_override
         self._plugin_sync_override = plugin_sync_override
@@ -1085,6 +1087,8 @@ class AcpQQBridgeService(BridgeCommandsMixin):
                 lines.append("• AGY 插件与规则已同步生效")
             if notice.deps_note:
                 lines.append(f"• 依赖提示：{notice.deps_note}")
+            for pn in notice.peer_notes:
+                lines.append(f"• {pn}")
             await self._send_text(notice.openid, "\n".join(lines), group_openid=notice.group_openid)
         except Exception as exc:
             target = f"group:{notice.group_openid}" if notice.group_openid else notice.openid

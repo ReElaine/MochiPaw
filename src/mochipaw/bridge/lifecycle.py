@@ -38,6 +38,7 @@ class RestartNotice:
     commits_summary: str = ""
     plugin_synced: bool = False
     deps_note: str = ""
+    peer_notes: list[str] = field(default_factory=list)
     force: bool = False
     requested_at: float = field(default_factory=time.time)
 
@@ -46,6 +47,8 @@ class RestartNotice:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> RestartNotice:
+        raw_peers = data.get("peer_notes")
+        peer_notes = [str(x).strip() for x in raw_peers if str(x).strip()] if isinstance(raw_peers, list) else []
         return cls(
             trigger=str(data.get("trigger") or "restart"),
             openid=str(data.get("openid") or ""),
@@ -57,6 +60,7 @@ class RestartNotice:
             commits_summary=str(data.get("commits_summary") or ""),
             plugin_synced=bool(data.get("plugin_synced", False)),
             deps_note=str(data.get("deps_note") or ""),
+            peer_notes=peer_notes,
             force=bool(data.get("force", False)),
             requested_at=float(data.get("requested_at") or time.time()),
         )

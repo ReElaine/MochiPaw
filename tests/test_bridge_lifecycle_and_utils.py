@@ -281,6 +281,7 @@ class BridgeLifecycleAndUtilsTests(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(svc.restart_requested)
 
                     await svc.task_manager.cancel_task()
+                    svc._startup_commit = "aaaa111"
                     before_upd_idx = len(platform.sent_messages)
 
                     await platform.push_c2c_event("m_upd_same", "OPENID_ADMIN", "/update", seq=3)
