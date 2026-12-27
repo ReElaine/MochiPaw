@@ -262,19 +262,23 @@ runtime:
                 self.assertEqual(len(wait_img_resp["result"]["content"]), 2)
                 self.assertEqual(wait_img_resp["result"]["content"][1]["type"], "image")
 
-                # 7. tools/call emulator_control(status/start/stop) includes system_time & schedule countdown in 1 call
+                # 7. tools/call emulator_control(status/start/stop) includes system_time (and optional schedule countdown)
                 emu_resp = await rpc(
                     {
                         "jsonrpc": "2.0",
                         "id": 7,
                         "method": "tools/call",
-                        "params": {"name": "emulator_control", "arguments": {"action": "status"}},
+                        "params": {
+                            "name": "emulator_control",
+                            "arguments": {"action": "status", "scheduled_task_name": "MockDailyTask"},
+                        },
                     }
                 )
                 emu_data = json.loads(emu_resp["result"]["content"][0]["text"])
                 self.assertIn("system_time", emu_data)
                 self.assertIn("local_iso", emu_data["system_time"])
                 self.assertTrue(emu_data["system_time"]["scheduled_task"]["exists"])
+                self.assertEqual(emu_data["system_time"]["scheduled_task"]["task_name"], "MockDailyTask")
 
                 emu_stop = await rpc(
                     {

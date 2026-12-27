@@ -6,7 +6,7 @@ from mochipaw.core.registry import ToolSpec
 
 ARKNIGHTS_SYSTEM_PROMPT = """【明日方舟（MAA + ADB + PRTS + 干员培养）操作指南】
 1. 动手前 1 步查全貌：
-   - 调用 `emulator_control(action="status")` 一次即可同时拿到 MuMu 12 / ADB / 前台包名 / 桌面版 `MAA.exe` 占用状态，以及宿主机当前时间与 Windows 计划任务「定时启动MAA」倒计时；若临近定时触发（如不足 5 分钟），先避让日常跑完再开活动作业；模拟器未开时调 `emulator_control(action="start")`，结束可按需 `action="stop"`。
+   - 调用 `emulator_control(action="status")` 一次即可同时拿到 MuMu 12 / ADB / 前台包名 / 桌面版 `MAA.exe` 占用状态，以及宿主机当前时间（若配置了 `arknights.scheduled_task_name` 还会附带对应 Windows 计划任务倒计时）；若临近定时触发（如不足 5 分钟），先避让日常跑完再开活动作业；模拟器未开时调 `emulator_control(action="start")`，结束可按需 `action="stop"`。
 2. OCR 优先导航 + 按需看图（避免上下文被旧截图撑爆）：
    - `screen_capture` 与 `screen_act` 默认**只返回紧凑 OCR 文字与 0~1000 中心坐标，不回传图片给 AI**；绝大多数界面跳转与按钮点击直接基于 OCR 文字坐标即可完成；
    - 凡是带有明确文字的按钮（如“开始行动”、“终端”、“确认”、“DS-1”、“跳过”），**优先直接调用 `screen_act(action="tap_text", text=...)`**；无文字点选/滑动/按键分别用 `action="tap" | "swipe" | "key"`；
@@ -33,7 +33,7 @@ def build_arknights_tool_specs(plugin: Any, *, include_device_tools: bool = True
         # --- Emulator & System Schedule (1 consolidated tool) ---
         ToolSpec(
             name="emulator_control",
-            description="统一查询与控制 MuMu 12 模拟器：action='status'（默认只读，一次返回模拟器/ADB/前台应用/MAA.exe 占用状态，并同步返回本机精确时间与 Windows 计划任务「定时启动MAA」倒计时）；action='start' 拉起模拟器与游戏并等 ADB 就绪；action='stop' 安全关闭模拟器。",
+            description="统一查询与控制 MuMu 12 模拟器：action='status'（默认只读，一次返回模拟器/ADB/前台应用/MAA.exe 占用状态，并同步返回本机精确时间与可选 Windows 计划任务倒计时）；action='start' 拉起模拟器与游戏并等 ADB 就绪；action='stop' 安全关闭模拟器。",
             parameters={
                 "type": "object",
                 "properties": {
@@ -52,7 +52,7 @@ def build_arknights_tool_specs(plugin: Any, *, include_device_tools: bool = True
                     },
                     "scheduled_task_name": {
                         "type": "string",
-                        "description": "action='status' 时一并查询的 Windows 计划任务名（默认 '定时启动MAA'；传空字符串跳过计划任务查询）。",
+                        "description": "action='status' 时可选查询的 Windows 计划任务名（默认使用 arknights.scheduled_task_name 配置；未配置或传空字符串则跳过）。",
                     },
                     "force": {
                         "type": "boolean",

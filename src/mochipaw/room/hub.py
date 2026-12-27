@@ -4048,7 +4048,7 @@ class RoomHub:
         if act == "set_lead":
             clean_target = (target or "").strip()
             if not clean_target:
-                return {"ok": False, "room_id": rid, "message": "⚠️ 请指定要任命的成员名字或 ID（例如 /room lead 大肥鱼）。"}
+                return {"ok": False, "room_id": rid, "message": "⚠️ 请指定要任命的成员名字或 ID（例如 /room lead Gemini）。"}
             matched = match_member_by_name(clean_target, list(state.members.values()))
             if matched is None:
                 avail = "、".join(m.display_name for m in state.members.values()) or "无"
@@ -4309,6 +4309,13 @@ class RoomHTTPServer:
 
             self._election_ticker_task = asyncio.create_task(_ticker(), name="room:election_ticker")
         logger.info("MochiPaw Room HTTP Hub listening on http://%s:%d", self.host, self.bound_port)
+        if not self.auth_token:
+            logger.warning(
+                "Room HTTP Hub on http://%s:%d has no Bearer token configured; cross-origin browser requests are blocked, "
+                "but configuring room.token is strongly recommended.",
+                self.host,
+                self.bound_port,
+            )
 
     async def stop(self) -> None:
         self.hub.shutdown()
@@ -4339,9 +4346,7 @@ class RoomHTTPServer:
             f"HTTP/1.1 {status} {reason}\r\n"
             "Content-Type: application/json; charset=utf-8\r\n"
             f"Content-Length: {len(body)}\r\n"
-            "Access-Control-Allow-Origin: *\r\n"
-            "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
-            "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+            "X-Content-Type-Options: nosniff\r\n"
             "Connection: close\r\n\r\n"
         ).encode("ascii")
         writer.write(head + body)
@@ -4375,15 +4380,12 @@ class RoomHTTPServer:
                     k, v = line.split(":", 1)
                     headers[k.strip().lower()] = v.strip()
 
+            if headers.get("origin"):
+                await self._send_json(writer, 403, "Forbidden", {"error": "cross-origin requests are forbidden"})
+                return
+
             if method == "OPTIONS":
-                writer.write(
-                    b"HTTP/1.1 204 No Content\r\n"
-                    b"Access-Control-Allow-Origin: *\r\n"
-                    b"Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
-                    b"Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-                    b"Content-Length: 0\r\nConnection: close\r\n\r\n"
-                )
-                await writer.drain()
+                await self._send_json(writer, 405, "Method Not Allowed", {"error": "OPTIONS not supported"})
                 return
 
             if req_path == "/healthz" and method == "GET":

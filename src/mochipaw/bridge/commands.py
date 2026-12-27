@@ -925,7 +925,7 @@ class BridgeCommandsMixin:
                 return self._admin_denied_for_message(msg, "/room lead")
             target_raw = " ".join(parts[1:]).strip()
             if not target_raw:
-                return "⚠️ 用法：/room lead <成员名字或ID>（例如 /room lead 大肥鱼）"
+                return "⚠️ 用法：/room lead <成员名字或ID>（例如 /room lead Gemini）"
             try:
                 res = await client.control(
                     room_id,

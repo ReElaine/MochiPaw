@@ -107,11 +107,13 @@ class HostDevicePlugin(MochiPlugin):
         return ToolResult(output={"error": f"不支持的 emulator_control action: {action}（可选 status/start/stop）"}, is_error=True)
 
     async def _tool_emulator_status(self, args: dict[str, Any], _ctx: SessionContext) -> ToolResult:
-        task_name = args.get("scheduled_task_name", "定时启动MAA")
+        default_task_name = (self.config.arknights.scheduled_task_name or "").strip()
+        raw_task_name = args["scheduled_task_name"] if "scheduled_task_name" in args else default_task_name
+        task_name = str(raw_task_name).strip() if raw_task_name else ""
         mumu_info, sched_info = await asyncio.gather(
             self.mumu.get_info(),
             get_system_time_and_schedule(
-                scheduled_task_name=task_name if task_name else None,
+                scheduled_task_name=task_name or None,
                 mock_mode=self.config.arknights.mock_mode,
             ),
         )
@@ -562,7 +564,7 @@ class HostDevicePlugin(MochiPlugin):
                         "launch_game": {"type": "boolean", "description": "action='start' 时是否拉起游戏客户端（默认 true）。"},
                         "package": {"type": "string", "description": "action='start' 时可选指定要拉起的 Android 包名（留空使用默认配置包名）。"},
                         "wait_seconds": {"type": "integer", "description": "action='start' 时等待 ADB 就绪的最长秒数（默认 30，最大 120）。"},
-                        "scheduled_task_name": {"type": "string", "description": "action='status' 时查询的 Windows 计划任务名（默认 '定时启动MAA'；留空跳过）。"},
+                        "scheduled_task_name": {"type": "string", "description": "action='status' 时可选查询的 Windows 计划任务名（默认使用 arknights.scheduled_task_name 配置；未配置或传空字符串则跳过）。"},
                         "force": {"type": "boolean", "description": "action='stop' 时是否忽略活动任务检测强制关闭模拟器（默认 false）。"},
                     },
                     "required": [],

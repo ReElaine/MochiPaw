@@ -29,6 +29,8 @@ arknights:
   maa_update_dir: "data\\services\\arknights\\maa_updates"
   # 是否自动检测桌面版 MAA.exe 运行冲突（防止与 Windows 定时任务抢模拟器）
   guard_maa_gui_process: true
+  # 可选：宿主机定时启动 MAA 的 Windows 计划任务名（用于巡检时返回下次触发倒计时防撞车；未配置请留空）
+  scheduled_task_name: ""
   # 启动 MCP Server 时是否静默自动热更新 MAA 游戏资源（默认 false，可按需通过 arknights_maa_update 工具触发）
   auto_update_resource_on_startup: false
 
@@ -89,14 +91,14 @@ qq_official:
   client_secret: "${QQ_BOT_CLIENT_SECRET:-}"
   # 若使用沙箱环境改为 true
   sandbox: false
-  # 允许控制机器人的 user_openid 白名单；首次留空启动后给机器人发消息会在控制台打印你的 openid，复制填入即可锁死白名单
+  # 允许控制机器人的 user_openid 白名单（安全默认 fail-closed：留空时拒绝所有私聊并在首次消息回复你的 openid 以便填入）
   allowed_openids: []
   # 可选：私聊用户称呼映射（user_openid -> 称呼，仅作对话称呼展示、不作为鉴权依据，默认不向模型暴露原始 openid）
   user_names: {}
     # "YOUR_C2C_USER_OPENID": "Kanna"
   # --- QQ 官方群聊（默认关闭，开启前请先在 QQ 群机器人设置中开启「获取群内全部消息」以支持免 @） ---
   group_enabled: false
-  # 允许响应的群 group_openid 白名单（留空表示不限群；首次在群内发消息时日志会打印 group_openid 与 member_openid）
+  # 允许响应的群 group_openid 白名单（安全默认 fail-closed：留空时拒绝所有群聊；首次在群内发消息时日志会打印 group_openid 与 member_openid）
   allowed_group_openids: []
   # 允许在群内对话的 member_openid 白名单（留空 = 允许白名单群内全员）
   allowed_group_member_openids: []

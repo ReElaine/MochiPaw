@@ -9,7 +9,7 @@ from typing import Any
 
 
 async def get_system_time_and_schedule(
-    scheduled_task_name: str | None = "定时启动MAA",
+    scheduled_task_name: str | None = None,
     mock_mode: bool = False,
 ) -> dict[str, Any]:
     """Return accurate local time plus optional read-only Windows Scheduled Task status."""

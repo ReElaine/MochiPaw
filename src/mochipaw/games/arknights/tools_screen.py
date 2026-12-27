@@ -34,11 +34,13 @@ class _ArknightsScreenToolsMixin:
         return ToolResult(output={"error": f"不支持的 emulator_control action: {action}（可选 status/start/stop）"}, is_error=True)
 
     async def _tool_emulator_status(self, args: dict[str, Any], _ctx: SessionContext) -> ToolResult:
-        task_name = args.get("scheduled_task_name", "定时启动MAA")
+        default_task_name = (self.config.arknights.scheduled_task_name or "").strip()
+        raw_task_name = args["scheduled_task_name"] if "scheduled_task_name" in args else default_task_name
+        task_name = str(raw_task_name).strip() if raw_task_name else ""
         mumu_info, sched_info = await asyncio.gather(
             self.mumu.get_info(),
             get_system_time_and_schedule(
-                scheduled_task_name=task_name if task_name else None,
+                scheduled_task_name=task_name or None,
                 mock_mode=self.config.arknights.mock_mode,
             ),
         )

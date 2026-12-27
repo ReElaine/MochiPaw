@@ -218,7 +218,7 @@ class QQGroupStageB1Tests(unittest.IsolatedAsyncioTestCase):
             received.append(msg)
 
         client = QQOfficialBotClient(
-            QQOfficialConfig(group_enabled=True, group_require_mention=True),
+            QQOfficialConfig(group_enabled=True, allowed_group_openids=["G1"], group_require_mention=True),
             on_message=_on_msg,
         )
         # Suppose GROUP_MESSAGE_CREATE arrives first without mention metadata
@@ -1685,7 +1685,13 @@ class RoomStageB4Tests(unittest.IsolatedAsyncioTestCase):
         async def _on_ready() -> None:
             ready_called.set()
 
-        cfg = QQOfficialConfig(app_id="a1", client_secret="s1", group_enabled=True, group_require_mention=False)
+        cfg = QQOfficialConfig(
+            app_id="a1",
+            client_secret="s1",
+            group_enabled=True,
+            allowed_group_openids=["G1"],
+            group_require_mention=False,
+        )
         bot = QQOfficialBotClient(config=cfg, on_message=_on_msg, on_ready=_on_ready)
         await bot._handle_dispatch("READY", {"session_id": "s1", "user": {"id": "10000000000000000001", "username": "Gemini"}})
         await asyncio.wait_for(ready_called.wait(), timeout=2.0)
@@ -2410,7 +2416,13 @@ class RoomStageB4Tests(unittest.IsolatedAsyncioTestCase):
             received.append(m)
 
         client = QQOfficialBotClient(
-            QQOfficialConfig(app_id="a", client_secret="s", group_enabled=True, group_require_mention=False),
+            QQOfficialConfig(
+                app_id="a",
+                client_secret="s",
+                group_enabled=True,
+                allowed_group_openids=["G1"],
+                group_require_mention=False,
+            ),
             on_message=_on_msg,
         )
         await client._handle_group_dispatch(

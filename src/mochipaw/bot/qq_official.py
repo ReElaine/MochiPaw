@@ -221,6 +221,7 @@ class QQOfficialBotClient:
         self._upload_retry_delay: float = 1.0
         self._logged_openids: set[str] = set()
         self._logged_groups: set[str] = set()
+        self._unconfigured_notified_openids: set[str] = set()
         self._bot_user_id: str = ""
         self._bot_username: str = ""
         self._native_markdown_supported: bool | None = None
@@ -1436,9 +1437,30 @@ class QQOfficialBotClient:
 
         if user_openid not in self._logged_openids:
             self._logged_openids.add(user_openid)
-            logger.info("QQ C2C sender openid=%s (you may add this to qq_official.allowed_openids)", user_openid)
+            logger.info("QQ C2C sender openid=%s (add this to qq_official.allowed_openids to authorize)", user_openid)
 
-        if self.config.allowed_openids and user_openid not in self.config.allowed_openids:
+        if not self.config.allowed_openids:
+            logger.warning(
+                "Blocked QQ C2C openid=%s because qq_official.allowed_openids is empty (fail-closed).",
+                user_openid,
+            )
+            if user_openid not in self._unconfigured_notified_openids:
+                self._unconfigured_notified_openids.add(user_openid)
+                notice = (
+                    "⛔ 当前尚未配置授权白名单（qq_official.allowed_openids），为保护宿主机安全已拒绝本次访问。\n"
+                    f"如你是宿主机管理员，请将以下 openid 加入 config.yaml 后重启：\n{user_openid}"
+                )
+
+                async def _send_unconfigured_notice() -> None:
+                    try:
+                        await self.send_c2c_text(user_openid, notice, reply_msg_id=msg_id or None)
+                    except Exception as exc:
+                        logger.debug("Failed to send unconfigured allowlist notice to %s: %s", user_openid, exc)
+
+                asyncio.create_task(_send_unconfigured_notice(), name=f"qq:c2c_deny:{user_openid[:8]}")
+            return
+
+        if user_openid not in self.config.allowed_openids:
             logger.warning("Blocked unauthorized QQ C2C openid=%s", user_openid)
             return
 
@@ -1503,7 +1525,13 @@ class QQOfficialBotClient:
                 group_openid,
             )
 
-        if self.config.allowed_group_openids and group_openid not in self.config.allowed_group_openids:
+        if not self.config.allowed_group_openids:
+            logger.warning(
+                "Blocked QQ group_openid=%s because qq_official.allowed_group_openids is empty (fail-closed).",
+                group_openid,
+            )
+            return
+        if group_openid not in self.config.allowed_group_openids:
             logger.warning("Blocked unauthorized QQ group_openid=%s", group_openid)
             return
         if self.config.allowed_group_member_openids and member_openid not in self.config.allowed_group_member_openids:

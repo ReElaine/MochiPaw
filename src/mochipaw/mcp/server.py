@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import logging
 import sys
@@ -16,6 +17,7 @@ logger = logging.getLogger(__name__)
 
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
+_MAX_HTTP_BODY_BYTES = 16 * 1024 * 1024  # 16 MiB cap against malformed/oversized local requests
 
 
 class MCPProtocolHandler:
@@ -263,6 +265,14 @@ class StreamableHTTPMCPServer:
         if sockets:
             self.bound_port = sockets[0].getsockname()[1]
         logger.info("MochiPaw MCP Streamable HTTP listening on http://%s:%d%s", self.host, self.bound_port, self.path)
+        if not self.auth_token:
+            logger.warning(
+                "MCP HTTP server on http://%s:%d%s has no Bearer token configured; cross-origin browser requests are blocked, "
+                "but configuring a random token is strongly recommended.",
+                self.host,
+                self.bound_port,
+                self.path,
+            )
 
     async def stop(self) -> None:
         if self._server is not None:
@@ -282,9 +292,7 @@ class StreamableHTTPMCPServer:
         headers = {
             "Content-Type": content_type,
             "Content-Length": str(len(body)),
-            "Access-Control-Allow-Origin": "*",
-            "Access-Control-Allow-Headers": "Content-Type, Authorization, Mcp-Session-Id, X-MochiPaw-Caller",
-            "Access-Control-Allow-Methods": "POST, GET, DELETE, OPTIONS",
+            "X-Content-Type-Options": "nosniff",
             "Connection": "close",
         }
         if extra_headers:
@@ -332,8 +340,17 @@ class StreamableHTTPMCPServer:
                     k, v = line.split(":", 1)
                     headers[k.strip().lower()] = v.strip()
 
+            if headers.get("origin"):
+                await self._send_response(
+                    writer,
+                    403,
+                    "Forbidden",
+                    b'{"error":"cross-origin requests are forbidden"}',
+                )
+                return
+
             if method == "OPTIONS":
-                await self._send_response(writer, 204, "No Content")
+                await self._send_response(writer, 405, "Method Not Allowed", b'{"error":"OPTIONS not supported"}')
                 return
 
             if req_path == "/healthz" and method == "GET":
@@ -344,11 +361,19 @@ class StreamableHTTPMCPServer:
             if self.auth_token:
                 auth = headers.get("authorization", "")
                 provided = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
-                if provided != self.auth_token:
+                if not provided or not hmac.compare_digest(provided, self.auth_token):
                     await self._send_response(writer, 401, "Unauthorized", b'{"error":"invalid bearer token"}')
                     return
 
-            content_len = int(headers.get("content-length", "0") or "0")
+            raw_clen = headers.get("content-length", "0").strip() or "0"
+            try:
+                content_len = int(raw_clen)
+            except ValueError:
+                await self._send_response(writer, 400, "Bad Request", b'{"error":"invalid content-length"}')
+                return
+            if content_len < 0 or content_len > _MAX_HTTP_BODY_BYTES:
+                await self._send_response(writer, 413, "Payload Too Large", b'{"error":"payload too large"}')
+                return
             body_bytes = await asyncio.wait_for(reader.readexactly(content_len), timeout=30.0) if content_len > 0 else b""
 
             if req_path != self.path:

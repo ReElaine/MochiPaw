@@ -89,6 +89,7 @@ class ArknightsConfig:
     copilot_cache_dir: str = r"data\services\arknights\copilots"
     maa_update_dir: str = r"data\services\arknights\maa_updates"
     guard_maa_gui_process: bool = True
+    scheduled_task_name: str = ""
     auto_update_resource_on_startup: bool = False
     # --- Operator Training Planner (Issue #3) ---
     skland_cred: str = ""
@@ -562,6 +563,7 @@ def load_config(
 
     ark_raw = dict(expanded.get("arknights") or {})
     for str_key in (
+        "scheduled_task_name",
         "skland_cred",
         "skland_sign_token",
         "skland_hg_token",

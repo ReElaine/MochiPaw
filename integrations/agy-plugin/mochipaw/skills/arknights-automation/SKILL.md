@@ -8,7 +8,7 @@ description: General-purpose Arknights automation & operator training planning w
 Follow this general, activity-agnostic procedure whenever the user asks to clear stages, run PRTS copilots, check game status, execute daily routines, or plan operator upgrades.
 
 ## 1. Preflight Check (Single Call)
-1. Call `emulator_control(action="status")` — returns MuMu 12 / ADB readiness, foreground app, `MAA.exe` status, active background task, AND exact local time + Windows scheduled task (`定时启动MAA`) countdown in one call.
+1. Call `emulator_control(action="status")` — returns MuMu 12 / ADB readiness, foreground app, `MAA.exe` status, active background task, AND exact local time + configured Windows scheduled task countdown (when `arknights.scheduled_task_name` is set) in one call.
 2. If ADB is not connected or Arknights is not in the foreground, call `emulator_control(action="start", launch_game=True)`.
 3. Before long multi-stage or daily runs, check `system_time.scheduled_task.minutes_until_next_run` to avoid colliding with the scheduled Windows MAA task.
 
