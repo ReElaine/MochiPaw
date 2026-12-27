@@ -91,7 +91,7 @@ class AcpQQBridgeTests(unittest.IsolatedAsyncioTestCase):
                             break
                         await asyncio.sleep(0.05)
                     self.assertEqual(len(platform.sent_messages), 1)
-                    self.assertIn("AGY 会话", platform.sent_messages[0]["payload"]["content"])
+                    self.assertIn("AGY", platform.sent_messages[0]["payload"]["content"])
                     self.assertNotIn("msg_id", platform.sent_messages[0]["payload"])  # Fell back to active!
                     self.assertFalse(service.agy.is_process_warm("OPENID_USER_1"))  # Quick cmd didn't wake AGY!
 
@@ -1366,8 +1366,8 @@ for raw in sys.stdin:
                             break
                         await asyncio.sleep(0.05)
                     sw_txt = _msg_txt(platform.sent_messages[-1])
-                    self.assertIn("从 AGY 热切换为：DSH", sw_txt)
-                    self.assertIn("热进程已预热就绪", sw_txt)
+                    self.assertIn("AGY → DSH", sw_txt)
+                    self.assertTrue(svc.acp.is_process_warm("OPENID_HOT"))
                     self.assertEqual(svc.acp.effective_backend("OPENID_HOT"), "dsh")
                     self.assertEqual(svc.mcp_server.bound_port, mcp_port_before)
 
@@ -1393,7 +1393,7 @@ for raw in sys.stdin:
                     self.assertIn(f"mcp=http://127.0.0.1:{mcp_port_before}/mcp", dsh_reply)
 
                     cnt = len(platform.sent_messages)
-                    await platform.push_c2c_event("h7", "OPENID_HOT", "/status", seq=7)
+                    await platform.push_c2c_event("h7", "OPENID_HOT", "/status detail", seq=7)
                     for _ in range(60):
                         if len(platform.sent_messages) > cnt:
                             break
@@ -1420,7 +1420,7 @@ for raw in sys.stdin:
                         if len(platform.sent_messages) > cnt:
                             break
                         await asyncio.sleep(0.05)
-                    self.assertIn("从 DSH 热切换为：AGY", _msg_txt(platform.sent_messages[-1]))
+                    self.assertIn("DSH → AGY", _msg_txt(platform.sent_messages[-1]))
 
                     cnt = len(platform.sent_messages)
                     await platform.push_c2c_event("h10", "OPENID_HOT", "回来了", seq=10)

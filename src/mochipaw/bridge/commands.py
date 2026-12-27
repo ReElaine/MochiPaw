@@ -56,6 +56,7 @@ _QUICK_COMMAND_ALIASES = frozenset(
         "状态",
         "停止",
         "新对话",
+        "撤销新对话",
         "继续分派",
     }
 )
@@ -608,13 +609,11 @@ class BridgeCommandsMixin:
 
         if val in ("on", "1", "true", "开", "开启", "enable"):
             self._auto_compact_enabled_override[openid] = True
-            if self.config.acp_bridge.auto_compact_notify:
-                return "✅ 已开启趁热缓存自动压缩（将在高上下文且对话短暂空闲时自动整理并附带一行提示）。"
-            return "✅ 已开启趁热缓存自动压缩（将在高上下文且对话短暂空闲时后台静默自动整理，可随时用 /autocompact 查看最近记录）。"
+            return "✅ 已开启空闲自动压缩上下文。"
         if val in ("off", "0", "false", "关", "关闭", "disable"):
             self._auto_compact_enabled_override[openid] = False
             self.cancel_pending_auto_compact(openid)
-            return "✅ 已关闭趁热缓存自动压缩（仍可随时手动发送 /compact）。"
+            return "✅ 已关闭空闲自动压缩上下文。"
         if val in ("now", "run", "立即", "立刻", "执行"):
             self.cancel_pending_auto_compact(openid)
             if self.acp.is_busy(openid) or openid in self._auto_compact_running:
@@ -685,13 +684,11 @@ class BridgeCommandsMixin:
         model_txt = _format_model_slug_hint(info["model"]) if info["model"] else f"{new_lbl} 默认"
         persona_txt = info["persona"]
         if not info["changed"]:
-            return f"ℹ️ 当前已在使用 {new_lbl} 后端（{status_note}，模型：{model_txt}）。"
+            return f"ℹ️ 当前已在使用 {new_lbl} 后端（模型：{model_txt}）。"
 
-        lines = [
-            f"✅ 已将后端从 {old_lbl} 热切换为：{new_lbl}（{status_note}，QQ 与 MCP 服务保持不重启）",
-            f"🤖 当前模型：{model_txt}" + (f" | 🎭 人设：{persona_txt}" if persona_txt else ""),
-            f"💡 {old_lbl} 与 {new_lbl} 的对话上下文与模型设置相互独立保留，随时可再切回。",
-        ]
+        lines = [f"✅ 已切换后端：{old_lbl} → {new_lbl}（模型：{model_txt}）"]
+        if persona_txt:
+            lines.append(f"🎭 人设：{persona_txt}")
         return "\n".join(lines)
 
     async def _handle_model_command(self, openid: str, arg: str) -> str:
@@ -708,8 +705,8 @@ class BridgeCommandsMixin:
             )
             persona_lbl = self.acp.active_persona_label(openid)
             if persona_changed and persona_lbl:
-                return f"✅ 已恢复为默认模型：{shown}\n🎭 已同步切换人设：{persona_lbl}（独立对话上下文，不串戏）。"
-            return f"✅ 已恢复为默认模型：{shown}（保留当前对话上下文，下一条消息生效）。"
+                return f"✅ 已恢复默认模型：{shown}\n🎭 人设已同步切换为：{persona_lbl}"
+            return f"✅ 已恢复默认模型：{shown}"
 
         cache_key = (openid, eff_backend)
         if arg_clean.isdigit() and cache_key in self._last_shown_models:
@@ -799,11 +796,8 @@ class BridgeCommandsMixin:
         persona_lbl = self.acp.active_persona_label(openid)
         hint = _format_model_slug_hint(slug)
         if persona_changed and persona_lbl:
-            return (
-                f"✅ 已切换模型为：{display} [{hint}]\n"
-                f"🎭 已同步切换人设：{persona_lbl}（独立对话上下文，切回原模型也会保留各自记忆）"
-            )
-        return f"✅ 已切换模型为：{display} [{hint}]\n（已保留当前对话上下文，下一条消息立即生效）"
+            return f"✅ 已切换模型：{display} [{hint}]\n🎭 人设已同步切换为：{persona_lbl}"
+        return f"✅ 已切换模型：{display} [{hint}]"
 
     async def _handle_effort_command(self, openid: str, arg: str) -> str:
         efforts = self.acp.available_efforts(openid)
@@ -812,15 +806,15 @@ class BridgeCommandsMixin:
         val = arg.strip().lower()
         if not val:
             cur = self.acp.effective_effort(openid) or "默认"
-            return f"🧠 当前推理深度：{cur}\n可设置：/effort {allowed_str} | default"
+            return f"🧠 当前推理深度：{cur}\n用法：/effort {allowed_str} | default"
         if val in ("default", "reset", "auto", "默认"):
             await self.acp.set_effort(openid, "")
-            return "✅ 已恢复默认推理深度（下一条消息生效）。"
+            return "✅ 已恢复默认推理深度。"
         matched = next((eid for eid in allowed if eid.lower() == val), None)
         if matched is None:
-            return f"⚠️ 无效的推理深度 '{val}'，当前后端可选值：{', '.join(allowed)} 或 default。"
+            return f"⚠️ 无效的推理深度 '{val}'，可选：{', '.join(allowed)} 或 default。"
         await self.acp.set_effort(openid, matched)
-        return f"✅ 已将推理深度设为：{matched}（保留当前对话上下文，下一条消息生效）。"
+        return f"✅ 推理深度已设为：{matched}"
 
     async def _handle_usage_command(self, openid: str, cli_cmd: str = "/usage") -> str:
         eff_backend = self.acp.effective_backend(openid)
@@ -877,6 +871,7 @@ class BridgeCommandsMixin:
         sub = parts[0].lower() if parts else "status"
 
         if sub in ("status", "info", "状态"):
+            detail_mode = len(parts) >= 2 and parts[1].lower() in ("detail", "full", "debug", "详情")
             try:
                 st = await client.status(room_id)
             except Exception as exc:
@@ -887,13 +882,36 @@ class BridgeCommandsMixin:
             persisted = st.get("persisted_lead_id")
             members = st.get("members") if isinstance(st.get("members"), list) else []
             online_cnt = sum(1 for m in members if isinstance(m, dict) and m.get("online"))
-            lines = [
-                f"🏠 共享房间：{room_id}（{rcfg.hub_url}）",
-                f"• 现任主控：{lead_id or '无'}"
-                + (f"（持久化记录：{persisted}）" if persisted and persisted != lead_id else ""),
-                f"• 成员：{online_cnt}/{len(members)} 在线 | 历史事件：{st.get('event_count', 0)} 条（last_seq={st.get('last_seq', 0)}）",
-                f"• 活跃轮次：{st.get('active_turn_id') or '空闲'} | 待派发：{st.get('pending_jobs', 0)} | 执行中：{st.get('active_jobs', 0)}",
-            ]
+            lead_disp = next(
+                (
+                    str(m.get("display_name") or m.get("member_id") or "")
+                    for m in members
+                    if isinstance(m, dict) and m.get("member_id") == lead_id
+                ),
+                str(lead_id or "无"),
+            )
+            if detail_mode:
+                lines = [
+                    f"🏠 共享房间：{room_id}（{rcfg.hub_url}）",
+                    f"• 现任主控：{lead_id or '无'}"
+                    + (f"（持久化记录：{persisted}）" if persisted and persisted != lead_id else ""),
+                    f"• 成员：{online_cnt}/{len(members)} 在线 | 历史事件：{st.get('event_count', 0)} 条（last_seq={st.get('last_seq', 0)}）",
+                    f"• 活跃轮次：{st.get('active_turn_id') or '空闲'} | 待派发：{st.get('pending_jobs', 0)} | 执行中：{st.get('active_jobs', 0)}",
+                ]
+            else:
+                member_pills = " · ".join(
+                    f"{'🟢' if m.get('online') else '⚪'} {m.get('display_name') or m.get('member_id', '')}"
+                    for m in members
+                    if isinstance(m, dict)
+                )
+                pending_n = int(st.get("pending_jobs") or 0)
+                active_n = int(st.get("active_jobs") or 0)
+                run_txt = f"处理中（执行中 {active_n} / 待派发 {pending_n}）" if (active_n or pending_n) else "空闲"
+                lines = [
+                    f"🏠 共享房间：{room_id} · 主控 {lead_disp}",
+                    f"• 成员：{online_cnt}/{len(members)} 在线" + (f"（{member_pills}）" if member_pills else ""),
+                    f"• 状态：{run_txt}",
+                ]
             if st.get("delegation_round") or st.get("paused_delegation"):
                 pause_note = "（已暂停，发 /continue 续杯）" if st.get("paused_delegation") else ""
                 lines.append(
@@ -919,14 +937,17 @@ class BridgeCommandsMixin:
                 )
             elif st.get("pending_inauguration"):
                 lines.append("• 选举状态：👑 新任主控待发表就职感言（下次群聊消息时触发）")
-            for m in members:
-                if not isinstance(m, dict):
-                    continue
-                mid = m.get("member_id", "")
-                disp = m.get("display_name") or mid
-                dot = "🟢" if m.get("online") else "⚪"
-                role_tag = "lead" if mid == lead_id else (m.get("role") or "member")
-                lines.append(f"  {dot} {disp} ({mid}) [{role_tag}] seen={m.get('last_seen_seq', 0)}")
+            if detail_mode:
+                for m in members:
+                    if not isinstance(m, dict):
+                        continue
+                    mid = m.get("member_id", "")
+                    disp = m.get("display_name") or mid
+                    dot = "🟢" if m.get("online") else "⚪"
+                    role_tag = "lead" if mid == lead_id else (m.get("role") or "member")
+                    lines.append(f"  {dot} {disp} ({mid}) [{role_tag}] seen={m.get('last_seen_seq', 0)}")
+            else:
+                lines.append("（发 /room status detail 查看序列号与节点详情）")
             return "\n".join(lines)
 
         if sub in ("tail", "log", "logs", "history", "记录"):
@@ -1070,42 +1091,48 @@ class BridgeCommandsMixin:
 
         backend_lbl = self.acp.backend_display_name_for(sk)
         if head in ("/help", "help", "帮助"):
+            sub_h = rest.strip().lower()
+            if sub_h in ("admin", "all", "ops", "advanced", "高级", "管理", "运维"):
+                return (
+                    f"🛠️ MochiPaw（{backend_lbl}）高级与运维指令：\n"
+                    "• /backend [agy|dsh|codex|default] — 查看或热切换 Agent 后端\n"
+                    "• /effort [选项|default] — 调整推理深度\n"
+                    "• /stream [on|off] — 开关私聊流式打字机回复\n"
+                    "• /md [auto|native|image|text] — 切换 Markdown 渲染模式\n"
+                    "• /autocompact [on|off|now] — 配置空闲自动压缩上下文\n"
+                    "• /undo — 撤回最近一次 /new，恢复上一条对话上下文\n"
+                    "• /version [agy|dsh|codex|cli] — 查看版本与上游更新\n"
+                    "• /update [check|agy|dsh|codex|cli|force] — 热更新服务或外部 CLI（管理员）\n"
+                    "• /restart [force] — 重启本服务（管理员）\n"
+                    "• /status detail — 查看完整会话与连接诊断信息"
+                )
             if self.acp.use_codex_for(sk):
-                usage_line = "• /usage — 查看当前 Codex 订阅额度与会话上下文占用\n"
+                usage_line = "• /usage — 查看 Codex 额度与上下文占用\n"
             elif self.acp.supports_usage_cli_for(sk):
-                usage_line = "• /usage — 查看当前 AGY 模型配额\n"
+                usage_line = "• /usage — 查看 AGY 模型配额\n"
             else:
-                usage_line = "• /usage — 查看当前会话上下文占用（DSH）\n"
-            steer_note = "（对话中途随时可发消息插话引导）" if self.acp.supports_steering_for(sk) else ""
+                usage_line = "• /usage — 查看当前会话上下文占用\n"
             local_cap = self.registry.combined_help_summaries()
             remote_caps = list(getattr(self, "_game_hub_help_summaries", []) or [])
             cap_parts = [p for p in ([local_cap] + remote_caps) if p]
-            cap_summary = "、".join(dict.fromkeys(cap_parts)) or "对话并按需调用已启用的本地与外部工具"
+            cap_summary = "、".join(dict.fromkeys(cap_parts)) or "对话并调用已启用的本地与外部工具"
             return (
-                f"🐾 MochiPaw × {backend_lbl} 通用 Agent 助手\n"
-                f"直接发自然语言即可{cap_summary}{steer_note}！\n\n"
-                "快捷指令（秒回不耗模型）：\n"
-                "• /backend [agy|dsh|codex|default] — 查看或热切换 Agent 后端（AGY / DSH / Codex）\n"
-                f"• /model [序号|模型名|default] — 查看或热切换 {backend_lbl} 模型\n"
-                "• /effort [选项|default] — 调整推理深度\n"
-                "• /stream [on|off] — 开关 QQ 原生打字机流式回复\n"
-                "• /md [auto|native|image|text] — 切换 QQ Markdown 渲染模式\n"
+                f"🐾 MochiPaw（{backend_lbl}）\n"
+                f"直接发消息即可{cap_summary}。\n\n"
+                "常用指令：\n"
+                "• /model [序号|关键词|default] — 查看或切换模型\n"
+                "• /status [detail] — 查看运行状态与挂机进度\n"
+                "• /stop — 立即中止当前后台任务或推理\n"
+                "• /compact — 压缩当前对话上下文\n"
+                "• /new — 开启全新对话（误操作可发 /undo 撤回）\n"
                 f"{usage_line}"
-                f"• /status — 查看后台任务与 {backend_lbl} 会话状态\n"
-                f"• /stop — 立即中止当前后台任务及正在运行的 {backend_lbl} 轮次\n"
-                "• /restart [force] — 优雅重启本服务（仅白名单管理员）\n"
-                "• /version [agy|dsh|codex] — 检查 MochiPaw、AGY、DSH 与 Codex 版本及可用更新\n"
-                "• /update [check|agy|dsh|codex|cli|force] — 一键更新本服务或外部 Agent CLI（仅白名单管理员）\n"
-                "• /compact — 压缩当前上下文以恢复秒回速度\n"
-                "• /autocompact [on|off|now] — 设置趁热缓存自动压缩（高占用空闲自动瘦身）\n"
-                f"• /new — 开启全新 {backend_lbl} 对话（清除上下文）\n"
                 + (
-                    "• /room [status|tail N|elect|lead 名字] — 共享房间状态、记录、强制选举与任命主控\n"
-                    "• /continue — 为暂停的主控分派（+2 轮）、公开讨论（+4 轮）或互 @ 接龙（+3 跳）续杯\n"
+                    "• /room [status|tail N|elect|lead 名字] — 共享房间状态、记录与主控管理\n"
+                    "• /continue — 续杯暂停的群聊协作轮次\n"
                     if self.config.room.enabled
                     else ""
                 )
-                + "• /help — 显示本帮助"
+                + "\n更多运维与高级设置请发：/help admin"
             )
         if head == "/room":
             return await self._handle_room_command(msg, rest)
@@ -1137,10 +1164,10 @@ class BridgeCommandsMixin:
                 )
             if arg_st in ("on", "1", "true", "开", "开启"):
                 self.channel.set_streaming_enabled(True)
-                return "✅ 已开启 QQ 原生流式回复（将在下次回复时实时打字机输出，若平台不支持会自动降级）。"
+                return "✅ 已开启 QQ 流式回复。"
             if arg_st in ("off", "0", "false", "关", "关闭"):
                 self.channel.set_streaming_enabled(False)
-                return "✅ 已关闭 QQ 流式回复，改为整段 Markdown / 卡片图回复。"
+                return "✅ 已关闭 QQ 流式回复。"
             return "⚠️ 参数无效，请使用：/stream on 或 /stream off"
         if head in ("/md", "/markdown"):
             arg_md = rest.strip().lower()
@@ -1162,8 +1189,78 @@ class BridgeCommandsMixin:
         if head in ("/usage", "/credits"):
             return await self._handle_usage_command(sk, head)
         if head in ("/status", "状态"):
+            detail_mode = rest.strip().lower() in ("detail", "full", "debug", "详情")
             active = self.task_manager.active_task()
             recent = self.task_manager.list_recent(limit=2)
+            cur_model_raw = self.acp.effective_model(sk)
+            cur_model = _format_model_slug_hint(cur_model_raw) if cur_model_raw else f"{backend_lbl} 默认"
+            cur_effort = self.acp.effective_effort(sk) or "默认"
+            persona_lbl = self.acp.active_persona_label(sk)
+            ctx_usage = self.acp.get_context_usage(sk)
+            g_client = self._ensure_game_client() if hasattr(self, "_ensure_game_client") else None  # type: ignore[attr-defined]
+            gst: dict[str, Any] | None = None
+            g_err = ""
+            if g_client is not None:
+                try:
+                    gst = await asyncio.wait_for(g_client.status(), timeout=2.5)
+                except Exception as exc:
+                    g_err = type(exc).__name__
+
+            if not detail_mode:
+                effort_part = f"（{cur_effort}）" if cur_effort != "默认" else ""
+                persona_part = f" · {persona_lbl}" if persona_lbl else ""
+                scope_part = "（群聊）" if is_group else ""
+                lines = [f"🤖 {backend_lbl} · {cur_model}{effort_part}{persona_part}{scope_part}"]
+                if ctx_usage:
+                    used, size = ctx_usage
+                    pct = (used / size * 100.0) if size > 0 else 0.0
+                    lines.append(f"📐 上下文：{used:,} / {size:,} tokens（{pct:.1f}%）")
+                if active:
+                    lines.append(f"⚙️ 后台任务：运行中 · {active.name}")
+                elif g_client is not None:
+                    if gst is not None:
+                        g_active = gst.get("active_tasks") or []
+                        g_recent = gst.get("recent_tasks") or []
+                        if g_active:
+                            first = g_active[0]
+                            prog = (first.get("recent_progress") or [])[-1:]
+                            prog_txt = f"（{prog[0]}）" if prog else ""
+                            lines.append(f"🎮 共享游戏执行器: 在线 | 运行中：{first.get('name', '')}{prog_txt}")
+                        else:
+                            last_hint = ""
+                            if g_recent:
+                                gl = g_recent[0]
+                                last_hint = f" · 上次：{gl.get('name', '')} ({gl.get('status', '')})"
+                            lines.append(f"🎮 共享游戏执行器: 在线（空闲{last_hint}）")
+                    else:
+                        lines.append(f"🎮 共享游戏执行器: 离线或不可达（{g_err}）")
+                else:
+                    last_hint = f"（上次：{recent[0]['name']} · {recent[0]['status']}）" if recent else ""
+                    lines.append(f"⚙️ 后台任务：空闲{last_hint}")
+                if self.config.room.enabled and hasattr(self, "_ensure_room_client"):
+                    r_client = self._ensure_room_client()  # type: ignore[attr-defined]
+                    rid_st = self._room_id_for_group(msg.group_openid) or (self.config.room.default_room_id or "default")  # type: ignore[attr-defined]
+                    if r_client is not None:
+                        try:
+                            rst = await asyncio.wait_for(r_client.status(rid_st), timeout=1.5)
+                            rmembers = rst.get("members") if isinstance(rst.get("members"), list) else []
+                            ronline = sum(1 for m in rmembers if isinstance(m, dict) and m.get("online"))
+                            rlead = rst.get("lead_id")
+                            rlead_disp = next(
+                                (
+                                    str(m.get("display_name") or m.get("member_id") or "")
+                                    for m in rmembers
+                                    if isinstance(m, dict) and m.get("member_id") == rlead
+                                ),
+                                str(rlead or "无"),
+                            )
+                            lines.append(f"🏠 群聊房间：{ronline}/{len(rmembers)} 在线 · 主控 {rlead_disp}")
+                        except Exception:
+                            pass
+                lines.append("（发 /status detail 查看完整诊断信息）")
+                return "\n".join(lines)
+
+            # Detailed diagnostic view (/status detail)
             conv_id = self.acp.get_conversation_id(sk) or "（尚未创建）"
             keep_mode = "常驻热启动" if int(self.config.acp_bridge.idle_timeout_seconds) < 0 else f"空闲 {self.config.acp_bridge.idle_timeout_seconds}s 休眠"
             if self.acp.use_codex_for(sk):
@@ -1171,12 +1268,7 @@ class BridgeCommandsMixin:
             else:
                 proto_label = "ACP 随时插话" if self.acp.supports_steering_for(sk) else "ACP 顺序执行"
             warm = f"热进程在线（{proto_label} / {keep_mode}）" if self.acp.is_process_warm(sk) else f"待命（{proto_label} / {keep_mode}）"
-            cur_model_raw = self.acp.effective_model(sk)
-            cur_model = _format_model_slug_hint(cur_model_raw) if cur_model_raw else f"{backend_lbl} 默认"
-            cur_effort = self.acp.effective_effort(sk) or "默认"
             stream_lbl = "群聊不支持" if is_group else ("开启" if self.channel.effective_streaming_enabled else "关闭")
-            persona_lbl = self.acp.active_persona_label(sk)
-            ctx_usage = self.acp.get_context_usage(sk)
             scope_lbl = f"（群聊 {sk}）" if is_group else ""
             lines = [
                 f"🧠 {backend_lbl} 会话{scope_lbl}: {warm} | ID={conv_id[:12]}",
@@ -1203,10 +1295,8 @@ class BridgeCommandsMixin:
             if recent:
                 last = recent[0]
                 lines.append(f"🕘 最近任务: [{last['task_id']}] {last['name']} -> {last['status']}")
-            g_client = self._ensure_game_client() if hasattr(self, "_ensure_game_client") else None  # type: ignore[attr-defined]
             if g_client is not None:
-                try:
-                    gst = await asyncio.wait_for(g_client.status(), timeout=2.5)
+                if gst is not None:
                     g_active = gst.get("active_tasks") or []
                     g_locks = gst.get("active_locks") or {}
                     g_plugins = gst.get("plugins") or []
@@ -1230,8 +1320,8 @@ class BridgeCommandsMixin:
                     if g_recent and not recent:
                         glast = g_recent[0]
                         lines.append(f"🕘 最近游戏任务: [{glast.get('task_id')}] {glast.get('name')} -> {glast.get('status')}")
-                except Exception as exc:
-                    lines.append(f"🎮 共享游戏执行器: 离线或不可达（{type(exc).__name__}）")
+                else:
+                    lines.append(f"🎮 共享游戏执行器: 离线或不可达（{g_err}）")
             return "\n".join(lines)
         if head in ("/stop", "停止"):
             self.cancel_pending_auto_compact(sk)
@@ -1293,9 +1383,17 @@ class BridgeCommandsMixin:
             return "\n".join(lines_stop)
         if head in ("/new", "/reset", "新对话"):
             self.cancel_pending_auto_compact(sk)
-            await self.acp.reset(sk)
+            archived = await self.acp.reset(sk)
             self._auto_callback_counts[sk] = 0
+            undo_hint = "（误操作可发 /undo 撤回）" if archived else ""
             if is_group:
-                return f"✨ 已重置本群的 {backend_lbl} 对话上下文，下一条消息将开启全新群聊会话。"
-            return f"✨ 已重置你的 {backend_lbl} 对话上下文，下一条消息将开启全新会话。"
+                return f"✨ 已开启全新群聊 {backend_lbl} 对话。{undo_hint}"
+            return f"✨ 已开启全新 {backend_lbl} 对话。{undo_hint}"
+        if head in ("/undo", "/restore", "撤销新对话"):
+            self.cancel_pending_auto_compact(sk)
+            ok, info = await self.acp.restore_previous_session(sk)
+            if not ok:
+                return f"⚠️ {info}"
+            self._auto_callback_counts[sk] = 0
+            return f"↩️ 已撤回 /new，恢复上一条 {backend_lbl} 对话上下文。"
         return None

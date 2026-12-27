@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import os
+import re
 import time
 from dataclasses import dataclass, field
 from enum import Enum
+from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from mochipaw.core.types import SessionContext
@@ -62,16 +66,68 @@ class TaskRecord:
             out["metadata"] = dict(self.metadata)
         return out
 
+    def to_history_dict(self) -> dict[str, Any]:
+        return {
+            "task_id": self.task_id,
+            "name": self.name,
+            "session_id": self.session_id,
+            "status": self.status.value,
+            "created_at": self.created_at,
+            "started_at": self.started_at,
+            "finished_at": self.finished_at,
+            "result_summary": self.result_summary,
+            "error": self.error,
+            "progress_log": list(self.progress_log[-10:]),
+            "resource_locks": list(self.resource_locks),
+            "metadata": dict(self.metadata) if self.metadata else {},
+        }
+
+    @classmethod
+    def from_history_dict(cls, data: dict[str, Any]) -> TaskRecord | None:
+        tid = str(data.get("task_id") or "").strip()
+        name = str(data.get("name") or "").strip()
+        if not tid or not name:
+            return None
+        raw_status = str(data.get("status") or TaskStatus.SUCCEEDED.value).strip().lower()
+        try:
+            status = TaskStatus(raw_status)
+        except ValueError:
+            status = TaskStatus.FAILED
+        # Persisted records are historical finished runs; never resurrect as running
+        if status in (TaskStatus.PENDING, TaskStatus.RUNNING):
+            status = TaskStatus.CANCELLED
+        return cls(
+            task_id=tid,
+            name=name,
+            session_id=str(data.get("session_id") or "restored"),
+            status=status,
+            created_at=float(data.get("created_at") or time.time()),
+            started_at=float(data["started_at"]) if data.get("started_at") is not None else None,
+            finished_at=float(data["finished_at"]) if data.get("finished_at") is not None else None,
+            result_summary=str(data.get("result_summary") or ""),
+            error=str(data.get("error") or ""),
+            progress_log=[str(x) for x in (data.get("progress_log") or []) if isinstance(x, str)][-10:],
+            metadata=dict(data.get("metadata")) if isinstance(data.get("metadata"), dict) else {},
+            resource_locks=[str(x) for x in (data.get("resource_locks") or []) if isinstance(x, str)],
+        )
+
 
 TaskRunner = Callable[[TaskRecord, asyncio.Event], Awaitable[str]]
 CancelHook = Callable[[], None]
 TaskCompletionListener = Callable[[TaskRecord, bool], Awaitable[None]]
 
+_TASK_ID_SEQ_RE = re.compile(r"^t_(\d+)$")
+
 
 class TaskManager:
-    """Manages long-running asynchronous game automation tasks with exclusivity and cancellation."""
+    """Manages long-running asynchronous game automation tasks with exclusivity, cancellation, and optional history persistence."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        history_file: Path | str | None = None,
+        max_history: int = 100,
+    ) -> None:
         self._seq = 0
         self._records: dict[str, TaskRecord] = {}
         self._order: list[str] = []
@@ -83,6 +139,71 @@ class TaskManager:
         self._active_waiters: dict[str, int] = {}
         self._observed_finished: set[str] = set()
         self._completion_listeners: list[TaskCompletionListener] = []
+        self._history_path: Path | None = Path(history_file) if history_file else None
+        self._max_history: int = max(10, int(max_history))
+        self._history_lines_written: int = 0
+        if self._history_path is not None:
+            self._load_history()
+
+    def _load_history(self) -> None:
+        if self._history_path is None or not self._history_path.is_file():
+            return
+        loaded: list[TaskRecord] = []
+        try:
+            raw_lines = self._history_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            self._history_lines_written = len(raw_lines)
+            for line in raw_lines[-self._max_history :]:
+                st = line.strip()
+                if not st:
+                    continue
+                try:
+                    obj = json.loads(st)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(obj, dict):
+                    rec = TaskRecord.from_history_dict(obj)
+                    if rec is not None:
+                        loaded.append(rec)
+        except OSError as exc:
+            logger.warning("Failed to load task history from %s: %s", self._history_path, exc)
+            return
+
+        for rec in loaded[-self._max_history :]:
+            self._records[rec.task_id] = rec
+            if rec.task_id not in self._order:
+                self._order.append(rec.task_id)
+            m = _TASK_ID_SEQ_RE.match(rec.task_id)
+            if m:
+                self._seq = max(self._seq, int(m.group(1)))
+
+    def _persist_history_record(self, record: TaskRecord) -> None:
+        if self._history_path is None:
+            return
+        try:
+            self._history_path.parent.mkdir(parents=True, exist_ok=True)
+            line = json.dumps(record.to_history_dict(), ensure_ascii=False, default=str) + "\n"
+            with self._history_path.open("a", encoding="utf-8") as fh:
+                fh.write(line)
+            self._history_lines_written += 1
+            if self._history_lines_written > self._max_history * 2:
+                self._compact_history_file()
+        except OSError as exc:
+            logger.warning("Failed to persist task history to %s: %s", self._history_path, exc)
+
+    def _compact_history_file(self) -> None:
+        if self._history_path is None:
+            return
+        finished = [
+            self._records[tid]
+            for tid in self._order
+            if tid in self._records
+            and self._records[tid].status not in (TaskStatus.PENDING, TaskStatus.RUNNING)
+        ][-self._max_history :]
+        tmp = self._history_path.with_suffix(".jsonl.tmp")
+        content = "".join(json.dumps(r.to_history_dict(), ensure_ascii=False, default=str) + "\n" for r in finished)
+        tmp.write_text(content, encoding="utf-8")
+        os.replace(tmp, self._history_path)
+        self._history_lines_written = len(finished)
 
     @staticmethod
     def _normalize_locks(
@@ -202,7 +323,7 @@ class TaskManager:
         )
         self._records[task_id] = record
         self._order.append(task_id)
-        if len(self._order) > 50:
+        if len(self._order) > self._max_history:
             old_id = self._order.pop(0)
             old_rec = self._records.get(old_id)
             if old_id != self._active_exclusive_id and (
@@ -262,6 +383,7 @@ class TaskManager:
                 self._async_tasks.pop(task_id, None)
                 self._cancel_events.pop(task_id, None)
                 self._cancel_hooks.pop(task_id, None)
+                self._persist_history_record(record)
                 if self._completion_listeners:
                     for listener in list(self._completion_listeners):
                         async def _dispatch(cb: TaskCompletionListener = listener, rec: TaskRecord = record, aw: bool = awaited) -> None:

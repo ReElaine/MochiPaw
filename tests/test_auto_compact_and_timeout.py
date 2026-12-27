@@ -336,8 +336,14 @@ for raw in sys.stdin:
                         OfficialQQMessage(msg_id="q1", user_openid="OPENID_AC", text="/status")
                     )
                     assert st_txt is not None
-                    self.assertIn("自动压缩: 开启", st_txt)
                     self.assertIn("12,000 / 512,000", st_txt)
+
+                    st_detail = await service._handle_quick_command(
+                        OfficialQQMessage(msg_id="q1d", user_openid="OPENID_AC", text="/status detail")
+                    )
+                    assert st_detail is not None
+                    self.assertIn("自动压缩: 开启", st_detail)
+                    self.assertIn("12,000 / 512,000", st_detail)
 
                     ac_info = await service._handle_quick_command(
                         OfficialQQMessage(msg_id="q2", user_openid="OPENID_AC", text="/autocompact")
@@ -522,7 +528,7 @@ for raw in sys.stdin:
                         OfficialQQMessage(msg_id="qs2", user_openid="OPENID_SILENT", text="/autocompact on")
                     )
                     assert ac_on is not None
-                    self.assertIn("后台静默自动整理", ac_on)
+                    self.assertIn("已开启空闲自动压缩", ac_on)
 
                     # 2. Manual triggers (/autocompact now & /compact) keep their normal feedback.
                     manual_now = await service._handle_quick_command(

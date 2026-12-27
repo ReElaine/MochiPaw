@@ -427,7 +427,7 @@ class QQGroupStageB1Tests(unittest.IsolatedAsyncioTestCase):
                         OfficialQQMessage(
                             msg_id="m_s1",
                             user_openid="M1",
-                            text="/status",
+                            text="/status detail",
                             chat_type="group",
                             group_openid="G1",
                             is_mention_me=False,

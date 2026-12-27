@@ -179,14 +179,18 @@ def build_arknights_tool_specs(plugin: Any, *, include_device_tools: bool = True
         # --- MAA Maintenance: Config / Logs / Update (3 tools) ---
         ToolSpec(
             name="arknights_maa_config",
-            description="读取或安全修改 MAA 配置文件（gui.new.json）：action='get' 返回当前任务队列勾选状态、Fight 关卡计划、干员养成（OperProgress）有序培养计划、连接预设与定时器摘要；action='update' 原子修改任务启用开关、将推荐关卡写入 Fight StagePlan，或增删改/调序干员养成计划并可一键同步 MochiPaw 培养清单（自动 .bak 备份 + 回读验证，MAA.exe 运行中拒绝写入）。",
+            description="读取、安全修改或一键回滚 MAA 配置文件（gui.new.json）：action='get' 返回任务队列、Fight 关卡、干员养成（OperProgress）及近期 .bak 备份；action='update' 原子修改开关/关卡/养成计划（自动生成 .bak 备份）；action='restore' 回滚到最近一次（或指定文件名）的 .bak 备份（MAA.exe 运行中拒绝写入）。",
             parameters={
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["get", "update"],
-                        "description": "操作类型：get（默认只读摘要）、update（修改开关或 Fight 关卡）。省略时如传入修改参数则自动执行 update。",
+                        "enum": ["get", "update", "restore"],
+                        "description": "操作类型：get（默认只读摘要）、update（修改开关/关卡/养成）、restore（回滚历史 .bak 备份）。",
+                    },
+                    "backup_name": {
+                        "type": "string",
+                        "description": "restore：可选指定要回滚的 .bak 备份文件名（从 action='get' 的 recent_backups 获取；留空默认回滚最新一次备份）。",
                     },
                     "profile": {"type": "string", "description": "可选，指定配置方案名（留空用 Current 方案）。"},
                     "by_type": {

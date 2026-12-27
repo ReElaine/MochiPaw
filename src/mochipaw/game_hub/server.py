@@ -34,7 +34,10 @@ class GameHubService:
         self.config = config
         self.config.ensure_directories()
         self.registry = ToolRegistry()
-        self.task_manager = TaskManager()
+        self.task_manager = TaskManager(
+            history_file=Path(self.config.runtime.data_dir) / "task_history.jsonl",
+            max_history=100,
+        )
 
         for plugin in load_configured_plugins(config, self.task_manager, include_host_device=include_host_device):
             self.registry.register_plugin(plugin)

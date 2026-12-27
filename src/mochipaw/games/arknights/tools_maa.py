@@ -56,7 +56,16 @@ class _ArknightsMaaToolsMixin:
             return await self._tool_get_config(args, ctx)
         if raw_action == "update":
             return await self._tool_update_tasks(args, ctx)
-        return ToolResult(output={"error": f"不支持的 arknights_maa_config action: {raw_action}（可选 get/update）"}, is_error=True)
+        if raw_action == "restore":
+            try:
+                res = self.maa_config.restore_backup(
+                    backup_name=args.get("backup_name"),
+                    profile=args.get("profile"),
+                )
+            except Exception as exc:
+                return ToolResult(output={"error": f"回滚 MAA 配置备份失败：{exc}"}, is_error=True)
+            return ToolResult(output=res)
+        return ToolResult(output={"error": f"不支持的 arknights_maa_config action: {raw_action}（可选 get/update/restore）"}, is_error=True)
 
     async def _tool_maa_update(self, args: dict[str, Any], ctx: SessionContext) -> ToolResult:
         action = str(args.get("action") or "check").strip().lower()

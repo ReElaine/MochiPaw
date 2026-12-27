@@ -466,11 +466,14 @@ for raw in sys.stdin:
                 self.assertEqual(update_events[1:], [("agy", False), ("dsh", False), ("codex", False)])
                 self.assertFalse(svc.restart_requested)
 
-                # 6. /help advertises /version and /update check|agy|dsh|codex|cli
+                # 6. /help links to /help admin, which advertises /version and /update check|agy|dsh|codex|cli
                 help_txt = await svc._handle_quick_command(OfficialQQMessage(msg_id="m7", user_openid="ADMIN_1", text="/help"))
                 assert help_txt is not None
-                self.assertIn("/version", help_txt)
-                self.assertIn("/update [check|agy|dsh|codex|cli|force]", help_txt)
+                self.assertIn("/help admin", help_txt)
+                help_admin = await svc._handle_quick_command(OfficialQQMessage(msg_id="m8", user_openid="ADMIN_1", text="/help admin"))
+                assert help_admin is not None
+                self.assertIn("/version", help_admin)
+                self.assertIn("/update [check|agy|dsh|codex|cli|force]", help_admin)
             finally:
                 await svc.acp.shutdown()
 

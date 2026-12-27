@@ -115,6 +115,7 @@ class AcpRunner:
 
         self._sessions_path = Path(config.sessions_file)
         self._conversations: dict[str, str] = {}
+        self._prev_conversations: dict[str, list[str]] = {}
         self._models: dict[str, str] = {}
         self._efforts: dict[str, str] = {}
         self._backends: dict[str, str] = {}
@@ -254,6 +255,12 @@ class AcpRunner:
                 for k, v in convs.items():
                     if isinstance(k, str) and isinstance(v, str) and v.strip():
                         self._conversations[k] = v.strip()
+                if isinstance(data.get("previous_conversations"), dict):
+                    for k, v in data["previous_conversations"].items():
+                        if isinstance(k, str) and isinstance(v, list):
+                            cleaned = [str(x).strip() for x in v if isinstance(x, str) and x.strip()][-3:]
+                            if cleaned:
+                                self._prev_conversations[k] = cleaned
                 if isinstance(data.get("models"), dict):
                     for k, v in data["models"].items():
                         if isinstance(k, str) and isinstance(v, str) and v.strip():
@@ -278,6 +285,7 @@ class AcpRunner:
                 json.dumps(
                     {
                         "conversations": self._conversations,
+                        "previous_conversations": self._prev_conversations,
                         "models": self._models,
                         "efforts": self._efforts,
                         "backends": self._backends,
@@ -851,15 +859,46 @@ class AcpRunner:
         self._untrack_child_pid(pid, backend=live_backend)
         return True
 
-    async def reset(self, session_key: str) -> None:
+    async def reset(self, session_key: str) -> bool:
+        """Reset conversation for `session_key`, archiving previous ID so `/undo` can restore it.
+
+        Returns True if an existing conversation was archived.
+        """
         await self.abort(session_key, force_kill=True)
         eff_backend = self.effective_backend(session_key)
         pkey, _, _ = self.resolve_persona(session_key, backend=eff_backend)
         conv_key = self._conv_storage_key(session_key, pkey, backend=eff_backend)
-        if conv_key in self._conversations:
-            self._conversations.pop(conv_key, None)
+        archived = False
+        old_id = self._conversations.pop(conv_key, None)
+        if old_id:
+            stack = self._prev_conversations.setdefault(conv_key, [])
+            if not stack or stack[-1] != old_id:
+                stack.append(old_id)
+            if len(stack) > 3:
+                del stack[:-3]
+            archived = True
             self._save_sessions()
         self._maybe_schedule_prewarm(session_key, eff_backend)
+        return archived
+
+    async def restore_previous_session(self, session_key: str) -> tuple[bool, str]:
+        """Restore the most recently `/new`-reset conversation ID for `session_key`."""
+        if self.is_busy(session_key):
+            return False, "当前有正在进行的推理轮次，请等待完成或先发 /stop 后再撤回。"
+        eff_backend = self.effective_backend(session_key)
+        pkey, _, _ = self.resolve_persona(session_key, backend=eff_backend)
+        conv_key = self._conv_storage_key(session_key, pkey, backend=eff_backend)
+        stack = self._prev_conversations.get(conv_key) or []
+        if not stack:
+            return False, "没有可撤回的上一条对话记录。"
+        prev_id = stack.pop()
+        if not stack:
+            self._prev_conversations.pop(conv_key, None)
+        await self.abort(session_key, force_kill=True)
+        self._conversations[conv_key] = prev_id
+        self._save_sessions()
+        self._maybe_schedule_prewarm(session_key, eff_backend)
+        return True, prev_id
 
     async def shutdown(self) -> None:
         items = list(self._processes.items())

@@ -128,6 +128,99 @@ class MaaConfigManager:
             raise
         return backup_path
 
+    def list_backups(self, limit: int = 10) -> list[dict[str, Any]]:
+        """List MochiPaw timestamped `.bak` backups of gui.new.json sorted newest-first."""
+        cfg_dir = self.config_path.parent
+        if not cfg_dir.is_dir():
+            return []
+        prefix = f"{self.config_path.name}.mochipaw-"
+        entries: list[tuple[float, str, Path]] = []
+        for p in cfg_dir.iterdir():
+            if not p.is_file():
+                continue
+            name = p.name
+            if not (name.startswith(prefix) and name.endswith(".bak")):
+                continue
+            try:
+                st = p.stat()
+                entries.append((st.st_mtime, name, p))
+            except OSError:
+                continue
+        entries.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        out: list[dict[str, Any]] = []
+        for mtime, name, p in entries[: max(1, int(limit))]:
+            try:
+                size = p.stat().st_size
+            except OSError:
+                size = 0
+            out.append(
+                {
+                    "filename": name,
+                    "path": str(p),
+                    "size_bytes": size,
+                    "modified_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(mtime)),
+                }
+            )
+        return out
+
+    def restore_backup(
+        self,
+        backup_name: str | None = None,
+        *,
+        profile: str | None = None,
+    ) -> dict[str, Any]:
+        """Validate and atomically restore gui.new.json from a MochiPaw `.bak` backup."""
+        self._ensure_maa_not_running()
+        cfg_dir = self.config_path.parent.resolve()
+        prefix = f"{self.config_path.name}.mochipaw-"
+
+        chosen_path: Path | None = None
+        if backup_name and str(backup_name).strip():
+            raw_name = str(backup_name).strip()
+            if "/" in raw_name or "\\" in raw_name or ".." in raw_name:
+                raise ValueError("backup_name 只能是备份文件名，不允许包含路径分隔符。")
+            if not (raw_name.startswith(prefix) and raw_name.endswith(".bak")):
+                raise ValueError(f"backup_name 必须是 MochiPaw 生成的备份文件（以 {prefix} 开头且以 .bak 结尾）。")
+            cand = (cfg_dir / raw_name).resolve()
+            if cand.parent != cfg_dir or not cand.is_file():
+                raise FileNotFoundError(f"未找到指定备份文件：{raw_name}")
+            chosen_path = cand
+        else:
+            backups = self.list_backups(limit=1)
+            if not backups:
+                raise FileNotFoundError("未找到任何可供回滚的 MochiPaw 历史备份（.bak）。")
+            chosen_path = Path(backups[0]["path"])
+
+        raw_bytes = chosen_path.read_bytes()
+        # Validate JSON integrity before touching target
+        json.loads(raw_bytes.decode("utf-8-sig"))
+
+        pre_restore_backup = ""
+        if self.config_path.is_file():
+            ts = time.strftime("%Y%m%d-%H%M%S")
+            pre_path = self.config_path.with_name(f"{self.config_path.name}.mochipaw-prerestore-{ts}.bak")
+            pre_path.write_bytes(self.config_path.read_bytes())
+            pre_restore_backup = str(pre_path)
+
+        tmp_path = self.config_path.with_name(f"{self.config_path.name}.{os.getpid()}.{int(time.time() * 1000)}.tmp")
+        try:
+            tmp_path.write_bytes(raw_bytes)
+            os.replace(tmp_path, self.config_path)
+        except Exception:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+            raise
+
+        verified = self.get_summary(profile=profile)
+        return {
+            "restored_from": chosen_path.name,
+            "restored_path": str(chosen_path),
+            "pre_restore_backup": pre_restore_backup,
+            "current_profile": verified["current_profile"],
+            "enabled_count": verified["enabled_count"],
+            "enabled_tasks": [t["task_type"] for t in verified["tasks"] if t["enabled"]],
+        }
+
     def get_summary(self, profile: str | None = None) -> dict[str, Any]:
         data, _ = self._read_raw()
         current_profile = profile or data.get("Current") or "Default"
@@ -203,6 +296,7 @@ class MaaConfigManager:
             },
             "post_actions": gui.get("PostActions"),
             "enabled_maa_timers": enabled_timers,
+            "recent_backups": [b["filename"] for b in self.list_backups(limit=5)],
         }
 
     def set_task_switches(
