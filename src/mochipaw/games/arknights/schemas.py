@@ -24,106 +24,10 @@ ARKNIGHTS_SYSTEM_PROMPT = """【明日方舟（MAA + ADB + PRTS + 干员培养�
    - 第二段算料刷图：`arknights_farming_plan`（森空岛实时 Box 与 `/api/v1/game/cultivate/player` 实时仓库物资 + 国服解包表 5 段增量算料，原始库存与需求直喂企鹅物流全局求解），输出加工站合成清单、刷图关卡与预计自然回体天数；也支持 `depot_overrides` 口头微调或 `import_depot_json_path` 导入外部仓库 JSON；用户确认后可用 `arknights_maa_config(action="update", fight_stages=[...])` 将优先关卡写入 MAA `Fight` 作战计划，并可用 `oper_progress={"sync_from_training_plan": true}` 把培养清单按优先级同步置顶到 MAA「干员养成」计划（MAA 严格按顺序执行，只支持精英化/技能等级/专精）；若新干员未收录，调 `arknights_update_gamedata` 刷新国服解包缓存。"""
 
 
-_SHARED_DEVICE_TOOL_NAMES = frozenset({"emulator_control", "screen_capture", "screen_act", "task_manage"})
-
-
-def build_arknights_tool_specs(plugin: Any, *, include_device_tools: bool = True) -> list[ToolSpec]:
-    """Build Arknights MCP ToolSpec definitions bound to `plugin` handlers."""
-    specs = [
-        # --- Emulator & System Schedule (1 consolidated tool) ---
-        ToolSpec(
-            name="emulator_control",
-            description="统一查询与控制 MuMu 12 模拟器：action='status'（默认只读，一次返回模拟器/ADB/前台应用/MAA.exe 占用状态，并同步返回本机精确时间与可选 Windows 计划任务倒计时）；action='start' 拉起模拟器与游戏并等 ADB 就绪；action='stop' 安全关闭模拟器。",
-            parameters={
-                "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": ["status", "start", "stop"],
-                        "description": "操作类型：status（默认只读巡检+看表）、start（拉起模拟器/游戏）、stop（关闭模拟器）。",
-                    },
-                    "launch_game": {
-                        "type": "boolean",
-                        "description": "action='start' 时是否同时拉起明日方舟客户端（默认 true）。",
-                    },
-                    "wait_seconds": {
-                        "type": "integer",
-                        "description": "action='start' 时等待 ADB 就绪的最长秒数（默认 30，最大 120）。",
-                    },
-                    "scheduled_task_name": {
-                        "type": "string",
-                        "description": "action='status' 时可选查询的 Windows 计划任务名（默认使用 arknights.scheduled_task_name 配置；未配置或传空字符串则跳过）。",
-                    },
-                    "force": {
-                        "type": "boolean",
-                        "description": "action='stop' 时是否忽略活动任务检测强制关闭模拟器（默认 false）。",
-                    },
-                },
-                "required": [],
-            },
-            handler=plugin._tool_emulator_control,
-        ),
-        # --- Screen OCR & ADB Interaction (2 consolidated tools) ---
-        ToolSpec(
-            name="screen_capture",
-            description="截取当前模拟器游戏画面。默认只返回紧凑的 Windows 原生 OCR 文字及 0~1000 中心坐标与本地截图路径（不向 AI 上下文塞图片以保持高速响应）；仅在需要看无文字图标、异常弹窗或星级时传 include_image=true。",
-            parameters={
-                "type": "object",
-                "properties": {
-                    "include_image": {
-                        "type": "boolean",
-                        "description": "是否把截图图片回传给 AI 上下文（默认 false，仅返回 OCR 文字与中心坐标；仅在纯图标按钮、异常排障或核验星级时设为 true）。",
-                    },
-                    "draw_grid": {
-                        "type": "boolean",
-                        "description": "当 include_image=true 时，是否在给 AI 查看的画面上绘制 0~1000 归一化坐标网格（默认 true）。",
-                    },
-                    "include_ocr": {
-                        "type": "boolean",
-                        "description": "是否同时运行 Windows 原生 OCR 并返回画面中所有按钮文字的 0~1000 中心坐标（默认 true）。",
-                    },
-                    "send_to_qq": {
-                        "type": "boolean",
-                        "description": "是否把干净无网格的实时截图发送给 QQ 用户（默认 false；不会顺带把图塞进 AI 上下文）。",
-                    },
-                },
-                "required": [],
-            },
-            handler=plugin._tool_screen_capture,
-        ),
-        ToolSpec(
-            name="screen_act",
-            description="通过 ADB 操控模拟器屏幕（支持 4 种动作，可省略 action 按参数自动推断）：tap_text 按 OCR 按钮文字精准点击（优先推荐，如“开始行动”“终端”“DS-1”）；tap 点击 0~1000 归一化坐标；swipe 滑动（x,y → x2,y2）；key 发送系统按键（BACK/HOME/ENTER）。点击后默认返回最新 OCR 文字坐标不塞图。",
-            parameters={
-                "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": ["tap_text", "tap", "swipe", "key"],
-                        "description": "动作类型：tap_text（按文字点）、tap（按坐标点）、swipe（滑动）、key（系统按键）。省略时按入参自动推断。",
-                    },
-                    "text": {"type": "string", "description": "tap_text：要点击的目标按钮文字（忽略空格与大小写，支持子串匹配）。"},
-                    "exact": {"type": "boolean", "description": "tap_text：是否严格完全匹配文字（默认 false）。"},
-                    "occurrence": {"type": "integer", "description": "tap_text：有多个匹配项时点第几个（从 1 开始，默认 1）。"},
-                    "offset_x": {"type": "number", "description": "tap_text：识别中心 X 的 0~1000 归一化偏移量（默认 0）。"},
-                    "offset_y": {"type": "number", "description": "tap_text：识别中心 Y 的 0~1000 归一化偏移量（默认 0）。"},
-                    "x": {"type": "number", "description": "tap 坐标 X 或 swipe 起点 X（normalized=true 时范围 0~1000；swipe 也兼容 x1）。"},
-                    "y": {"type": "number", "description": "tap 坐标 Y 或 swipe 起点 Y（normalized=true 时范围 0~1000；swipe 也兼容 y1）。"},
-                    "x1": {"type": "number", "description": "swipe 起点 X 别名（等价于 x）。"},
-                    "y1": {"type": "number", "description": "swipe 起点 Y 别名（等价于 y）。"},
-                    "x2": {"type": "number", "description": "swipe 终点 X。"},
-                    "y2": {"type": "number", "description": "swipe 终点 Y。"},
-                    "duration_ms": {"type": "integer", "description": "swipe 滑动持续毫秒数（默认 350）。"},
-                    "key": {"type": "string", "description": "key：Android 按键名（BACK/HOME/ENTER）或数字 keycode。"},
-                    "normalized": {"type": "boolean", "description": "tap/swipe 是否使用 0~1000 归一化坐标（默认 true）。"},
-                    "wait_after_ms": {"type": "integer", "description": "tap/tap_text 点击后等待画面响应的毫秒数（默认 900）。"},
-                    "capture_after": {"type": "boolean", "description": "tap/tap_text 点击后是否自动回传最新 OCR 文字坐标（默认 true）。"},
-                    "include_image": {"type": "boolean", "description": "capture_after=true 时是否一并把截图图片回传给 AI（默认 false）。"},
-                },
-                "required": [],
-            },
-            handler=plugin._tool_screen_act,
-        ),
+def build_arknights_tool_specs(plugin: Any, *, include_device_tools: bool = False) -> list[ToolSpec]:
+    """Build Arknights-specific MCP ToolSpec definitions (device/task tools live in HostDevicePlugin)."""
+    del include_device_tools
+    return [
         # --- PRTS Copilot & Native Daily (2 tools) ---
         ToolSpec(
             name="arknights_copilot",
@@ -306,36 +210,6 @@ def build_arknights_tool_specs(plugin: Any, *, include_device_tools: bool = True
             },
             handler=plugin._tool_maa_update,
         ),
-        # --- Background Task Management (1 consolidated tool) ---
-        ToolSpec(
-            name="task_manage",
-            description="管理后台游戏任务（抄作业 / MAA.exe 日常）：action='status'（默认）查当前与近期任务；action='stop' 立即中止运行中任务；action='wait' 同步等待任务完成并返回最新画面 OCR（QQ 模式下一般依赖反向回调，无需 wait）。",
-            parameters={
-                "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": ["status", "stop", "wait"],
-                        "description": "操作类型：status（默认查询）、stop（中止任务）、wait（同步等待）。",
-                    },
-                    "task_id": {"type": "string", "description": "stop/wait：可选，指定任务 ID；留空作用于当前活动任务。"},
-                    "timeout_seconds": {
-                        "type": "integer",
-                        "description": "wait：单次最多等待秒数（默认 45，最大 180；超时不中止任务）。",
-                    },
-                    "capture_screenshot": {
-                        "type": "boolean",
-                        "description": "wait：返回时是否自动截屏并跑 OCR（默认 true）。",
-                    },
-                    "include_image": {
-                        "type": "boolean",
-                        "description": "wait：capture_screenshot=true 时是否把截图图片回传给 AI（默认 false）。",
-                    },
-                },
-                "required": [],
-            },
-            handler=plugin._tool_task_manage,
-        ),
         # --- Operator Training Planner (Issue #3) ---
         ToolSpec(
             name="arknights_training_recommend",
@@ -507,6 +381,3 @@ def build_arknights_tool_specs(plugin: Any, *, include_device_tools: bool = True
             handler=plugin._tool_update_gamedata,
         ),
     ]
-    if include_device_tools:
-        return specs
-    return [s for s in specs if s.name not in _SHARED_DEVICE_TOOL_NAMES]

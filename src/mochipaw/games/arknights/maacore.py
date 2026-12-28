@@ -91,8 +91,59 @@ def _load_maa_resources_native(dll: Any, maa_dir: Path) -> list[Path]:
     return loaded
 
 
+async def _run_mock_tasks(
+    tasks: list[tuple[str, dict[str, Any]]],
+    *,
+    on_event: EventCallback | None = None,
+    cancel_event: asyncio.Event | None = None,
+) -> MaaRunSummary:
+    t0 = time.monotonic()
+    task_types = [t[0] for t in tasks]
+    summary = MaaRunSummary(ok=True, stopped=False, task_types=task_types)
+
+    async def _emit(msg_id: int, details: dict[str, Any]) -> None:
+        evt = MaaEvent(
+            msg_id=msg_id,
+            name=MAA_MSG_NAMES.get(msg_id, f"Msg_{msg_id}"),
+            details=details,
+            raw=json.dumps(details, ensure_ascii=False),
+        )
+        summary.events.append(evt)
+        if on_event is not None:
+            await on_event(evt)
+
+    for task_type, params in tasks:
+        if cancel_event and cancel_event.is_set():
+            summary.stopped = True
+            summary.ok = False
+            await _emit(10004, {"taskchain": task_type, "mock": True})
+            break
+
+        await _emit(10001, {"taskchain": task_type, "params": params, "mock": True})
+        await asyncio.sleep(0.15)
+
+        if cancel_event and cancel_event.is_set():
+            summary.stopped = True
+            summary.ok = False
+            await _emit(10004, {"taskchain": task_type, "mock": True})
+            break
+
+        await _emit(10002, {"taskchain": task_type, "mock": True})
+        summary.completed_chains.append(task_type)
+
+    if not summary.stopped:
+        await _emit(3, {"mock": True})
+
+    summary.duration_seconds = time.monotonic() - t0
+    return summary
+
+
 class MaaCoreEngine:
-    """Thread-safe Python wrapper over MaaCore.dll with async streaming events and mock support."""
+    """Parent-process MaaCore orchestrator: runs MaaCore.dll strictly in isolated worker subprocesses (or mock mode).
+
+    Never loads MaaCore.dll inside the resident server process so DLL handles are always released on task exit,
+    enabling zero-downtime MAA updates.
+    """
 
     def __init__(
         self,
@@ -103,8 +154,9 @@ class MaaCoreEngine:
         touch_mode: str = "MiniTouch",
         guard_maa_gui_process: bool = True,
         mock_mode: bool = False,
-        isolate_process: bool = True,
+        isolate_process: bool = True,  # Kept for constructor compatibility; worker isolation is always used
     ) -> None:
+        del isolate_process
         self.maa_dir = Path(maa_dir)
         self.adb_path = adb_path
         self.adb_address = adb_address
@@ -112,16 +164,8 @@ class MaaCoreEngine:
         self.touch_mode = touch_mode
         self.guard_maa_gui_process = guard_maa_gui_process
         self.mock_mode = mock_mode
-        self.isolate_process = isolate_process
+        self.isolate_process = True
 
-        self._dll: Any = None
-        self._dll_dir_handle: Any = None
-        self._handle: Any = None
-        self._callback_ref: Any = None
-        self._event_queue: queue.Queue[MaaEvent] = queue.Queue()
-        self._lock = threading.Lock()
-        self._initialized = False
-        self._connected = False
         self._active_worker: asyncio.subprocess.Process | None = None
         self._worker_stop_requested: bool = False
 
@@ -132,91 +176,8 @@ class MaaCoreEngine:
             return "检测到桌面版 MAA.exe 正在运行（可能是定时日常任务正在执行），为避免抢占模拟器，已拒绝同时启动 MaaCore。"
         return None
 
-    def _load_native(self) -> None:
-        if self._initialized:
-            return
-        if os.name != "nt":
-            raise RuntimeError("Native MaaCore.dll execution requires Windows (or enable arknights.mock_mode).")
-        dll_path = self.maa_dir / "MaaCore.dll"
-        if not dll_path.is_file():
-            raise FileNotFoundError(f"MaaCore.dll not found at {dll_path}")
-
-        if hasattr(os, "add_dll_directory"):
-            self._dll_dir_handle = os.add_dll_directory(str(self.maa_dir))
-
-        dll = ctypes.WinDLL(str(dll_path))
-
-        cb_type = ctypes.WINFUNCTYPE(None, ctypes.c_int, ctypes.c_char_p, ctypes.c_void_p)
-        dll.AsstSetUserDir.argtypes = [ctypes.c_char_p]
-        dll.AsstSetUserDir.restype = ctypes.c_uint8
-        dll.AsstLoadResource.argtypes = [ctypes.c_char_p]
-        dll.AsstLoadResource.restype = ctypes.c_uint8
-        dll.AsstCreateEx.argtypes = [cb_type, ctypes.c_void_p]
-        dll.AsstCreateEx.restype = ctypes.c_void_p
-        dll.AsstConnect.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p]
-        dll.AsstConnect.restype = ctypes.c_uint8
-        dll.AsstSetInstanceOption.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_char_p]
-        dll.AsstSetInstanceOption.restype = ctypes.c_uint8
-        dll.AsstAppendTask.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
-        dll.AsstAppendTask.restype = ctypes.c_int
-        dll.AsstStart.argtypes = [ctypes.c_void_p]
-        dll.AsstStart.restype = ctypes.c_uint8
-        dll.AsstStop.argtypes = [ctypes.c_void_p]
-        dll.AsstStop.restype = ctypes.c_uint8
-        dll.AsstRunning.argtypes = [ctypes.c_void_p]
-        dll.AsstRunning.restype = ctypes.c_uint8
-        dll.AsstDestroy.argtypes = [ctypes.c_void_p]
-        dll.AsstDestroy.restype = None
-
-        def _on_callback(msg_id: int, details_ptr: bytes | None, _custom: Any) -> None:
-            raw = details_ptr.decode("utf-8", errors="replace") if details_ptr else ""
-            try:
-                parsed = json.loads(raw) if raw else {}
-            except json.JSONDecodeError:
-                parsed = {"raw": raw}
-            evt = MaaEvent(
-                msg_id=int(msg_id),
-                name=MAA_MSG_NAMES.get(int(msg_id), f"Msg_{msg_id}"),
-                details=parsed if isinstance(parsed, dict) else {"value": parsed},
-                raw=raw,
-            )
-            self._event_queue.put(evt)
-
-        self._callback_ref = cb_type(_on_callback)
-        maa_dir_bytes = str(self.maa_dir).encode("utf-8")
-
-        dll.AsstSetUserDir(maa_dir_bytes)
-        _load_maa_resources_native(dll, self.maa_dir)
-
-        handle = dll.AsstCreateEx(self._callback_ref, None)
-        if not handle:
-            raise RuntimeError("AsstCreateEx returned NULL handle.")
-
-        if self.touch_mode:
-            dll.AsstSetInstanceOption(handle, INSTANCE_OPTION_TOUCH_MODE, self.touch_mode.encode("utf-8"))
-
-        self._dll = dll
-        self._handle = handle
-        self._initialized = True
-
-    def _ensure_connected_native(self) -> None:
-        self._load_native()
-        if self._connected:
-            return
-        ok = self._dll.AsstConnect(
-            self._handle,
-            self.adb_path.encode("utf-8"),
-            self.adb_address.encode("utf-8"),
-            self.connect_config.encode("utf-8"),
-        )
-        if not ok:
-            raise RuntimeError(
-                f"MaaCore AsstConnect failed (adb={self.adb_path}, address={self.adb_address}, config={self.connect_config})"
-            )
-        self._connected = True
-
     def stop_now(self) -> None:
-        """Immediately request MaaCore (in-process or isolated worker) to stop any running tasks."""
+        """Immediately request the active isolated MaaCore worker subprocess to stop."""
         if self._active_worker is not None and self._active_worker.returncode is None:
             self._worker_stop_requested = True
             stdin = self._active_worker.stdin
@@ -225,14 +186,6 @@ class MaaCoreEngine:
                     stdin.write(b'{"cmd":"stop"}\n')
                 except Exception as exc:
                     logger.warning("Failed to write stop command to MaaCore worker: %s", exc)
-            return
-        if self.mock_mode:
-            return
-        if self._dll and self._handle:
-            try:
-                self._dll.AsstStop(self._handle)
-            except Exception as exc:
-                logger.warning("AsstStop failed: %s", exc)
 
     def destroy(self) -> None:
         worker = self._active_worker
@@ -241,22 +194,7 @@ class MaaCoreEngine:
                 worker.terminate()
             except Exception:
                 pass
-        with self._lock:
-            if self._dll and self._handle:
-                try:
-                    self._dll.AsstStop(self._handle)
-                    self._dll.AsstDestroy(self._handle)
-                except Exception:
-                    pass
-            self._handle = None
-            self._initialized = False
-            self._connected = False
-            if self._dll_dir_handle is not None:
-                try:
-                    self._dll_dir_handle.close()
-                except Exception:
-                    pass
-                self._dll_dir_handle = None
+        self._active_worker = None
 
     async def run_tasks(
         self,
@@ -265,7 +203,7 @@ class MaaCoreEngine:
         cancel_event: asyncio.Event | None = None,
         timeout_seconds: float = 1800.0,
     ) -> MaaRunSummary:
-        """Execute a sequence of MAA tasks and stream events back to the caller."""
+        """Execute a sequence of MAA tasks in mock mode or an isolated worker subprocess."""
         if not tasks:
             return MaaRunSummary(ok=True, stopped=False, task_types=[], errors=[])
 
@@ -274,17 +212,9 @@ class MaaCoreEngine:
             raise RuntimeError(conflict)
 
         if self.mock_mode:
-            return await self._run_mock(tasks, on_event=on_event, cancel_event=cancel_event)
+            return await _run_mock_tasks(tasks, on_event=on_event, cancel_event=cancel_event)
 
-        if self.isolate_process:
-            return await self._run_in_worker(
-                tasks,
-                on_event=on_event,
-                cancel_event=cancel_event,
-                timeout_seconds=timeout_seconds,
-            )
-
-        return await self._run_native(
+        return await self._run_in_worker(
             tasks,
             on_event=on_event,
             cancel_event=cancel_event,
@@ -295,7 +225,6 @@ class MaaCoreEngine:
         env = dict(os.environ)
         env["PYTHONUTF8"] = "1"
         env["PYTHONIOENCODING"] = "utf-8"
-        # Ensure `src` is importable when running directly from a source checkout
         src_root = str(Path(__file__).resolve().parents[3])
         existing_pp = env.get("PYTHONPATH", "")
         parts = [p for p in existing_pp.split(os.pathsep) if p]
@@ -343,9 +272,7 @@ class MaaCoreEngine:
                         if len(stderr_lines) > 25:
                             stderr_lines[:] = stderr_lines[-25:]
                         logger.debug("[maa-worker stderr] %s", ln)
-            except asyncio.CancelledError:
-                pass
-            except Exception:
+            except (asyncio.CancelledError, Exception):
                 pass
 
         async def _watch_cancel() -> None:
@@ -358,7 +285,6 @@ class MaaCoreEngine:
                     if proc.stdin is not None and not proc.stdin.is_closing():
                         proc.stdin.write(b'{"cmd":"stop"}\n')
                         await proc.stdin.drain()
-                    # Give AsstStop a brief window to shut down cleanly before forcing worker exit
                     try:
                         await asyncio.wait_for(proc.wait(), timeout=8.0)
                     except asyncio.TimeoutError:
@@ -385,7 +311,6 @@ class MaaCoreEngine:
                 "adb_address": self.adb_address,
                 "connect_config": self.connect_config,
                 "touch_mode": self.touch_mode,
-                "guard_maa_gui_process": False,  # Already checked in parent
                 "mock_mode": bool(worker_mock_mode),
                 "tasks": [[tt, params] for tt, params in tasks],
                 "timeout_seconds": float(timeout_seconds),
@@ -486,55 +411,141 @@ class MaaCoreEngine:
         tail = " | ".join(stderr_lines[-5:])
         raise RuntimeError(f"MaaCore worker exited unexpectedly (code={proc.returncode}): {tail}")
 
-    async def _run_mock(
-        self,
-        tasks: list[tuple[str, dict[str, Any]]],
-        on_event: EventCallback | None = None,
-        cancel_event: asyncio.Event | None = None,
-    ) -> MaaRunSummary:
-        t0 = time.monotonic()
-        task_types = [t[0] for t in tasks]
-        summary = MaaRunSummary(ok=True, stopped=False, task_types=task_types)
 
-        async def _emit(msg_id: int, details: dict[str, Any]) -> None:
+class _NativeMaaCoreWorker:
+    """Subprocess-only ctypes runtime that loads MaaCore.dll exclusively inside `--worker`."""
+
+    def __init__(
+        self,
+        *,
+        maa_dir: str | Path,
+        adb_path: str,
+        adb_address: str,
+        connect_config: str = "General",
+        touch_mode: str = "MiniTouch",
+    ) -> None:
+        self.maa_dir = Path(maa_dir)
+        self.adb_path = adb_path
+        self.adb_address = adb_address
+        self.connect_config = connect_config
+        self.touch_mode = touch_mode
+        self._dll: Any = None
+        self._dll_dir_handle: Any = None
+        self._handle: Any = None
+        self._callback_ref: Any = None
+        self._event_queue: queue.Queue[MaaEvent] = queue.Queue()
+        self._lock = threading.Lock()
+        self._initialized = False
+        self._connected = False
+
+    def _load_native(self) -> None:
+        if self._initialized:
+            return
+        if os.name != "nt":
+            raise RuntimeError("Native MaaCore.dll execution requires Windows (or enable arknights.mock_mode).")
+        dll_path = self.maa_dir / "MaaCore.dll"
+        if not dll_path.is_file():
+            raise FileNotFoundError(f"MaaCore.dll not found at {dll_path}")
+
+        if hasattr(os, "add_dll_directory"):
+            self._dll_dir_handle = os.add_dll_directory(str(self.maa_dir))
+
+        dll = ctypes.WinDLL(str(dll_path))
+        cb_type = ctypes.WINFUNCTYPE(None, ctypes.c_int, ctypes.c_char_p, ctypes.c_void_p)
+        dll.AsstSetUserDir.argtypes = [ctypes.c_char_p]
+        dll.AsstSetUserDir.restype = ctypes.c_uint8
+        dll.AsstLoadResource.argtypes = [ctypes.c_char_p]
+        dll.AsstLoadResource.restype = ctypes.c_uint8
+        dll.AsstCreateEx.argtypes = [cb_type, ctypes.c_void_p]
+        dll.AsstCreateEx.restype = ctypes.c_void_p
+        dll.AsstConnect.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p]
+        dll.AsstConnect.restype = ctypes.c_uint8
+        dll.AsstSetInstanceOption.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_char_p]
+        dll.AsstSetInstanceOption.restype = ctypes.c_uint8
+        dll.AsstAppendTask.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
+        dll.AsstAppendTask.restype = ctypes.c_int
+        dll.AsstStart.argtypes = [ctypes.c_void_p]
+        dll.AsstStart.restype = ctypes.c_uint8
+        dll.AsstStop.argtypes = [ctypes.c_void_p]
+        dll.AsstStop.restype = ctypes.c_uint8
+        dll.AsstRunning.argtypes = [ctypes.c_void_p]
+        dll.AsstRunning.restype = ctypes.c_uint8
+        dll.AsstDestroy.argtypes = [ctypes.c_void_p]
+        dll.AsstDestroy.restype = None
+
+        def _on_callback(msg_id: int, details_ptr: bytes | None, _custom: Any) -> None:
+            raw = details_ptr.decode("utf-8", errors="replace") if details_ptr else ""
+            try:
+                parsed = json.loads(raw) if raw else {}
+            except json.JSONDecodeError:
+                parsed = {"raw": raw}
             evt = MaaEvent(
-                msg_id=msg_id,
-                name=MAA_MSG_NAMES.get(msg_id, f"Msg_{msg_id}"),
-                details=details,
-                raw=json.dumps(details, ensure_ascii=False),
+                msg_id=int(msg_id),
+                name=MAA_MSG_NAMES.get(int(msg_id), f"Msg_{msg_id}"),
+                details=parsed if isinstance(parsed, dict) else {"value": parsed},
+                raw=raw,
             )
-            summary.events.append(evt)
-            if on_event is not None:
-                await on_event(evt)
+            self._event_queue.put(evt)
 
-        for task_type, params in tasks:
-            if cancel_event and cancel_event.is_set():
-                summary.stopped = True
-                summary.ok = False
-                await _emit(10004, {"taskchain": task_type, "mock": True})
-                break
+        self._callback_ref = cb_type(_on_callback)
+        dll.AsstSetUserDir(str(self.maa_dir).encode("utf-8"))
+        _load_maa_resources_native(dll, self.maa_dir)
 
-            await _emit(10001, {"taskchain": task_type, "params": params, "mock": True})
-            await asyncio.sleep(0.15)
+        handle = dll.AsstCreateEx(self._callback_ref, None)
+        if not handle:
+            raise RuntimeError("AsstCreateEx returned NULL handle.")
+        if self.touch_mode:
+            dll.AsstSetInstanceOption(handle, INSTANCE_OPTION_TOUCH_MODE, self.touch_mode.encode("utf-8"))
 
-            if cancel_event and cancel_event.is_set():
-                summary.stopped = True
-                summary.ok = False
-                await _emit(10004, {"taskchain": task_type, "mock": True})
-                break
+        self._dll = dll
+        self._handle = handle
+        self._initialized = True
 
-            await _emit(10002, {"taskchain": task_type, "mock": True})
-            summary.completed_chains.append(task_type)
+    def _ensure_connected(self) -> None:
+        self._load_native()
+        if self._connected:
+            return
+        ok = self._dll.AsstConnect(
+            self._handle,
+            self.adb_path.encode("utf-8"),
+            self.adb_address.encode("utf-8"),
+            self.connect_config.encode("utf-8"),
+        )
+        if not ok:
+            raise RuntimeError(
+                f"MaaCore AsstConnect failed (adb={self.adb_path}, address={self.adb_address}, config={self.connect_config})"
+            )
+        self._connected = True
 
-        if not summary.stopped:
-            await _emit(3, {"mock": True})
+    def stop_now(self) -> None:
+        if self._dll and self._handle:
+            try:
+                self._dll.AsstStop(self._handle)
+            except Exception as exc:
+                logger.warning("AsstStop failed: %s", exc)
 
-        summary.duration_seconds = time.monotonic() - t0
-        return summary
+    def destroy(self) -> None:
+        with self._lock:
+            if self._dll and self._handle:
+                try:
+                    self._dll.AsstStop(self._handle)
+                    self._dll.AsstDestroy(self._handle)
+                except Exception:
+                    pass
+            self._handle = None
+            self._initialized = False
+            self._connected = False
+            if self._dll_dir_handle is not None:
+                try:
+                    self._dll_dir_handle.close()
+                except Exception:
+                    pass
+                self._dll_dir_handle = None
 
-    async def _run_native(
+    async def run(
         self,
         tasks: list[tuple[str, dict[str, Any]]],
+        *,
         on_event: EventCallback | None = None,
         cancel_event: asyncio.Event | None = None,
         timeout_seconds: float = 1800.0,
@@ -545,10 +556,9 @@ class MaaCoreEngine:
 
         def _prepare_and_start() -> None:
             with self._lock:
-                self._ensure_connected_native()
+                self._ensure_connected()
                 if self._dll.AsstRunning(self._handle):
                     raise RuntimeError("MaaCore is already running another task.")
-                # Drain stale events
                 while not self._event_queue.empty():
                     try:
                         self._event_queue.get_nowait()
@@ -582,7 +592,6 @@ class MaaCoreEngine:
                 summary.errors.append(f"MaaCore task timed out after {timeout_seconds:.0f}s")
                 await asyncio.to_thread(self.stop_now)
 
-            # Drain events
             all_done = False
             while True:
                 try:
@@ -590,7 +599,7 @@ class MaaCoreEngine:
                 except queue.Empty:
                     break
 
-                if evt.msg_id != 20001:  # Filter noisy SubTaskStart
+                if evt.msg_id != 20001:
                     summary.events.append(evt)
                 if evt.msg_id == 10002:
                     chain = str(evt.details.get("taskchain", ""))
@@ -610,7 +619,6 @@ class MaaCoreEngine:
 
             running = await asyncio.to_thread(lambda: bool(self._dll and self._handle and self._dll.AsstRunning(self._handle)))
             if all_done or not running:
-                # One final drain after running becomes False
                 while True:
                     try:
                         evt = self._event_queue.get_nowait()
@@ -656,16 +664,6 @@ async def _run_worker_main() -> int:
         _worker_emit({"type": "error", "error": f"Invalid MaaCore worker job JSON: {exc}"})
         return 1
 
-    engine = MaaCoreEngine(
-        maa_dir=job["maa_dir"],
-        adb_path=job["adb_path"],
-        adb_address=job["adb_address"],
-        connect_config=str(job.get("connect_config") or "General"),
-        touch_mode=str(job.get("touch_mode") or "MiniTouch"),
-        guard_maa_gui_process=bool(job.get("guard_maa_gui_process", False)),
-        mock_mode=bool(job.get("mock_mode", False)),
-        isolate_process=False,
-    )
     tasks: list[tuple[str, dict[str, Any]]] = [
         (str(item[0]), item[1] if isinstance(item[1], dict) else {})
         for item in (job.get("tasks") or [])
@@ -673,6 +671,16 @@ async def _run_worker_main() -> int:
     timeout_seconds = float(job.get("timeout_seconds") or 1800.0)
     cancel_event = asyncio.Event()
     loop = asyncio.get_running_loop()
+
+    worker: _NativeMaaCoreWorker | None = None
+    if not bool(job.get("mock_mode", False)):
+        worker = _NativeMaaCoreWorker(
+            maa_dir=job["maa_dir"],
+            adb_path=job["adb_path"],
+            adb_address=job["adb_address"],
+            connect_config=str(job.get("connect_config") or "General"),
+            touch_mode=str(job.get("touch_mode") or "MiniTouch"),
+        )
 
     def _stdin_stop_listener() -> None:
         try:
@@ -686,7 +694,8 @@ async def _run_worker_main() -> int:
                     continue
                 if isinstance(cmd_obj, dict) and cmd_obj.get("cmd") == "stop":
                     loop.call_soon_threadsafe(cancel_event.set)
-                    engine.stop_now()
+                    if worker is not None:
+                        worker.stop_now()
                     break
         except Exception:
             pass
@@ -706,12 +715,15 @@ async def _run_worker_main() -> int:
         )
 
     try:
-        summary = await engine.run_tasks(
-            tasks,
-            on_event=_on_event,
-            cancel_event=cancel_event,
-            timeout_seconds=timeout_seconds,
-        )
+        if worker is None:
+            summary = await _run_mock_tasks(tasks, on_event=_on_event, cancel_event=cancel_event)
+        else:
+            summary = await worker.run(
+                tasks,
+                on_event=_on_event,
+                cancel_event=cancel_event,
+                timeout_seconds=timeout_seconds,
+            )
         _worker_emit(
             {
                 "type": "summary",
@@ -728,7 +740,8 @@ async def _run_worker_main() -> int:
         _worker_emit({"type": "error", "error": f"{type(exc).__name__}: {exc}"})
         return 1
     finally:
-        engine.destroy()
+        if worker is not None:
+            worker.destroy()
 
 
 if __name__ == "__main__":

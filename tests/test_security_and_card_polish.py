@@ -306,7 +306,6 @@ class MarkdownCardAndHardcodingTests(unittest.IsolatedAsyncioTestCase):
             repo / "src" / "mochipaw" / "room" / "hub.py",
             repo / "src" / "mochipaw" / "games" / "emulator" / "system_info.py",
             repo / "src" / "mochipaw" / "games" / "runtime" / "device_plugin.py",
-            repo / "src" / "mochipaw" / "games" / "arknights" / "tools_screen.py",
             repo / "src" / "mochipaw" / "games" / "arknights" / "schemas.py",
             repo / "integrations" / "agy-plugin" / "mochipaw" / "rules" / "AGENTS.md",
             repo / "integrations" / "agy-plugin" / "mochipaw" / "skills" / "arknights-automation" / "SKILL.md",

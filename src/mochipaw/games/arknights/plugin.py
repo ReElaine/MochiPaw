@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+from typing import Any
 
 from mochipaw.config import AppConfig
 from mochipaw.core.registry import ToolRegistry
 from mochipaw.core.task_manager import TaskManager, TaskRecord
+from mochipaw.core.types import SessionContext, ToolResult
 from mochipaw.games.arknights.depot import DepotCacheStore
 from mochipaw.games.arknights.gamedata import ArknightsGameData
 from mochipaw.games.arknights.maa_config import MaaConfigManager
@@ -22,10 +24,10 @@ from mochipaw.games.arknights.schemas import ARKNIGHTS_SYSTEM_PROMPT, build_arkn
 from mochipaw.games.arknights.skland import SklandClient
 from mochipaw.games.arknights.tools_maa import _ArknightsMaaToolsMixin
 from mochipaw.games.arknights.tools_planner import _ArknightsPlannerToolsMixin
-from mochipaw.games.arknights.tools_screen import _ArknightsScreenToolsMixin
 from mochipaw.games.base import GamePlugin
 from mochipaw.games.emulator.adb import ADBController
 from mochipaw.games.emulator.mumu import MuMuController, is_windows_process_running
+from mochipaw.games.runtime.device_plugin import HostDevicePlugin
 
 logger = logging.getLogger(__name__)
 
@@ -33,7 +35,6 @@ __all__ = ["ARKNIGHTS_SYSTEM_PROMPT", "ArknightsPlugin"]
 
 
 class ArknightsPlugin(
-    _ArknightsScreenToolsMixin,
     _ArknightsMaaToolsMixin,
     _ArknightsPlannerToolsMixin,
     GamePlugin,
@@ -58,6 +59,7 @@ class ArknightsPlugin(
         depot: DepotCacheStore | None = None,
         penguin: PenguinPlannerClient | None = None,
         maa_exe_command_override: list[str] | None = None,
+        host_device: HostDevicePlugin | None = None,
         register_device_tools: bool = True,
     ) -> None:
         self.config = config
@@ -67,17 +69,23 @@ class ArknightsPlugin(
         self.ensure_directories()
         mock = config.arknights.mock_mode
 
-        self.adb = adb or ADBController(
+        self.adb = adb or (host_device.adb if host_device is not None else None) or ADBController(
             adb_path=config.emulator.adb_path,
             address=config.emulator.adb_address,
             screenshot_dir=config.runtime.screenshot_dir,
             mock_mode=mock,
         )
-        self.mumu = mumu or MuMuController(
+        self.mumu = mumu or (host_device.mumu if host_device is not None else None) or MuMuController(
             manager_path=config.emulator.mumu_manager_path,
             main_path=config.emulator.mumu_main_path,
             index=config.emulator.mumu_index,
             mock_mode=mock,
+        )
+        self._device = host_device or HostDevicePlugin(
+            config=config,
+            task_manager=task_manager,
+            adb=self.adb,
+            mumu=self.mumu,
         )
         self.maacore = maacore or MaaCoreEngine(
             maa_dir=config.arknights.maa_dir,
@@ -254,6 +262,39 @@ class ArknightsPlugin(
     async def shutdown(self) -> None:
         self.maacore.destroy()
 
+    # Thin delegation helpers so direct callers reuse HostDevicePlugin without duplicate logic
+    async def _tool_emulator_control(self, args: dict[str, Any], ctx: SessionContext) -> ToolResult:
+        return await self._device._tool_emulator_control(args, ctx)
+
+    async def _tool_emulator_status(self, args: dict[str, Any], ctx: SessionContext) -> ToolResult:
+        return await self._device._tool_emulator_status(args, ctx)
+
+    async def _tool_emulator_start(self, args: dict[str, Any], ctx: SessionContext) -> ToolResult:
+        return await self._device._tool_emulator_start(args, ctx)
+
+    async def _tool_emulator_stop(self, args: dict[str, Any], ctx: SessionContext) -> ToolResult:
+        return await self._device._tool_emulator_stop(args, ctx)
+
+    async def _tool_screen_capture(self, args: dict[str, Any], ctx: SessionContext) -> ToolResult:
+        return await self._device._tool_screen_capture(args, ctx)
+
+    async def _tool_screen_act(self, args: dict[str, Any], ctx: SessionContext) -> ToolResult:
+        return await self._device._tool_screen_act(args, ctx)
+
+    async def _tool_task_manage(self, args: dict[str, Any], ctx: SessionContext) -> ToolResult:
+        return await self._device._tool_task_manage(args, ctx)
+
+    async def _tool_task_status(self, args: dict[str, Any], ctx: SessionContext) -> ToolResult:
+        return await self._device._tool_task_manage({"action": "status", **args}, ctx)
+
+    async def _tool_task_stop(self, args: dict[str, Any], ctx: SessionContext) -> ToolResult:
+        return await self._device._tool_task_manage({"action": "stop", **args}, ctx)
+
+    async def _tool_task_wait(self, args: dict[str, Any], ctx: SessionContext) -> ToolResult:
+        return await self._device._tool_task_manage({"action": "wait", **args}, ctx)
+
     def register_tools(self, registry: ToolRegistry) -> None:
-        for spec in build_arknights_tool_specs(self, include_device_tools=self._register_device_tools):
+        if self._register_device_tools:
+            self._device.register_tools(registry)
+        for spec in build_arknights_tool_specs(self):
             registry.register(spec)

@@ -98,16 +98,6 @@ class _ArknightsMaaToolsMixin:
             return await self._tool_run_copilot(args, ctx)
         return ToolResult(output={"error": f"不支持的 arknights_copilot action: {raw_action}"}, is_error=True)
 
-    async def _tool_task_manage(self, args: dict[str, Any], ctx: SessionContext) -> ToolResult:
-        action = str(args.get("action") or "status").strip().lower()
-        if action == "status":
-            return await self._tool_task_status(args, ctx)
-        if action == "stop":
-            return await self._tool_task_stop(args, ctx)
-        if action == "wait":
-            return await self._tool_task_wait(args, ctx)
-        return ToolResult(output={"error": f"不支持的 task_manage action: {action}（可选 status/stop/wait）"}, is_error=True)
-
     async def _tool_get_config(self, args: dict[str, Any], _ctx: SessionContext) -> ToolResult:
         summary = self.maa_config.get_summary(profile=args.get("profile"))
         return ToolResult(output=summary)
@@ -673,61 +663,3 @@ class _ArknightsMaaToolsMixin:
                 "note": "已原生拉起 MAA.exe 在后台执行日常任务，运行中将实时追踪 debug/gui.log 进度，退出后自动回调汇报。",
             }
         )
-
-    async def _tool_task_status(self, _args: dict[str, Any], _ctx: SessionContext) -> ToolResult:
-        active = self.tasks.active_task()
-        active_list = [r.to_dict() for r in self.tasks.active_tasks()]
-        return ToolResult(
-            output={
-                "active_task": active.to_dict() if active else None,
-                "active_tasks": active_list,
-                "active_locks": self.tasks.active_locks(),
-                "recent_tasks": self.tasks.list_recent(limit=6),
-            }
-        )
-
-    async def _tool_task_stop(self, args: dict[str, Any], _ctx: SessionContext) -> ToolResult:
-        ok, msg = await self.tasks.cancel_task(args.get("task_id"))
-        return ToolResult(output={"stopped": ok, "message": msg}, is_error=not ok)
-
-    async def _tool_task_wait(self, args: dict[str, Any], _ctx: SessionContext) -> ToolResult:
-        task_id = args.get("task_id")
-        timeout_seconds = max(1, min(180, int(args.get("timeout_seconds", 45))))
-        capture_screenshot = bool(args.get("capture_screenshot", True))
-        include_image = bool(args.get("include_image", False))
-
-        rec, completed = await self.tasks.wait_for_task(task_id=task_id, timeout_seconds=float(timeout_seconds))
-        if rec is None:
-            return ToolResult(output={"found": False, "message": "未找到对应的后台任务。"}, is_error=True)
-
-        payload: dict[str, Any] = {
-            "completed": completed,
-            "task": rec.to_dict(),
-        }
-        images: list[ImageAttachment] = []
-        if capture_screenshot:
-            try:
-                cap = await self.adb.capture_settled_screen(
-                    max_width=self.config.runtime.vision_max_width,
-                    jpeg_quality=self.config.runtime.vision_jpeg_quality,
-                    draw_grid=False,
-                    save=True,
-                    max_attempts=10,
-                    interval_s=0.7,
-                    render_jpeg=include_image,
-                )
-                payload["screenshot_path"] = str(cap.saved_path.resolve()) if cap.saved_path else None
-                payload["resolution"] = f"{cap.width}x{cap.height}"
-                payload["image_included"] = include_image
-                if cap.saved_path is not None:
-                    raw_ocr = await run_windows_ocr(
-                        cap.saved_path,
-                        mock_mode=self.config.arknights.mock_mode,
-                    )
-                    payload["ocr"] = compact_ocr_payload(raw_ocr)
-                if include_image and cap.vision_jpeg_bytes:
-                    images.append(ImageAttachment(data=cap.vision_jpeg_bytes, mime_type="image/jpeg", label="task_wait_shot"))
-            except Exception as exc:
-                payload["screenshot_error"] = str(exc)
-
-        return ToolResult(output=payload, images_for_llm=images)

@@ -2,7 +2,8 @@
 
 from mochipaw.room.client import RoomClient
 from mochipaw.room.election import ElectionState, match_member_by_name, parse_vote_target, tally_votes
-from mochipaw.room.hub import RoomHTTPServer, RoomHub, compute_ingest_fingerprint
+from mochipaw.room.http_server import RoomHTTPServer
+from mochipaw.room.hub import RoomHub, compute_ingest_fingerprint
 from mochipaw.room.models import (
     DispatchJob,
     RoomEvent,

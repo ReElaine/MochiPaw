@@ -69,6 +69,7 @@ def load_configured_plugins(
             task_manager=task_manager,
             adb=host_device.adb if host_device is not None else None,
             mumu=host_device.mumu if host_device is not None else None,
+            host_device=host_device,
             register_device_tools=host_device is None,
         )
         plugin.ensure_directories()
